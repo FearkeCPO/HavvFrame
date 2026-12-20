@@ -327,7 +327,15 @@ status exact) в пуле Requiem-реликвии; 1 тест canonicalize + 3 
 - Ожидаемый результат на этом экране: **3 плашки** — «Кхра» (из `EE.log`) + 2 «?» (моды без
   подписи; OCR нечего читать). Трёхколоночная раскладка подтверждена живьём (14:57).
 
-**Тесты:** +11 (8 — `tests/vision/test_layout_underline.py`: N=1..4, посторонние оранжевые
-пиксели, неверный EE.cfg→1.0, 1080p, пустой кадр; 3 — fallback-guard в
-`tests/app/test_ocr_attempt_ranking.py`); **516 passed, 1 skipped**; чистый клон — 508 passed,
+**Второй экран 15:01:53–15:02:10 (3 слота, 125% UI, 3 игрока; capture `ready_15015x_27496`).**
+«Интерфейс вообще не появился» (0.1.3): DBWIN дал `open` ×2, но **`local_reward` потерял** (пришёл
+файлом в 15:02:06, через 12 с), `on_ready pool=1 local=False`; все 3 попытки — fallback 4; OCR
+0/4 (0 `ok`) → `open watchdog OCR: 0/4 cards recognised - no-reward screen, HUD stays hidden`.
+Дополнение к фиксу: если раскладка **auto-детектирована** (underline: все 3 попытки → `n=3`), HUD
+показывается даже при 0 `ok` — N плашек «?» (`layout detected (3 cards) but 0 ok - showing ? plates`);
+скрыто только когда раскладки нет и ok<2. На этом экране: 3 «?» (локальная награда потеряна).
+
+**Тесты:** +12 (8 — `tests/vision/test_layout_underline.py`: N=1..4, посторонние оранжевые
+пиксели, неверный EE.cfg→1.0, 1080p, пустой кадр; 4 — fallback-guard/watchdog в
+`tests/app/test_ocr_attempt_ranking.py`); **517 passed, 1 skipped**; чистый клон — 509 passed,
 9 skipped. Живой ретест 3-карточного экрана — за пользователем (0.1.4).

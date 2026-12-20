@@ -222,3 +222,26 @@ def test_detected_layout_with_one_ok_card_is_shown(make_app):
     shown, shown_layout = app._overlay.calls[-1]
     assert len(shown) == 3
     assert shown_layout is layout
+
+
+def test_watchdog_detected_layout_with_zero_ok_shows_question_plates(make_app):
+    # live 15:01: 3 Requiem mods, local_reward line lost (DBWIN) -> 0 ok; the
+    # underline still detects 3 cards, so show three "?" plates instead of nothing.
+    app = make_app()
+    app._overlay = _FakeOverlay()
+    app._demo_active = True
+    app._watchdog_mode = True
+    layout = replace(
+        ScreenLayout.for_size(2560, 1440, ui_scale=1.0, card_count=3),
+        auto_detected=True,
+    )
+    app._last_layout = layout
+    cards = [RewardCard(index=i, status="unknown") for i in range(3)]
+
+    app._handle_ocr_done(app._session, cards)
+
+    assert app._watchdog_mode is False
+    assert len(app._cards) == 3
+    shown, shown_layout = app._overlay.calls[-1]
+    assert len(shown) == 3 and all(c.status == "unknown" for c in shown)
+    assert shown_layout is layout

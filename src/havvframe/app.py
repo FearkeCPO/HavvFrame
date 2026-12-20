@@ -657,9 +657,10 @@ class HavvFrameApp(QObject):
         if self._watchdog_mode:
             self._watchdog_mode = False
             ok_count = sum(1 for c in out if c.status == "ok")
-            if ok_count == 0:
+            auto_layout = bool(getattr(self._last_layout, "auto_detected", False))
+            if ok_count == 0 and not auto_layout:
                 log.info(
-                    "open watchdog OCR: 0/%d cards recognised - no-reward screen, HUD stays hidden",
+                    "open watchdog OCR: 0/%d cards recognised and no detected layout - HUD stays hidden",
                     len(out),
                 )
                 self._cards = []
@@ -667,7 +668,17 @@ class HavvFrameApp(QObject):
                 if self._overlay is not None:
                     self._overlay.clear()
                 return
-            log.info("open watchdog OCR: %d/%d cards ok - showing HUD", ok_count, len(out))
+            if ok_count == 0:
+                # Layout was detected (underline / text fit) -> it IS a reward screen,
+                # but nothing is readable (Requiem mods have no labels) and the local
+                # reward line was lost (15:01, DBWIN): show N "?" plates, not nothing.
+                log.info(
+                    "open watchdog OCR: layout detected (%d cards) but 0 ok "
+                    "(mods without labels?) - showing ? plates",
+                    len(out),
+                )
+            else:
+                log.info("open watchdog OCR: %d/%d cards ok - showing HUD", ok_count, len(out))
         ok_now = sum(1 for c in out if c.status == "ok")
         if (
             self._last_layout is not None

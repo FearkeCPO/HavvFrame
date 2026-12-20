@@ -143,7 +143,9 @@ plate_height=132, card_count=None, ui_scale_info=None)`.
   ширина линии 312/634/956/1277 px для N=1..4 при 2560×1440/100% (центр-якорь; для 16:10/21:9 —
   с полями) — проверяется первой, т.к. у модов-карточек нет текста; текст — запасной путь
   (при наведении линия заменяется рамкой-подсветкой). Fallback-guard в `app._handle_ocr_done`:
-  `auto_detected=False` и ok<2 → HUD скрыт (не показывать заведомо неверные 4 плашки).
+  `auto_detected=False` и ok<2 → HUD скрыт (не показывать заведомо неверные 4 плашки); если
+  раскладка auto-детектирована, HUD показывается даже при 0 `ok` — N плашек «?» (моды без
+  подписей, `local_reward` потерян).
 - `vision/capture.py` — debug-захват при `HAVVFRAME_CAPTURE_DIR`: `full.png`, кропы,
   `info.json`, `diag.json`, `cards.json`, `latest.txt/json`.
 
@@ -194,7 +196,7 @@ Warframe / `steamapps\common` / путь к `Warframe.x64.exe`; `WarframeAlready
 фикстурах); `tests/vision` — EE.log, DBWIN, state machine, OCR/матчинг, раскладки 1080p/4K/16:10/
 21:9/UI scale/1–4 карточки, capture, HUD; `tests/market` — Market-клиент (мок HTTP) + opt-in live;
 `tests/app` — конфиг, single-instance, selfcheck, UI smoke, лаунчер, layout propagation.
-Итог v0.1.4 (локально, с research-фикстурами): **516 passed, 1 skipped**; чистый клон без
-`research/`: **508 passed, 9 skipped** (live-тесты пропускаются; перепроверено перед релизом).
+Итог v0.1.4 (локально, с research-фикстурами): **517 passed, 1 skipped**; чистый клон без
+`research/`: **509 passed, 9 skipped** (live-тесты пропускаются; перепроверено перед релизом).
 CI: `.github/workflows/ci.yml`
 (core+market — обязательные; vision+app — advisory: ru-RU OCR не гарантирован на windows-latest).
