@@ -96,6 +96,32 @@ def test_normalize_and_canonicalize():
     assert normalize(None) == "" and normalize(123) == "123"
 
 
+def test_canonicalize_strips_quantity_prefix_on_special_rewards():
+    # live 2026-12-20 14:48: the Kuva card reads "1 200 X Кува"; OCR gave "200 Х Кува"
+    assert canonicalize("200 Х Кува") == "кува"
+    assert canonicalize("1 200 Х Кува") == "кува"
+    assert canonicalize("1 200 X Кува") == "кува"
+    assert canonicalize("1200x Kuva") == "кuvа"  # latin letters folded to Cyrillic look-alikes
+    # ordinary names and "1200 Кува" (no X) keep their text
+    assert canonicalize("Кува") == "кува"
+    assert canonicalize("1200 Кува") == "1200 кува"
+    assert canonicalize("Чертёж: Бёрстон Прайм") == "берстон прайм"
+
+
+@pytest.mark.parametrize("text", ["200 Х Кува", "1 200 Х Кува", "1200x Kuva"])
+def test_kuva_quantity_card_matches_special_reward_in_requiem_pool(
+    matcher: RewardMatcher, catalog: Catalog, text: str
+):
+    # The T5 "Immortal" (Requiem) relic pool contains the Kuva special reward.
+    uid = "/Lotus/Types/Game/Projections/T5VoidProjectionImmortalDGold"
+    pool = catalog.reward_pool([uid])
+    res = matcher.match(text, pool=pool, accept=CARD_THRESHOLDS)
+    assert res.status == "exact"
+    assert res.score == 100.0
+    assert res.item is not None and res.item["id"] == "__special_kuva"
+    assert res.item["ru_name"] == "Кува"
+
+
 def test_trigram_and_cosine_helpers():
     grams = trigram_counts("джайра")
     assert sum(grams.values()) == len(" джайра ") - 3 + 1

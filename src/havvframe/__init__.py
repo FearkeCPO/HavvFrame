@@ -1,3 +1,3 @@
 """HavvFrame — Warframe relic reward HUD with automatic inventory capture."""
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"

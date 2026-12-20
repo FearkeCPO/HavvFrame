@@ -189,7 +189,7 @@ Warframe / `steamapps\common` / путь к `Warframe.x64.exe`; `WarframeAlready
 фикстурах); `tests/vision` — EE.log, DBWIN, state machine, OCR/матчинг, раскладки 1080p/4K/16:10/
 21:9/UI scale/1–4 карточки, capture, HUD; `tests/market` — Market-клиент (мок HTTP) + opt-in live;
 `tests/app` — конфиг, single-instance, selfcheck, UI smoke, лаунчер, layout propagation.
-Итог v0.1.3 (локально, с research-фикстурами): **501 passed, 1 skipped**; чистый клон без
-`research/`: **493 passed, 9 skipped** (live-тесты пропускаются; перепроверено перед релизом).
+Итог v0.1.3 (локально, с research-фикстурами): **505 passed, 1 skipped**; чистый клон без
+`research/`: **497 passed, 9 skipped** (live-тесты пропускаются; перепроверено перед релизом).
 CI: `.github/workflows/ci.yml`
 (core+market — обязательные; vision+app — advisory: ru-RU OCR не гарантирован на windows-latest).

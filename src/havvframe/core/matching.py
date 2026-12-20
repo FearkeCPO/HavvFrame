@@ -75,6 +75,10 @@ _BP_PAREN_RE = re.compile(r"\(\s*черт[её]ж\s*\)", re.IGNORECASE)
 _BP_PREFIX_RE = re.compile(r"^\s*черт[её]ж\s*:?\s*", re.IGNORECASE)
 _BP_ANY_RE = re.compile(r"(?<![а-яёa-z0-9])черт[её]ж(?![а-яёa-z0-9])", re.IGNORECASE)
 _ASCII_BP_SUFFIX_RE = re.compile(r"\(\s*черт[её]ж\s*\)\s*$", re.IGNORECASE)
+# Quantity prefix on special-reward cards: "1 200 X Кува", "200 X Кува", "1200x Kuva"
+# (the game renders Kuva as "1 200 X Кува"; OCR may drop the leading 1).  Stripped in
+# canonicalize() so the card matches the special item "Кува" exactly (live 2026-12-20).
+_QTY_PREFIX_RE = re.compile(r"^\d+(?:\s+\d+)*\s*[xх×]\s+")
 
 # Default thresholds (calibrated in research/data/test_matcher.py, see report §5.4)
 ACCEPT_SCORE = 78.0      # confident single match
@@ -146,7 +150,8 @@ def canonicalize(text: Any) -> str:
     s = _BP_PREFIX_RE.sub("", s)
     s = _BP_ANY_RE.sub(" ", s)
     s = _PUNCT_RE.sub(" ", s)
-    return " ".join(s.split())
+    s = " ".join(s.split())
+    return _QTY_PREFIX_RE.sub("", s)
 
 
 #: Alias kept for parity with the research prototype.
