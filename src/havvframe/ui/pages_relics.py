@@ -107,7 +107,7 @@ class RelicsPage(QWidget):
         title.setObjectName("pageTitle")
         sub = QLabel(
             "Все реликвии игры и твой запас · сортировка по эре и по цене наград "
-            "(мин. онлайн-цена Warframe.Market)"
+            "(типичная онлайн-цена Warframe.Market)"
         )
         sub.setObjectName("pageSub")
         root.addWidget(title)

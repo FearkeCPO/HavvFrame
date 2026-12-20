@@ -558,7 +558,7 @@ class AdminWindow(QWidget):
         else:
             lines.append("<b>Оверлей:</b> выключен в настройках")
         lines.append(
-            f"<b>Рынок:</b> Warframe.Market · минимальная онлайн-цена · "
+            f"<b>Рынок:</b> Warframe.Market · типичная онлайн-цена · "
             f"{'PC + crossplay' if mkt.get('crossplay') else 'только PC'} · TTL {mkt.get('ttl')} с"
         )
         if st.get("demo_active"):

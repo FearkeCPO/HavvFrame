@@ -105,7 +105,7 @@ class InventoryPage(QWidget):
         titles.setSpacing(2)
         title = QLabel("Инвентарь")
         title.setObjectName("pageTitle")
-        sub = QLabel("Что у тебя есть — из кэша AlecaFrame · цены Warframe.Market (мин. онлайн)")
+        sub = QLabel("Что у тебя есть — из кэша AlecaFrame · цены Warframe.Market (типичная онлайн-цена)")
         sub.setObjectName("pageSub")
         titles.addWidget(title)
         titles.addWidget(sub)
@@ -740,7 +740,10 @@ class InventoryPage(QWidget):
         lay.addWidget(label)
         self._price_labels.append((str(row.get("id") or ""), label))
         self._paint_price(label, self._price(row.get("id")), card=card)
-        box.setToolTip("Минимальная онлайн-цена Warframe.Market (платина)")
+        box.setToolTip(
+            "Типичная онлайн-цена Warframe.Market (платина): самое частое значение "
+            "среди 4 самых дешёвых предложений (не один самый дешёвый лот)"
+        )
         return box
 
     def _make_row(self, row: dict[str, Any]) -> QWidget:

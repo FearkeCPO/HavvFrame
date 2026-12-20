@@ -1,6 +1,6 @@
 [project]
 name = "havvframe"
-version = "0.3.14"
+version = "0.3.15"
 description = "HavvFrame — Warframe relic reward HUD with automatic inventory capture"
 requires-python = ">=3.11"
 

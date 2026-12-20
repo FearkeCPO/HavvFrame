@@ -264,7 +264,7 @@ PALETTE = {
 #: Pill shown right after the reward screen opens, while OCR is still running.
 LOADING_TEXT = "HavvFrame · идёт подсчёт"
 
-DEFAULT_CAPTION = "HavvFrame · цены Warframe.Market · мин. online"
+DEFAULT_CAPTION = "HavvFrame · цены Warframe.Market · типичная online"
 
 
 def _rgba(key: str, alpha: Optional[int] = None) -> "QColor":
@@ -334,7 +334,7 @@ def price_parts(card: RewardCard) -> tuple[str, str, str, str]:
     suffix = "плат."
     if q.per_trade and q.per_trade > 1:
         suffix = f"плат. / {q.per_trade} шт."
-    tail = "мин. online" + (" · кэш" if q.stale else "")
+    tail = "типичная online" + (" · кэш" if q.stale else "")
     return (str(int(q.platinum)), suffix, tail, "price")
 
 
@@ -602,8 +602,8 @@ def paint_hud(
             xt = xs + wsuf + 7.0 * sx
             if tail and xt + tfm.horizontalAdvance(tail) <= cx + cw + 2.0 * sx:
                 _draw_text(p, xt, base_y, tail, tail_font, _rgba("text_dim"))
-            elif tail and tail.startswith("мин."):
-                # Narrow plate: drop "мин. online" rather than overflow the frame.
+            elif tail and tail.startswith("типичная"):
+                # Narrow plate: drop "типичная online" rather than overflow the frame.
                 pass
         else:
             if kind == "pending":

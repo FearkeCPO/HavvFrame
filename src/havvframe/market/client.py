@@ -1,12 +1,14 @@
-"""Warframe.Market v2 client: the cheapest *currently available* online sell order.
+"""Warframe.Market v2 client: a realistic (typical) online sell price.
 
 Design (see docs/research/market-data.md §1, §7, §8 and docs/architecture.md §5.3):
 
 * one endpoint only: ``GET https://api.warframe.market/v2/orders/item/{slug}/top``
   with ``Language: ru``, ``Platform: pc``, ``Crossplay: false|true`` and gzip;
-* ``data.sell[0]`` is the cheapest online sell order (Market already ranks by
-  ``platinum / perTrade``); ``sell == []`` means "no online sellers" and is
-  negative-cached;
+* 0.3.15: the price is NOT ``sell[0]`` (the absolute cheapest order) but the
+  *realistic* one — the most frequent per-item price among the 4 cheapest online
+  sell orders (``realistic_order_index``).  A single bulk deal ("3 за 20" =
+  6.67/шт) or a lone low outlier no longer sets the whole price; ``sell == []``
+  means "no online sellers" and is negative-cached;
 * in-memory cache + ``price_cache`` table (key ``(item_id, platform, crossplay)``),
   stale fallback on errors, single-flight per key, token/spacing rate limiter
   (<= 3 requests/second by default) and a background ``prefetch`` queue.
@@ -23,6 +25,7 @@ import queue
 import sqlite3
 import threading
 import time
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -41,6 +44,9 @@ PLATFORM = "pc"
 TOP_PATH = "/v2/orders/item/{slug}/top"
 DEFAULT_TTL = 45
 DEFAULT_RATE_LIMIT_RPS = 3.0
+
+#: 0.3.15: how many cheapest sell orders the «realistic price» heuristic looks at.
+REALISTIC_WINDOW = 4
 
 #: HTTP statuses worth retrying (rate limit / transient upstream errors).
 RETRYABLE_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
@@ -475,6 +481,14 @@ def _quote_from_row(item_id: str, row: Any) -> PriceQuote:
         _raw_json,
     ) = vals
     available = min_price is not None
+    fetched = int(fetched_at) if fetched_at is not None else None
+    stale_flag = bool(stale)
+    if available:
+        # 0.3.15: re-derive the realistic price from the stored top sell list, so rows
+        # cached by an older version already show the new price (no refetch needed).
+        replayed = _quote_from_raw_sell(item_id, _raw_json)
+        if replayed is not None:
+            return replace(replayed, fetched_at=fetched, stale=stale_flag, error=error)
     return PriceQuote(
         item_id=item_id,
         available=available,
@@ -483,9 +497,55 @@ def _quote_from_row(item_id: str, row: Any) -> PriceQuote:
         unit_price=float(min_price_unit) if available and min_price_unit is not None else None,
         seller_status=seller_status if available else None,
         quantity=int(quantity) if available and quantity is not None else None,
-        fetched_at=int(fetched_at) if fetched_at is not None else None,
-        stale=bool(stale),
+        fetched_at=fetched,
+        stale=stale_flag,
         error=error,
+    )
+
+
+def _quote_from_raw_sell(item_id: str, raw_json: Any) -> Optional[PriceQuote]:
+    """0.3.15: rebuild the quote from the stored ``sell`` list (raw_json of price_cache).
+
+    ``raw_json`` is the PII-free snapshot saved by :meth:`MarketClient.save`
+    (``sell`` = up to 5 slim orders with platinum/perTrade/quantity/status).  The
+    same :func:`realistic_order_index` picks the order, so replays agree with a
+    fresh fetch.  Returns None when there is no usable sell list (old/foreign row).
+    """
+    if not raw_json:
+        return None
+    try:
+        raw = json.loads(raw_json) if isinstance(raw_json, (str, bytes, bytearray)) else raw_json
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(raw, Mapping):
+        return None
+    sell = raw.get("sell")
+    if not isinstance(sell, Sequence) or isinstance(sell, (str, bytes)) or not sell:
+        return None
+    pick = realistic_order_index(sell)
+    order = sell[pick] if 0 <= pick < len(sell) else None
+    if not isinstance(order, Mapping):
+        return None
+    got = _order_unit(order)
+    if got is None:
+        return None
+    platinum, per_trade = got
+    try:
+        qty = int(order["quantity"]) if order.get("quantity") is not None else None
+    except (TypeError, ValueError):
+        qty = None
+    status = order.get("status")
+    return PriceQuote(
+        item_id=item_id,
+        available=True,
+        platinum=platinum,
+        per_trade=per_trade,
+        unit_price=platinum / per_trade,
+        seller_status=str(status) if status is not None else None,
+        quantity=qty,
+        fetched_at=None,
+        stale=False,
+        error=None,
     )
 
 
@@ -1087,7 +1147,10 @@ class MarketClient:
                 ),
                 raw,
             )
-        order = sell[0]
+        # 0.3.15: realistic price — the typical per-item price among the 4 cheapest
+        # orders, not necessarily the absolute cheapest order (sell[0]).
+        pick = realistic_order_index(sell)
+        order = sell[pick] if 0 <= pick < len(sell) else sell[0]
         if not isinstance(order, Mapping):
             raise MarketResponseError("malformed sell order")
         try:
@@ -1128,6 +1191,65 @@ class MarketClient:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+def _order_unit(order: Mapping[str, Any]) -> Optional[tuple[int, int]]:
+    """``(platinum, perTrade)`` of a sell order, or None when it is malformed."""
+    try:
+        platinum = int(order["platinum"])
+        per_trade = int(order.get("perTrade") or 1)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if platinum <= 0:
+        return None
+    if per_trade <= 0:
+        per_trade = 1
+    return platinum, per_trade
+
+
+def realistic_order_index(orders: Sequence[Any]) -> int:
+    """Pick the *realistic* sell order among the cheapest ones (0.3.15).
+
+    Old behaviour (``sell[0]``): the absolute cheapest order set the price, so one
+    bulk deal or a single low outlier distorted it.  Live 2026-12-20: «Мистическая
+    Ярость» showed 20 (it is "20 за 3 шт" = 6.67/шт) while the market really asks
+    8 плат. per item (three orders at 8).
+
+    Rule: take the up-to-4 cheapest orders (per-item price = ``platinum / perTrade``),
+    group by that per-item price and choose the most frequent one ("mode", e.g.
+    [8, 8, 20, 9] -> 8); a tie between two equally frequent prices -> the cheaper;
+    all four different -> the second cheapest (a robust typical value, not the
+    outlier minimum); a single order -> itself.  Among ALL orders with the chosen
+    per-item price prefer one with ``perTrade == 1`` (the price reads as a plain
+    per-item price, no "за N шт."), then the smallest bundle.  Returns the index
+    into ``orders`` (0 when nothing can be parsed).
+    """
+    parsed: list[tuple[int, float, int, int]] = []  # (index, unit, platinum, per_trade)
+    for i, o in enumerate(orders or ()):
+        if not isinstance(o, Mapping):
+            continue
+        got = _order_unit(o)
+        if got is None:
+            continue
+        platinum, per_trade = got
+        parsed.append((i, round(platinum / per_trade, 2), platinum, per_trade))
+    if not parsed:
+        return 0
+    parsed.sort(key=lambda t: (t[1], t[0]))  # unit price ascending, stable
+    window = parsed[:REALISTIC_WINDOW]
+    counts = Counter(t[1] for t in window)
+    best_count = max(counts.values())
+    if best_count >= 2:
+        # most frequent unit price; equal frequency -> the cheaper one
+        chosen_unit = min(u for u, c in counts.items() if c == best_count)
+    elif len(window) >= 2:
+        chosen_unit = window[1][1]  # all different: second cheapest
+    else:
+        chosen_unit = window[0][1]
+    # Prefer a plain single-item order with that price, then the smallest bundle.
+    same = [t for t in parsed if t[1] == chosen_unit]
+    same.sort(key=lambda t: (0 if t[3] == 1 else 1, t[3], t[2], t[0]))
+    return same[0][0]
+
+
 def _as_dict(row: Any) -> dict[str, Any]:
     if isinstance(row, dict):
         return row

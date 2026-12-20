@@ -121,13 +121,13 @@ def make_cards() -> list[RewardCard]:
 # --------------------------------------------------------------------------- pure helpers
 def test_price_parts_all_states():
     ok = RewardCard(index=0, status="ok", quote=_q())
-    assert price_parts(ok) == ("42", "плат.", "мин. online", "price")
+    assert price_parts(ok) == ("42", "плат.", "типичная online", "price")
 
     multi = RewardCard(index=0, status="ok", quote=_q(platinum=30, per_trade=3, unit_price=10.0))
-    assert price_parts(multi) == ("30", "плат. / 3 шт.", "мин. online", "price")
+    assert price_parts(multi) == ("30", "плат. / 3 шт.", "типичная online", "price")
 
     stale = RewardCard(index=0, status="ok", quote=_q(stale=True))
-    assert price_parts(stale)[2] == "мин. online · кэш"
+    assert price_parts(stale)[2] == "типичная online · кэш"
 
     demo = RewardCard(index=0, status="ok", quote=_q(error="demo"))
     assert price_parts(demo) == ("42", "плат.", "демо-цена", "price")

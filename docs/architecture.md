@@ -16,10 +16,10 @@
 2. **Экран наград реликвий** — ловит по `EE.log` + DBWIN (`OutputDebugString`), делает скриншот,
    распознаёт названия (Windows OCR ru-RU + маска яркости ×2), матчит на каталог (fuzzy).
 3. **HUD** — прозрачный click-through оверлей поверх borderless-игры: под каждой наградой —
-   минимальная текущая цена Warframe.Market (платина), дукаты и пометки инвентаря; скрывается
+   типичная онлайн-цена Warframe.Market (платина), дукаты и пометки инвентаря; скрывается
    при закрытии экрана / alt-tab / таймауте.
 
-Вводные: RU-клиент; цена — самый дешёвый **онлайн**-sell на warframe.market; раздача через GitHub
+Вводные: RU-клиент; цена — типичная **онлайн**-цена warframe.market (мода среди 4 самых дешёвых предложений); раздача через GitHub
 (portable zip + Inno Setup установщик).
 
 ## 2. Стек
@@ -254,7 +254,7 @@ Warframe / `steamapps\common` / путь к `Warframe.x64.exe`; `WarframeAlready
 фикстурах); `tests/vision` — EE.log, DBWIN, state machine, OCR/матчинг, раскладки 1080p/4K/16:10/
 21:9/UI scale/1–4 карточки, capture, HUD; `tests/market` — Market-клиент (мок HTTP) + opt-in live;
 `tests/app` — конфиг, single-instance, selfcheck, UI smoke, лаунчер, layout propagation.
-Итог v0.3.14 (локально, с research-фикстурами и Tesseract): **557 passed, 1 skipped**; чистый
+Итог v0.3.15 (локально, с research-фикстурами и Tesseract): **557 passed, 1 skipped**; чистый
 клон без `research/` и `assets/tesseract`: **547 passed, 11 skipped** (live-тесты и Tesseract-
 тесты пропускаются; перепроверено перед релизом).
 CI: `.github/workflows/ci.yml`

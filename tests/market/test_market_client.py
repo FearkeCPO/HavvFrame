@@ -343,3 +343,92 @@ def test_crossplay_switch_uses_separate_cache(make_client, fake_time):
     client.set_crossplay(False)
     assert client.get_quote(item).platinum == 15  # old cache entry still valid
     assert len(session.calls) == 2
+
+
+# --------------------------------------------------------------------------- 0.3.15: realistic price
+def test_realistic_order_index_user_example():
+    """[8, 8, 20, 9] -> 8: the most frequent value among the 4 cheapest wins."""
+    from havvframe.market.client import realistic_order_index
+
+    orders = [{"platinum": 8}, {"platinum": 8}, {"platinum": 20}, {"platinum": 9}]
+    assert realistic_order_index(orders) == 0  # one of the 8-orders
+
+
+def test_realistic_price_is_the_mode_of_the_four_cheapest(make_client, db):
+    """Live «Мистическая Ярость»: 20/3 (6.67/шт), 7, 8, 8, 8 -> 8, not 20 and not 6.67."""
+    sell = [
+        order(20, per_trade=3, quantity=3),  # bulk deal "3 за 20"
+        order(7, quantity=19, status="online"),
+        order(8, quantity=7),
+        order(8, quantity=2),
+        order(8, quantity=1),
+    ]
+    client = make_client(FakeSession([FakeResponse(200, top_payload(sell=sell))]))
+
+    q = client.get_quote({"id": "id-fury", "slug": "arcane_fury"})
+
+    assert q.available is True
+    assert q.platinum == 8, "30% bulk deal and a lone 7 must not set the price"
+    assert q.per_trade == 1
+    assert q.unit_price == 8.0
+    assert q.quantity == 7
+    assert q.seller_status == "ingame"
+    row = db.query("SELECT min_price, per_trade, min_price_unit FROM price_cache WHERE item_id = 'id-fury'")[0]
+    assert (row["min_price"], row["per_trade"], row["min_price_unit"]) == (8, 1, 8.0)
+
+
+def test_realistic_price_tie_between_frequencies_takes_cheaper(make_client):
+    sell = [order(5), order(5), order(7), order(7)]
+    client = make_client(FakeSession([FakeResponse(200, top_payload(sell=sell))]))
+    q = client.get_quote({"id": "id-tie", "slug": "id_tie"})
+    assert q.platinum == 5 and q.per_trade == 1
+
+
+def test_realistic_price_all_distinct_takes_second_cheapest(make_client):
+    sell = [order(10), order(12), order(15), order(18)]
+    client = make_client(FakeSession([FakeResponse(200, top_payload(sell=sell))]))
+    q = client.get_quote({"id": "id-distinct", "slug": "id_distinct"})
+    assert q.platinum == 12 and q.per_trade == 1
+
+
+def test_realistic_price_fewer_orders_and_malformed(make_client):
+    # 3 orders: 5, 6, 6 -> mode 6
+    client = make_client(FakeSession([FakeResponse(200, top_payload(sell=[order(5), order(6), order(6)]))]))
+    assert client.get_quote({"id": "id-a", "slug": "id_a"}).platinum == 6
+    # 2 different orders -> the second cheapest (robust typical, not the minimum)
+    client = make_client(FakeSession([FakeResponse(200, top_payload(sell=[order(5), order(9)]))]))
+    assert client.get_quote({"id": "id-b", "slug": "id_b"}).platinum == 9
+    # malformed orders are skipped
+    sell = [{"platinum": "x"}, {"perTrade": 3}, order(8), order(8), order(8)]
+    client = make_client(FakeSession([FakeResponse(200, top_payload(sell=sell))]))
+    assert client.get_quote({"id": "id-c", "slug": "id_c"}).platinum == 8
+
+
+def test_realistic_price_prefers_single_item_order_with_same_unit_price(make_client):
+    """«Звезда Аятан: Циан»: 6/6, 6/6, 1/1, 2, 20 -> unit 1.0; the perTrade=1 order is shown."""
+    sell = [
+        order(6, per_trade=6, quantity=330),
+        order(6, per_trade=6, quantity=912),
+        order(1, per_trade=1, quantity=120),
+        order(2, per_trade=1, quantity=24),
+        order(20, per_trade=1, quantity=20),
+    ]
+    client = make_client(FakeSession([FakeResponse(200, top_payload(sell=sell))]))
+    q = client.get_quote({"id": "id-star", "slug": "ayatan_cyan_star"})
+    assert q.platinum == 1 and q.per_trade == 1 and q.unit_price == 1.0
+    assert q.quantity == 120
+
+
+def test_realistic_price_keeps_bulk_order_when_only_bulk_has_that_price(make_client):
+    """«Амараст-Звезда»: 5/6, 5/6, 6/6, 1, 1 -> 0.83/шт appears twice; the bulk order is kept."""
+    sell = [
+        order(5, per_trade=6, quantity=60),
+        order(5, per_trade=6, quantity=30),
+        order(6, per_trade=6, quantity=66),
+        order(1, per_trade=1, quantity=16),
+        order(1, per_trade=1, quantity=50),
+    ]
+    client = make_client(FakeSession([FakeResponse(200, top_payload(sell=sell))]))
+    q = client.get_quote({"id": "id-amarast", "slug": "amarast_star"})
+    assert q.platinum == 5 and q.per_trade == 6
+    assert q.unit_price is not None and abs(q.unit_price - 5 / 6) < 1e-9

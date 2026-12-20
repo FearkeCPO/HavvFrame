@@ -1,6 +1,7 @@
 """price_cache persistence, composite-key migration and DB-backed stale fallback."""
 from __future__ import annotations
 
+import json
 import sqlite3
 
 from conftest import FakeResponse, FakeSession, create_old_db, order, top_payload
@@ -213,3 +214,66 @@ def test_persistence_failure_never_breaks_quotes(catalog, fake_time):
     assert q.available is True and q.platinum == 2
     # Memory cache still works.
     assert client.get_quote(ITEM).platinum == 2
+
+
+def test_cached_row_replays_realistic_price_from_raw_sell(db, catalog, fake_time):
+    """0.3.15: rows cached by an older version show the realistic price immediately.
+
+    The stored raw_json (top sell orders) is replayed with the same mode-of-4 rule,
+    so no refetch is needed: old min_price=20 (20 за 3 шт) -> 8 (single-item price).
+    """
+    raw = {
+        "platform": "pc",
+        "crossplay": 0,
+        "fetched_at": 1799999000,
+        "sell": [
+            {"platinum": 20, "perTrade": 3, "quantity": 3, "status": "ingame"},
+            {"platinum": 7, "perTrade": 1, "quantity": 19, "status": "online"},
+            {"platinum": 8, "perTrade": 1, "quantity": 7, "status": "ingame"},
+            {"platinum": 8, "perTrade": 1, "quantity": 2, "status": "ingame"},
+            {"platinum": 8, "perTrade": 1, "quantity": 1, "status": "ingame"},
+        ],
+        "order": {},
+    }
+    db.execute(
+        """INSERT INTO price_cache (item_id, platform, crossplay, min_price, per_trade, min_price_unit,
+                                    quantity, seller_status, fetched_at, source, stale, error, raw_json)
+           VALUES ('id-fury', 'pc', 0, 20, 3, 6.666666666666667, 3, 'ingame', 1799999000, 'top', 0, NULL, ?)""",
+        (json.dumps(raw),),
+    )
+    client = MarketClient(
+        db, catalog, ttl=45, rate_limit_rps=1000, session=FakeSession([]),
+        sleep=fake_time.sleep, clock=fake_time.clock, wall_clock=fake_time.wall_clock,
+        backoff_base=0.0,
+    )
+    q = client.cached_quote("id-fury")
+    assert q is not None and q.available
+    assert q.platinum == 8 and q.per_trade == 1 and q.unit_price == 8.0
+    assert q.quantity == 7 and q.seller_status == "ingame"
+    assert q.stale is True  # the row is old -> shown as a cached price
+
+    # warm path (warm_cache_from_store) must agree
+    client2 = MarketClient(
+        db, catalog, ttl=45, rate_limit_rps=1000, session=FakeSession([]),
+        sleep=fake_time.sleep, clock=fake_time.clock, wall_clock=fake_time.wall_clock,
+        backoff_base=0.0,
+    )
+    assert client2.warm_cache_from_store() >= 1
+    peek = client2.peek_quote("id-fury")
+    assert peek is not None and peek.platinum == 8 and peek.per_trade == 1
+
+
+def test_cached_row_without_raw_sell_keeps_stored_values(db, catalog, fake_time):
+    """A row without a usable raw sell list falls back to the stored columns."""
+    db.execute(
+        """INSERT INTO price_cache (item_id, platform, crossplay, min_price, per_trade, min_price_unit,
+                                    quantity, seller_status, fetched_at, source, stale, error, raw_json)
+           VALUES ('id-plain', 'pc', 0, 7, 1, 7.0, 3, 'ingame', 1799999000, 'top', 0, NULL, '{}')""",
+    )
+    client = MarketClient(
+        db, catalog, ttl=45, rate_limit_rps=1000, session=FakeSession([]),
+        sleep=fake_time.sleep, clock=fake_time.clock, wall_clock=fake_time.wall_clock,
+        backoff_base=0.0,
+    )
+    q = client.cached_quote("id-plain")
+    assert q is not None and q.platinum == 7 and q.per_trade == 1 and q.unit_price == 7.0
