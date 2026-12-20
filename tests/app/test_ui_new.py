@@ -173,7 +173,7 @@ def test_size_selector_and_price_badges_units(qapp):
     assert got == ["large"]  # no duplicate signal
     badges = PriceBadges()
     badges.set_prices({"gold": 10, "silver": 5, "bronze": 2, "avg": 4.2, "have": 3})
-    assert badges.texts() == {"gold": "● 10", "silver": "● 5", "bronze": "● 2", "avg": "≈ 4,2"}
+    assert badges.texts() == {"gold": "● 10", "silver": "◆ 5", "bronze": "▲ 2", "avg": "≈ 4,2"}
     badges.set_prices({"gold": None, "silver": None, "bronze": None, "avg": None, "have": 0})
     assert badges.texts() == {"gold": "—", "silver": "—", "bronze": "—", "avg": "—"}
     assert price_headers() is not None and price_legend() is not None

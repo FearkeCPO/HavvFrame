@@ -62,11 +62,13 @@ class SizeSelector(QWidget):
 
 # --------------------------------------------------------------------------- relic price badges
 _COLORS = {
-    "gold": {"fg": "#f6d996", "bg": "#3a2f17", "border": "#7a6333"},
-    "silver": {"fg": "#dfe6f2", "bg": "#26303f", "border": "#5a6a80"},
-    "bronze": {"fg": "#e3a878", "bg": "#33251a", "border": "#7c5333"},
+    "gold": {"fg": "#f8dd96", "bg": "#3b2e12", "border": "#a0813b"},
+    "silver": {"fg": "#e4ebf6", "bg": "#223141", "border": "#74879f"},
+    "bronze": {"fg": "#efb07d", "bg": "#382217", "border": "#a36138"},
     "avg": {"fg": theme.TEXT_DIM, "bg": "transparent", "border": "transparent"},
 }
+# Non-colour cue for the three metals (also distinguishes gold/bronze for CVD).
+_GLYPHS = {"gold": "●", "silver": "◆", "bronze": "▲"}
 _TIPS = {
     "gold": "Золото — самая дорогая редкая (Rare) награда реликвии",
     "silver": "Серебро — самая дорогая необычная (Uncommon) награда реликвии",
@@ -79,7 +81,7 @@ _COMPACT_WIDTHS = {"gold": 52, "silver": 52, "bronze": 52, "avg": 58}
 
 def _label_style(key: str, empty: bool = False) -> str:
     st = _COLORS[key]
-    base = "border-radius: 6px; font-size: 12px; padding: 0px 2px;"
+    base = "border-radius: 6px; font-size: 13px; font-weight: 600; padding: 0px 2px;"
     if empty:
         return f"color: {theme.TEXT_MUTED}; background: transparent; border: 1px solid transparent; {base}"
     return f"color: {st['fg']}; background: {st['bg']}; border: 1px solid {st['border']}; {base}"
@@ -104,7 +106,7 @@ class PriceBadges(QWidget):
         for key in ("gold", "silver", "bronze", "avg"):
             lab = QLabel("—")
             lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            lab.setFixedHeight(22)
+            lab.setFixedHeight(24)
             lab.setFixedWidth(int(w.get(key, 62)))
             lab.setStyleSheet(_label_style(key, empty=True))
             lab.setToolTip(_TIPS[key])
@@ -121,7 +123,7 @@ class PriceBadges(QWidget):
                 lab.setText(f"≈ {val:.1f}".replace(".", ","))
                 lab.setStyleSheet(_label_style(key))
             else:
-                lab.setText(f"● {int(val)}")
+                lab.setText(f"{_GLYPHS[key]} {int(val)}")
                 lab.setStyleSheet(_label_style(key))
 
     def texts(self) -> dict[str, str]:
@@ -140,7 +142,7 @@ def price_headers(compact: bool = False) -> QWidget:
         lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lab.setFixedWidth(int(w.get(key, 62)))
         col = _COLORS[key]["fg"] if key != "avg" else theme.TEXT_MUTED
-        lab.setStyleSheet(f"color: {col}; font-size: 10.5px;")
+        lab.setStyleSheet(f"color: {col}; font-size: 12px; font-weight: 600;")
         lab.setToolTip(_TIPS[key])
         lay.addWidget(lab)
     return box
@@ -149,12 +151,14 @@ def price_headers(compact: bool = False) -> QWidget:
 def price_legend() -> QLabel:
     """One-line legend: what the coloured dots / ≈ mean (shown above relic lists)."""
     lab = QLabel(
-        f'<span style="color: #f6d996">● золото</span>&nbsp;&nbsp;'
-        f'<span style="color: #dfe6f2">● серебро</span>&nbsp;&nbsp;'
-        f'<span style="color: #e3a878">● бронза</span>&nbsp;&nbsp;'
+        f'<span style="color: #808ca0">Цены наград:</span>&nbsp;&nbsp;'
+        f'<span style="color: #f8dd96">● золото</span>&nbsp;&nbsp;'
+        f'<span style="color: #e4ebf6">◆ серебро</span>&nbsp;&nbsp;'
+        f'<span style="color: #efb07d">▲ бронза</span>'
+        f'<span style="color: #808ca0"> — макс. по редкости</span>&nbsp;&nbsp;·&nbsp;&nbsp;'
         f'<span style="color: {theme.TEXT_DIM}">≈ среднее</span>'
-        f'<span style="color: {theme.TEXT_MUTED}"> — макс. цена награды реликвии этой редкости</span>'
     )
     lab.setTextFormat(Qt.TextFormat.RichText)
     lab.setObjectName("muted")
+    lab.setStyleSheet("font-size: 11.5px;")
     return lab
