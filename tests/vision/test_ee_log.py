@@ -21,7 +21,7 @@ def _kinds(events):
 @pytest.mark.parametrize(
     ("line", "kind", "uid"),
     [
-        ("10512.330 Sys [Info]: VoidProjections: OpenVoidProjectionRewardScreenRMI", "open", ""),
+        ("10512.330 Sys [Info]: VoidProjections: OpenVoidProjectionRewardScreenRMI", "open_rmi", ""),
         ("11046.218 Sys [Info]: VoidProjections: OpenVoidProjectionRewardScreen - PostMigration: 0", "open", ""),
         ("10512.350 Script [Info]: ProjectionRewardChoice.lua: Relic rewards initialized", "open", ""),
         ("10512.736 Script [Info]: ProjectionRewardChoice.lua: Got rewards", "ready", ""),
@@ -87,7 +87,8 @@ def test_parse_relic_uid_only_from_resourceloader():
 def test_live_log_marker_counts(live_log, live_events):
     kinds = _kinds(live_events)
     assert kinds.count("ready") == 3, "3 reward screens in the live log"
-    assert kinds.count("open") == 6, "2 open markers per screen (Open... + Relic rewards initialized)"
+    assert kinds.count("open") == 4, "real open: 3x Relic rewards initialized + 1 PostMigration"
+    assert kinds.count("open_rmi") == 2, "0.3.13: RMI is a separate early kind (2 screens)"
     assert kinds.count("close") == 4, "3 shut down + 1 CloseVoid"
     assert kinds.count("end_of_match") == 3, "EndOfMatch fallback marker is a separate kind"
     assert kinds.count("reset") == 3, "3 EndSession lines"
@@ -143,7 +144,7 @@ def _lines(*lines: str) -> bytes:
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
-OPEN = "100.000 Sys [Info]: VoidProjections: OpenVoidProjectionRewardScreenRMI"
+OPEN = "100.000 Script [Info]: ProjectionRewardChoice.lua: Relic rewards initialized"
 READY = "100.100 Script [Info]: ProjectionRewardChoice.lua: Got rewards"
 CLOSE = "115.000 Script [Info]: ProjectionRewardChoice.lua: Relic reward screen shut down"
 

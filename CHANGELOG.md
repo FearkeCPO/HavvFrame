@@ -3,6 +3,47 @@
 Все заметные изменения HavvFrame. Формат — по мотивам [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [0.3.13] — 2026-12-20
+
+HUD наград: починены «одна “?”-плашка вместо 4 карточек» и «залипание» раскладки; RMI-анонс больше не
+запускает OCR раньше экрана.
+
+### Fixed
+
+- **RMI-анонс не считается `open`** (`game/ee_log.py`): `OpenVoidProjectionRewardScreenRMI` → отдельный
+  kind `open_rmi`. Он по-прежнему открывает state machine, но **не взводит OCR-watchdog** (watchdog —
+  только по `Relic rewards initialized` / `PostMigration`). Live 23:25:46.805 RMI пришёл за 5.008 с до
+  настоящего экрана (init 23:25:51.011, `Got rewards` 23:25:51.309) — watchdog срабатывал через 1 с,
+  и OCR шёл по предыдущему экрану / анимации появления карточек.
+- **watchdog 1.0 → 2.0 с**: `Got rewards` обычно через 0.26–0.52 с после init, но 22:10 было 1.117 с —
+  watchdog успевал на 0.12 с раньше, и `Got rewards` терялся (`SM ready ignored: already READY`).
+- **watch-цикл умеет исправлять раскладку** (`app.py`): при смене числа карточек новая раскладка
+  принимается, если она явно лучше: больше `ok`-карточек (и auto, или ≥2 ok), либо оба 0 ok и новая
+  auto-раскладка с большим числом карточек (1-card underline → настоящие 4 text). При уменьшении count
+  требуется новый `ok` ≥ old+2 (4×2→3×3 не «съедает» колонку). Раньше mismatch просто игнорировался:
+  в 23:25 все 6 watch-попыток видели 4 карточки, но `4 != 1` → HUD висел с одной «?» 12.6 с до deadline.
+- **Поздний `Got rewards` после watchdog перезапускает OCR** (`_watchdog_ready` + `_late_got_rewards`):
+  state machine больше не «глотает» настоящий ready (`SM ready ignored`) — сессия OCR перезапускается
+  с новым token, свежим deadline 15.8 с и пилюлей; дубль `Got rewards` (dbwin шлёт строку дважды) рестарт
+  не повторяет. Закрывает и документированный случай init→Got 15.43 с.
+- **0-ok «?»-плашки от underline-детекта — только для ≥2 карточек**: одиночная центрированная линия —
+  это то, как выглядит полуотрисованный 4-карточный экран (в 23:25 ложный 1-card underline-fit дал одну
+  «?»-плашку). Настоящие Requiem-экраны — 3 карточки; 1-card награда идёт text-путём. (Гейтить по
+  recall/max_deviation нельзя: у underline-результата это текстовые статистики.)
+- `ocr_watch_attempts` 6 → 8 (watch успевает дождаться медленного экрана; deadline 15.8 с всё равно
+  остановит).
+- **Логи**: `method=text|underline` в `OCR attempt`; `new_ok/method/conf` в `OCR watch ... attempt ignored`;
+  `method` в adopt-логе.
+- **Ревью-фиксы** (`docs/dev/review_0313.md`): 0-ok text-раскладка больше не затирает валидный
+  underline-«?» HUD (Requiem 3 карточки — ложный text-fit 4 @0.80 не скрывает его навсегда);
+  длинный 6-секундный RMI-fallback (RMI с потерянными init+Got всё же получит OCR); 20-секундный
+  OPEN-таймаут стартует от настоящего `open`, а не от RMI; `refresh_ready` обновляет `_last_ready`.
+- Тесты: +18 (`test_ee_log` — `open_rmi`/counts; `test_ocr_watch` — adopt 1→4, 4×2→3×2, 4×2→3×3, late Got
+  restart, дубль Got, 3→4 0-ok hidden; `test_app_resilience` — RMI без watchdog, RMI→init→ready,
+  ready без open, RMI→Got без init, delay 2.0; `test_ocr_attempt_ranking` — n=1 underline 0 ok скрыт
+  (watchdog/обычный путь), n=2 показывается; `test_state_machine` — refresh_ready).
+  Итог: **596 passed, 1 skipped**; чистый клон — 586 passed, 11 skipped.
+
 ## [0.3.12] — 2026-12-20
 
 Реликвии: кнопка направления скрыта там, где не работает; соло — без «идёт подсчёт».
@@ -795,3 +836,4 @@ Tesseract 5 с русской моделью (`rus`), включается ав�
 [0.3.10]: #0310--2026-12-20
 [0.3.11]: #0311--2026-12-20
 [0.3.12]: #0312--2026-12-20
+[0.3.13]: #0313--2026-12-20

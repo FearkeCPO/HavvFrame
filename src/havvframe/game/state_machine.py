@@ -189,9 +189,13 @@ class RewardStateMachine:
                 self._call(self.on_show)
             return self.state
 
-        if kind == "open":
+        if kind in ("open", "open_rmi"):  # 0.3.13: RMI pre-announcement counts as open
             if self.state == IDLE:
                 self.state = OPEN
+                self.t_open = now
+            elif self.state == OPEN and kind == "open":
+                # 0.3.13: an RMI can pre-announce the screen by seconds — the real
+                # `open` starts the 20 s OPEN budget, not the RMI.
                 self.t_open = now
             # A duplicate open marker (RMI + "Relic rewards initialized", or a
             # "Created ...swf" echo) while OPEN/READY must not restart anything.
@@ -251,6 +255,21 @@ class RewardStateMachine:
             return self.state
 
         return self.state
+
+    def refresh_ready(self, now: Optional[float] = None) -> bool:
+        """0.3.13: the real `Got rewards` came after a watchdog-forced READY.
+
+        The screen is only now fully populated, so restart the 15.8 s deadline.
+        Returns True when the machine was READY (otherwise nothing is changed).
+        """
+        if self.state != READY:
+            return False
+        now = self.clock() if now is None else float(now)
+        self.t_ready = now
+        self.deadline = now + self.ready_timeout
+        self._last_ready = now
+        logger.info("SM ready refreshed (late Got rewards): now=%.3f deadline=%.3f", now, self.deadline)
+        return True
 
     def tick(self, now: Optional[float] = None) -> str:
         """Expire a stale READY / SCREEN_OPEN screen; returns the state."""

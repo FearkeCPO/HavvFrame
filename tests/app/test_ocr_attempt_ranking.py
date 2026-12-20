@@ -320,3 +320,71 @@ def test_on_show_is_forwarded_even_before_cards(make_app):
     app._cards = []
     app._on_show()
     assert app._overlay.shows == 1
+
+
+# --------------------------------------------------------------------------- 0.3.13: single-card underline guard
+def test_single_card_underline_zero_ok_is_hidden_watchdog(make_app):
+    """A lone 1-card underline fit with 0 ok is a half-rendered screen, not a reward.
+
+    Live 23:25: 4 cards on screen; a transitional frame gave an auto underline
+    layout of 1 card with 0 ok -> the HUD showed one "?" plate.  A 0-ok "?" plate
+    from the underline geometry is now trusted only for 2+ cards (Requiem mods are
+    3-card screens).
+    """
+    from types import SimpleNamespace
+
+    app = make_app()
+    app._overlay = _FakeOverlay()
+    app._demo_active = True
+    app._watchdog_mode = True
+    layout = replace(
+        ScreenLayout.for_size(1920, 1080, ui_scale=1.0, card_count=1),
+        auto_detected=True,
+    )
+    app._last_layout = layout
+    app._last_detect_method = "underline"
+    det = SimpleNamespace(method="underline", confidence=0.90)
+    app._last_detection = det
+
+    app._handle_ocr_done(app._session, [RewardCard(index=0, status="unknown")])
+
+    assert app._watchdog_mode is False
+    assert app._cards == []
+    assert app._last_layout is None
+    assert app._overlay.calls == []
+
+
+def test_single_card_underline_zero_ok_is_hidden_normal_path(make_app):
+    from types import SimpleNamespace
+
+    app = make_app()
+    app._overlay = _FakeOverlay()
+    app._demo_active = True
+    layout = replace(
+        ScreenLayout.for_size(1920, 1080, ui_scale=1.0, card_count=1),
+        auto_detected=True,
+    )
+    app._last_layout = layout
+    app._last_detect_method = "underline"
+    app._last_detection = SimpleNamespace(method="underline", confidence=0.90)
+    app._handle_ocr_done(app._session, [RewardCard(index=0, status="unknown")])
+    assert app._cards == []
+    assert app._overlay.calls == []
+
+
+def test_two_card_underline_zero_ok_still_shows_question_plates(make_app):
+    from types import SimpleNamespace
+
+    app = make_app()
+    app._overlay = _FakeOverlay()
+    app._demo_active = True
+    layout = replace(
+        ScreenLayout.for_size(1920, 1080, ui_scale=1.0, card_count=2),
+        auto_detected=True,
+    )
+    app._last_layout = layout
+    app._last_detect_method = "underline"
+    app._last_detection = SimpleNamespace(method="underline", confidence=0.90)
+    app._handle_ocr_done(app._session, [RewardCard(index=i, status="unknown") for i in range(2)])
+    assert len(app._cards) == 2
+    assert app._overlay.calls

@@ -326,3 +326,32 @@ def test_snapshot_reflects_state():
     sm.handle_event(EELogEvent("close", ""), now=4.0)
     snap2 = sm.snapshot()
     assert snap2.state == IDLE and not snap2.visible and snap2.relic_uids == []
+
+
+def test_refresh_ready_extends_deadline_and_is_noop_when_idle():
+    """0.3.13: a late real `Got rewards` restarts the 15.8 s READY deadline."""
+    sm = RewardStateMachine(ready_timeout=15.8, clock=lambda: 100.0)
+    assert sm.refresh_ready(now=100.0) is False  # IDLE -> no-op
+    sm.handle_event(parse_ee_line("100.000 Script [Info]: ProjectionRewardChoice.lua: Relic rewards initialized"), now=100.0)
+    sm.handle_event(parse_ee_line("100.400 Script [Info]: ProjectionRewardChoice.lua: Got rewards"), now=100.4)
+    assert sm.state == READY and sm.deadline == 116.2
+    assert sm.refresh_ready(now=110.0) is True
+    assert sm.deadline == 125.8 and sm.t_ready == 110.0
+    # the old deadline (116.2) no longer expires the screen
+    sm.tick(now=117.0)
+    assert sm.state == READY
+    sm.tick(now=126.0)
+    assert sm.state == IDLE
+
+
+def test_rmi_does_not_start_the_open_timeout():
+    """Review R2: the 20 s OPEN budget starts at the real `open`, not at the RMI."""
+    sm = RewardStateMachine(open_timeout=20.0, clock=lambda: 0.0)
+    sm.handle_event(parse_ee_line("0.000 Sys [Info]: VoidProjections: OpenVoidProjectionRewardScreenRMI"), now=0.0)
+    assert sm.state == OPEN and sm.t_open == 0.0
+    sm.handle_event(parse_ee_line("10.000 Script [Info]: ProjectionRewardChoice.lua: Relic rewards initialized"), now=10.0)
+    assert sm.state == OPEN and sm.t_open == 10.0
+    sm.tick(now=25.0)
+    assert sm.state == OPEN, "15 s after the real open — no expiry yet"
+    sm.tick(now=30.5)
+    assert sm.state == IDLE

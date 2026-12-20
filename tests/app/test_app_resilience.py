@@ -233,3 +233,144 @@ def test_watchdog_does_nothing_when_already_ready(make_app):
     app._on_open_watchdog()
     assert app._watchdog_mode is False
     assert rec.calls == 0
+
+
+# --------------------------------------------------------------------------- 0.3.13: RMI pre-announcement
+def test_open_rmi_does_not_arm_watchdog_but_opens_state(make_app):
+    """OpenVoidProjectionRewardScreenRMI is a pre-announcement, not a screen.
+
+    Live 23:25:46.805 RMI -> real init only at 23:25:51.011 (`Relic rewards
+    initialized`) -> `Got rewards` 23:25:51.309.  Arming the 1 s watchdog on the
+    RMI made OCR run on the previous screen / card animation.  The RMI still opens
+    the state machine; the watchdog is armed only by the real `open` marker.
+    """
+    from havvframe.game.ee_log import EELogEvent
+
+    app = make_app()
+    rmi = EELogEvent(
+        "open_rmi", "39288.820 Sys [Info]: VoidProjections: OpenVoidProjectionRewardScreenRMI"
+    )
+    app._handle_ee_event(rmi, source="file")
+    assert app.state_machine.state == "screen_open"
+    assert app._open_watchdog.isActive(), "RMI arms only the LONG fallback"
+    assert app._open_watchdog.interval() == 6000, "RMI must not arm the short 2 s watchdog"
+
+    init = EELogEvent(
+        "open", "39293.828 Script [Info]: ProjectionRewardChoice.lua: Relic rewards initialized"
+    )
+    app._handle_ee_event(init, source="file")
+    assert app._open_watchdog.isActive(), "the real open marker arms the watchdog"
+    assert app._open_watchdog.interval() == 2000
+
+    app._handle_ee_event(
+        EELogEvent("ready", "39294.348 Script [Info]: ProjectionRewardChoice.lua: Got rewards"),
+        source="dbwin",
+    )
+    assert app.state_machine.state == "ready"
+    assert not app._open_watchdog.isActive()
+
+
+def test_rmi_then_real_open_is_not_stale_and_ready_arrives_normally(make_app, wait_until):
+    """Full 23:25 sequence: RMI ignored for timing, init -> ready -> OCR happens once."""
+    from havvframe.game.ee_log import EELogEvent
+
+    app = make_app()
+    cards = [
+        RewardCard(index=0, status="ok", ru_name="А", score=100.0),
+        RewardCard(index=1, status="ok", ru_name="Б", score=100.0),
+    ]
+    rec = FakeRecognizer(cards)
+    app._get_recognizer = lambda: rec  # type: ignore[method-assign]
+    app.ocr_initial_delay = 0.0
+    app.ocr_retry_delay = 0.0
+    app.ocr_max_attempts = 1
+    app.ocr_watch_attempts = 0
+
+    app._handle_ee_event(
+        EELogEvent("open_rmi", "39288.820 Sys [Info]: VoidProjections: OpenVoidProjectionRewardScreenRMI"),
+        source="file",
+    )
+    assert app.state_machine.state == "screen_open"
+    assert app._open_watchdog.interval() == 6000  # long RMI fallback only
+
+    app._handle_ee_event(
+        EELogEvent("open", "39293.828 Script [Info]: ProjectionRewardChoice.lua: Relic rewards initialized"),
+        source="file",
+    )
+    app._handle_ee_event(
+        EELogEvent("ready", "39294.348 Script [Info]: ProjectionRewardChoice.lua: Got rewards"),
+        source="dbwin",
+    )
+    assert wait_until(lambda: len(app._cards) == 2, timeout=5.0)
+    assert app.state_machine.state == "ready"
+    assert app._watchdog_mode is False
+
+
+def test_ready_without_open_triggers_ocr(make_app, wait_until):
+    """0.3.13: a real `Got rewards` from IDLE starts OCR even without an `open` marker."""
+    app = make_app()
+    cards = [
+        RewardCard(index=0, status="ok", ru_name="А", score=100.0),
+        RewardCard(index=1, status="ok", ru_name="Б", score=100.0),
+    ]
+    rec = FakeRecognizer(cards)
+    app._get_recognizer = lambda: rec  # type: ignore[method-assign]
+    app._handle_ee_event(_ready_line(), source="dbwin")
+    assert app.state_machine.state == "ready"
+    assert wait_until(lambda: len(app._cards) == 2, timeout=5.0)
+    assert rec.calls == 1
+
+
+def test_rmi_then_got_rewards_without_init_triggers_ocr(make_app, wait_until):
+    """RMI (no watchdog) -> Got rewards: ready from OPEN still starts OCR once."""
+    from havvframe.game.ee_log import EELogEvent
+
+    app = make_app()
+    cards = [
+        RewardCard(index=0, status="ok", ru_name="А", score=100.0),
+        RewardCard(index=1, status="ok", ru_name="Б", score=100.0),
+    ]
+    rec = FakeRecognizer(cards)
+    app._get_recognizer = lambda: rec  # type: ignore[method-assign]
+    app._handle_ee_event(
+        EELogEvent("open_rmi", "39288.820 Sys [Info]: VoidProjections: OpenVoidProjectionRewardScreenRMI"),
+        source="file",
+    )
+    assert app.state_machine.state == "screen_open"
+    assert app._open_watchdog.interval() == 6000  # long RMI fallback only
+    app._handle_ee_event(_ready_line(), source="dbwin")
+    assert app.state_machine.state == "ready"
+    assert wait_until(lambda: len(app._cards) == 2, timeout=5.0)
+    assert app._watchdog_mode is False
+    assert rec.calls == 1
+
+
+def test_watchdog_delay_is_two_seconds(make_app):
+    """0.3.13: init -> Got took 1.117 s once (22:10); the watchdog must wait 2.0 s."""
+    app = make_app()
+    assert app.open_watchdog_delay == 2.0
+    app._handle_ee_event(_open_line(), source="dbwin")
+    assert app._open_watchdog.isActive()
+    assert app._open_watchdog.interval() == 2000
+
+
+def test_rmi_only_long_fallback_starts_ocr(make_app, wait_until):
+    """Review R2: RMI with lost init+Got still gets OCR via the 6 s fallback."""
+    from havvframe.game.ee_log import EELogEvent
+
+    app = make_app()
+    cards = [
+        RewardCard(index=0, status="ok", ru_name="А", score=100.0),
+        RewardCard(index=1, status="ok", ru_name="Б", score=100.0),
+    ]
+    rec = FakeRecognizer(cards)
+    app._get_recognizer = lambda: rec  # type: ignore[method-assign]
+    app._handle_ee_event(
+        EELogEvent("open_rmi", "39288.820 Sys [Info]: VoidProjections: OpenVoidProjectionRewardScreenRMI"),
+        source="file",
+    )
+    assert app._open_watchdog.isActive() and app._open_watchdog.interval() == 6000
+    app._on_open_watchdog()  # simulate the long timer firing while still OPEN
+    assert app.state_machine.state == "ready" and app._watchdog_mode is True
+    assert wait_until(lambda: len(app._cards) == 2, timeout=5.0)
+    assert rec.calls == 1

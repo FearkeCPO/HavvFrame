@@ -186,7 +186,10 @@ class HavvFrameApp(QObject):
         #: is not confidently recognised ("?"), re-capture every ~1 s and merge the
         #: result per card (a hover tooltip may have spoiled one attempt; a later
         #: capture after the mouse moved picks the name up).  Tests set this to 0.
-        self.ocr_watch_attempts = 6
+        # 0.3.13: 8 instead of 6 — the watchdog can start up to ~2 s before the
+        # cards are populated and a slow host `Got rewards` is documented at 15.4 s;
+        # the READY deadline (15.8 s) stops the loop anyway.
+        self.ocr_watch_attempts = 8
         self.ocr_watch_interval = 1.0
         # EE.log file events older than this (vs the newest line in the same read)
         # are ignored: the log flushes in bursts, sometimes all at close time.
@@ -195,8 +198,17 @@ class HavvFrameApp(QObject):
         # EE.log can flush 15 s late; `Relic rewards initialized` arrives ~0.5-0.8 s
         # before `Got rewards`.  If no ready arrives in time, start OCR from open
         # (the HUD is shown only if at least one card is read - see _handle_ocr_done).
-        self.open_watchdog_delay = 1.0
+        # 0.3.13: `Got rewards` normally comes 0.30-0.45 s after the screen init,
+        # but live 22:10 it took 1.115 s — a 1.0 s watchdog fired 0.1 s early and
+        # OCR started on the card-reveal animation.  2.0 s leaves headroom.
+        self.open_watchdog_delay = 2.0
+        #: 0.3.13: `open_rmi` is a pre-announcement — it only arms this LONG fallback
+        #: (normally init/Got arrive well within it; covers RMI with lost init+Got).
+        self.rmi_watchdog_delay = 6.0
         self._watchdog_mode = False
+        #: 0.3.13: READY came from the open watchdog (no real `Got rewards` yet).
+        #: Kept until a real `Got rewards` arrives (restart OCR once) or on close.
+        self._watchdog_ready = False
         self._overlay: Optional[HudOverlay] = None
         self._overlay_offset_kwargs = False
         if create_overlay:
@@ -483,17 +495,36 @@ class HavvFrameApp(QObject):
                 )
                 return
         log.info("EE event [%s] kind=%s ts=%s text=%r", source, ev.kind, ts, str(ev.text)[:160])
-        if self._demo_active and ev.kind in ("open", "ready", "close", "reset"):
+        if self._demo_active and ev.kind in ("open", "open_rmi", "ready", "close", "reset"):
             self._end_demo()
         if ev.kind == "ready":
             self._watchdog_mode = False
+            if self._watchdog_ready and self.state_machine.state == READY:
+                # 0.3.13: the REAL `Got rewards` arrived after a watchdog-forced
+                # READY (the watchdog started OCR on a possibly half-rendered
+                # screen).  Restart the OCR pass with a fresh deadline so an early
+                # / wrong result is corrected (documented init -> Got 15.4 s case).
+                self._late_got_rewards()
+                self.status_changed.emit()
+                return
+            self._watchdog_ready = False
         self.state_machine.handle_event(ev)
         if ev.kind == "open":
+            # 0.3.13: only a real `open` (Relic rewards initialized / PostMigration)
+            # arms the 2 s watchdog.  `open_rmi` is a pre-announcement that can lead
+            # the real screen by seconds — arming the short watchdog on it made OCR
+            # run too early (live 23:25: RMI 5.0 s before init).
             if self.state_machine.state == OPEN:
                 self._arm_open_watchdog()
+        elif ev.kind == "open_rmi":
+            # RMI alone: only a LONG fallback (6 s), so a lost init+Got still gets
+            # an OCR attempt (review R2).  init restarts the timer to 2 s; ready
+            # stops it.
+            if self.state_machine.state == OPEN and not self._open_watchdog.isActive():
+                self._arm_open_watchdog(self.rmi_watchdog_delay)
         elif ev.kind in ("ready", "close", "reset"):
             self._open_watchdog.stop()
-        if ev.kind in ("relic_uid", "open"):
+        if ev.kind in ("relic_uid", "open", "open_rmi"):
             self._prefetch_current_pool()
         self.status_changed.emit()
 
@@ -597,13 +628,14 @@ class HavvFrameApp(QObject):
                         attempt=attempt,
                     )
                     log.info(
-                        "OCR attempt %d/%d: %d/%d ok, score=%.1f, detect=%s, conf=%.2f, cards=%d",
+                        "OCR attempt %d/%d: %d/%d ok, score=%.1f, detect=%s, method=%s, conf=%.2f, cards=%d",
                         attempt + 1,
                         attempts,
                         ok,
                         total,
                         score,
                         "auto" if auto else "fallback",
+                        str(getattr(det, "method", "") or "") or "-",
                         confidence,
                         total,
                     )
@@ -636,8 +668,12 @@ class HavvFrameApp(QObject):
                 # when all cards are ok, the screen closes, or the budget is spent.
                 watch = max(0, int(self.ocr_watch_attempts))
                 interval = max(0.05, float(self.ocr_watch_interval))
+
+                def _ok_count(items: list[RewardCard]) -> int:
+                    return sum(1 for c in items if c.status == "ok")
+
                 for w in range(watch):
-                    ok_now = sum(1 for c in merged if c.status == "ok")
+                    ok_now = _ok_count(merged)
                     if ok_now >= len(merged):
                         break
                     time.sleep(interval)
@@ -652,15 +688,83 @@ class HavvFrameApp(QObject):
                         len(merged),
                     )
                     cards = recognizer.recognize(pool=pool_items, local_item=local)
+                    new_layout = getattr(recognizer, "last_layout", None)
+                    new_det = getattr(recognizer, "last_detection", None)
+                    new_method = str(getattr(new_det, "method", "") or "")
                     if len(cards) != len(merged):
-                        log.info(
-                            "OCR watch: card count %d != %d - attempt ignored",
-                            len(cards),
-                            len(merged),
+                        # 0.3.13: allow the watch to FIX a wrong initial layout.
+                        # The first OCR can run too early (RMI pre-announcement /
+                        # card-reveal animation): live 23:25 it locked a false
+                        # 1-card "underline" layout and then rejected the real
+                        # 4-card recognition for the whole watch loop.  Adopt a
+                        # different card count only when it is clearly better:
+                        #   * more `ok` cards than now, or
+                        #   * both have 0 ok and the new one is auto-detected with
+                        #     more cards (e.g. 1-card underline false positive ->
+                        #     real 4-card text-fit layout).
+                        new_ok = _ok_count(cards)
+                        new_auto = bool(getattr(new_layout, "auto_detected", False))
+                        take = bool(
+                            new_ok > ok_now
+                            and (new_auto or new_ok >= 2)
+                            and new_layout is not None
                         )
+                        # 0.3.13: shrinking the card count is riskier (a card may
+                        # just be hidden behind a tooltip) — demand a clear gain
+                        # (at least 2 more ok cards), e.g. 4x2 -> 3x3 stays as is.
+                        if take and len(cards) < len(merged) and new_ok < ok_now + 2:
+                            take = False
+                        if (
+                            not take
+                            and ok_now == 0
+                            and new_ok == 0
+                            and new_auto
+                            and new_layout is not None
+                            and len(cards) > len(merged)
+                        ):
+                            # 0.3.13 / review R1: never let a 0-ok *text-fit*
+                            # layout wipe a valid >=2-card underline "?" HUD
+                            # (Requiem 3 underline -> false text 4 @0.80 would
+                            # hide the HUD for the rest of the screen and could
+                            # never come back: 3 < 4 and still 0 ok).
+                            # Allowed: a 1-card underline false positive -> the
+                            # real text layout; or underline -> underline growth.
+                            if (
+                                best_method == "underline"
+                                and len(merged) >= 2
+                                and new_method != "underline"
+                            ):
+                                take = False
+                            else:
+                                take = True
+                        if not take:
+                            log.info(
+                                "OCR watch: card count %d != %d (new_ok=%d, method=%s, conf=%.2f) - attempt ignored",
+                                len(cards),
+                                len(merged),
+                                new_ok,
+                                new_method or "-",
+                                float(getattr(new_det, "confidence", 0.0) or 0.0),
+                            )
+                            continue
+                        log.info(
+                            "OCR watch: layout changed %d -> %d cards (%d ok, method=%s) - adopting new layout",
+                            len(merged),
+                            len(cards),
+                            new_ok,
+                            new_method or "-",
+                        )
+                        merged = list(cards)
+                        best_layout = new_layout
+                        best_det = new_det
+                        best_method = new_method
+                        if self._session == token:
+                            self._last_layout = best_layout
+                            self._last_detect_method = best_method
+                            self._ocr_done.emit(token, list(merged))
                         continue
                     merged, changed = merge_cards(merged, cards)
-                    ok_new = sum(1 for c in merged if c.status == "ok")
+                    ok_new = _ok_count(merged)
                     log.info("OCR watch: %d/%d ok, changed=%s", ok_new, len(merged), bool(changed))
                     if changed and self._session == token:
                         self._last_layout = best_layout
@@ -678,17 +782,20 @@ class HavvFrameApp(QObject):
         log.info("reward screen ready: pool=%d local=%s", len(pool_items or []), bool(local))
 
     # ------------------------------------------------------------------ open watchdog
-    def _arm_open_watchdog(self) -> None:
+    def _arm_open_watchdog(self, delay: Optional[float] = None) -> None:
         """Start (or restart) the fallback OCR timer for an `open` event."""
-        delay_ms = int(max(100, int(self.open_watchdog_delay * 1000)))
+        value = self.open_watchdog_delay if delay is None else float(delay)
+        delay_ms = int(max(100, int(value * 1000)))
         self._open_watchdog.start(delay_ms)
 
     def _on_open_watchdog(self) -> None:
         """No `Got rewards` arrived after `open` - try OCR starting from the open event.
 
         DBWIN loses some lines on some systems and EE.log can be flushed 15 s late,
-        so the single `Got rewards` line is not a reliable trigger.  `open` comes
-        ~0.5-0.8 s earlier; by the time this timer fires the cards are rendered.
+        so the single `Got rewards` line is not a reliable trigger.  `open` (Relic
+        rewards initialized) precedes `Got rewards` by 0.3-0.5 s normally (1.1 s was
+        seen), hence the 2.0 s delay; by then the cards are rendered.  `open_rmi`
+        arms only a long 6 s fallback (0.3.13).
         A screen without rewards (a "stay/extract" prompt that gets force-closed)
         produces 0 recognised cards and is then NOT shown (see _handle_ocr_done).
         """
@@ -696,17 +803,43 @@ class HavvFrameApp(QObject):
             return
         if self.state_machine.state != OPEN:
             return
+        waited = float(self._open_watchdog.interval()) / 1000.0 or float(self.open_watchdog_delay)
         log.info(
             "open watchdog: no 'Got rewards' within %.1fs - trying OCR from 'open'",
-            self.open_watchdog_delay,
+            waited,
         )
         self._watchdog_mode = True
-        self.state_machine.handle_event(
-            EELogEvent("ready", "watchdog: open + %.1fs" % self.open_watchdog_delay)
-        )
+        self.state_machine.handle_event(EELogEvent("ready", "watchdog: open + %.1fs" % waited))
         if self.state_machine.state != READY:
             self._watchdog_mode = False
             log.info("open watchdog: state is %s (not ready) - skipped", self.state_machine.state)
+        else:
+            self._watchdog_ready = True
+
+    def _late_got_rewards(self) -> None:
+        """0.3.13: real `Got rewards` after the watchdog had already forced READY.
+
+        Restart the OCR session (new token invalidates the old worker, fresh 15.8 s
+        deadline, loading pill) — the watchdog's early scan may have missed cards
+        or picked a transitional layout.
+        """
+        log.info("late 'Got rewards' after watchdog READY - restarting OCR")
+        self._watchdog_ready = False
+        try:
+            self.state_machine.refresh_ready()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if self._overlay is not None:
+                self._overlay.clear()
+        except Exception:  # noqa: BLE001
+            pass
+        self._cards = []
+        self._last_layout = None
+        self._last_detect_method = ""
+        pool = list(self.state_machine.relic_uids)
+        local = self.state_machine.local_reward
+        self._on_screen_ready(pool, local)
 
     def _on_show(self) -> None:
         if self._overlay is not None:
@@ -735,6 +868,7 @@ class HavvFrameApp(QObject):
         self._cards = []
         self._last_layout = None
         self._last_detect_method = ""
+        self._watchdog_ready = False
         if self._overlay is not None:
             self._overlay.clear()
 
@@ -802,16 +936,25 @@ class HavvFrameApp(QObject):
         auto_layout = bool(getattr(self._last_layout, "auto_detected", False))
         ok_count = sum(1 for c in out if c.status == "ok")
         underline_layout = auto_layout and method == "underline"
+        # 0.3.13: a 0-ok "?" plate is trusted only from the reward-underline geometry
+        # AND only for 2+ cards.  A single centred underline is exactly what a
+        # half-rendered 4-card screen looks like (live 23:25: false 1-card underline
+        # fit -> one "?" plate).  Real unlabeled cards (Requiem mods) are 3-card
+        # screens; a genuine 1-card reward is matched by text, not by this path.
+        underline_plates_ok = underline_layout and len(out) >= 2
         if self._watchdog_mode:
             self._watchdog_mode = False
             # 0.3.9: only the reward *underline* geometry proves this is a reward
             # screen when nothing is readable (Requiem mods have no labels).  A
             # text-fit "layout" with 0 ok cards is usually another screen (live
             # solo: the End-of-Mission summary looked like 3 cards -> empty plates).
-            if ok_count == 0 and not underline_layout:
+            if ok_count == 0 and not underline_plates_ok:
                 log.info(
-                    "open watchdog OCR: 0/%d cards recognised and no reward underline - HUD stays hidden",
+                    "open watchdog OCR: 0/%d cards recognised%s - HUD stays hidden",
                     len(out),
+                    " (single-card underline - not confirmed)"
+                    if underline_layout
+                    else " and no reward underline",
                 )
                 self._cards = []
                 self._last_layout = None
@@ -827,11 +970,12 @@ class HavvFrameApp(QObject):
                 )
             else:
                 log.info("open watchdog OCR: %d/%d cards ok - showing HUD", ok_count, len(out))
-        elif ok_count == 0 and auto_layout and method != "underline":
+        elif ok_count == 0 and auto_layout and not underline_plates_ok:
             # 0.3.9: same guard for the normal (`Got rewards`) path: a text-fit
             # layout with nothing recognised is not a reward screen.
             log.info(
-                "auto layout by text fit with 0 ok cards - not a reward screen; HUD stays hidden"
+                "auto layout with 0 ok cards%s - not a reward screen; HUD stays hidden",
+                " (single-card underline)" if underline_layout else " (text fit)",
             )
             self._cards = []
             self._last_layout = None

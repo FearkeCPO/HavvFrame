@@ -3,7 +3,9 @@
 The markers were verified against a live session (see
 ``docs/research/relic-ocr-overlay.md`` §2.2–2.6 and appendix A):
 
-* ``open``  - ``OpenVoidProjectionRewardScreen*`` or ``Relic rewards initialized``
+* ``open``  - ``OpenVoidProjectionRewardScreen`` or ``Relic rewards initialized``
+* ``open_rmi`` - ``OpenVoidProjectionRewardScreenRMI``: early network pre-announcement
+  (opens the state machine, but never arms the OCR watchdog — 0.3.13)
 * ``ready`` - ``ProjectionRewardChoice.lua: Got rewards`` (the OCR trigger)
 * ``close`` - ``Relic reward screen shut down`` / ``CloseVoidProjectionRewardScreen``
   / ``EndOfMatch.lua: Initialize`` (fallback)
@@ -41,6 +43,10 @@ __all__ = [
 
 EVENT_KINDS = (
     "open",
+    #: 0.3.13: `OpenVoidProjectionRewardScreenRMI` — a *network pre-announcement* of
+    #: the reward screen; it can lead the real screen by seconds (live 23:25: 5.0 s).
+    #: Opens the state machine like ``open`` but must NOT arm the OCR watchdog.
+    "open_rmi",
     "ready",
     "close",
     "end_of_match",
@@ -124,6 +130,16 @@ def parse_ee_line(line: str) -> Optional[EELogEvent]:
     for needle in _MARK_EOM:
         if needle in body:
             return EELogEvent("end_of_match", raw)
+
+    # --- early RMI pre-announcement ------------------------------------------
+    # `OpenVoidProjectionRewardScreenRMI` is usually 10-20 ms before
+    # `Relic rewards initialized`, but live 2026-12-20 23:25:46.805 it arrived
+    # 5.0 s early (init at 23:25:51.011).  Treated as `open` it armed the 1 s
+    # OCR watchdog too early: OCR ran on the previous screen / card-reveal
+    # animation and locked a false 1-card layout.  Keep it a separate kind so
+    # only a real `open` (init / PostMigration) arms the watchdog.
+    if "OpenVoidProjectionRewardScreenRMI" in body:
+        return EELogEvent("open_rmi", raw)
 
     # --- open / ready ---------------------------------------------------------
     for needle in _MARK_OPEN:
