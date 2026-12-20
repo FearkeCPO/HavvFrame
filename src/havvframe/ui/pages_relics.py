@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 
 from . import theme
 from .data import ERA_ORDER, ERA_RU, RARITY_RU, apply_owned, relic_data, relic_prices
+from .item_icons import key_for as icon_key_for
 
 MAX_ROWS = 250
 _SORT_MODES = [
@@ -44,17 +45,28 @@ class RelicsPage(QWidget):
         self._era = "all"
         self._sort = "default"
         self._relics: list[dict[str, Any]] = []
+        self._stale = True
+        self._sort_dirty = False
         self._view: list[dict[str, Any]] = []
         self._prices: dict[str, dict[str, Any]] = {}
         self._mode_buttons: dict[str, QPushButton] = {}
         self._era_buttons: dict[str, QPushButton] = {}
         self._price_labels: list[tuple[str, dict[str, QLabel]]] = []
+        self._icon_labels: dict[str, list[QLabel]] = {}
+        self._icons = getattr(controller, "icons", None)
+        if self._icons is not None:
+            try:
+                self._icons.icon_ready.connect(self._on_icon_ready)
+            except Exception:
+                pass
         self._build()
         self._timer = QTimer(self)
         self._timer.setInterval(1500)
         self._timer.timeout.connect(self._tick)
         self._timer.start()
-        self.reload()
+        # NB: no reload() here — the page is hidden on startup; it loads lazily in
+        # show_page('relics') (avoids building 250 rows / 300-item prefetch at boot).
+        self._last_rebuild_ts = 0.0
 
     # ------------------------------------------------------------------ build
     def _build(self) -> None:
@@ -149,7 +161,15 @@ class RelicsPage(QWidget):
             apply_owned(self._relics, counts, db)
         except Exception:
             self._relics = []
+        market = self._market()
+        if market is not None and hasattr(market, "warm_cache_from_store"):
+            try:
+                market.warm_cache_from_store()
+            except Exception:
+                pass
+        self._prices = {}
         self._rebuild()
+        self._stale = False
 
     def set_mode(self, key: str) -> None:
         if key == self._mode:
@@ -186,9 +206,35 @@ class RelicsPage(QWidget):
             return {"gold": None, "silver": None, "bronze": None, "avg": None, "have": 0}
         pm = self._prices.get(relic.get("base_name") or "")
         if pm is None:
-            pm = relic_prices(relic, market.cached_quote)
+            # Deep lookup (memory + persisted price_cache), once per base & reload.
+            pm = relic_prices(relic, self._lookup_any)
             self._prices[relic.get("base_name") or ""] = pm
         return pm
+
+    def _peek(self, item_id: Optional[str]) -> Any:
+        """Memory-only quote lookup (no SQLite / network) for ticks & tooltips."""
+        market = self._market()
+        if market is None or not item_id:
+            return None
+        fn = getattr(market, "peek_quote", None)
+        if fn is None:
+            return None
+        try:
+            return fn(item_id)
+        except Exception:
+            return None
+
+    def _lookup_any(self, item_id: Optional[str]) -> Any:
+        q = self._peek(item_id)
+        if q is not None:
+            return q
+        market = self._market()
+        if market is None or not item_id:
+            return None
+        try:
+            return market.cached_quote(item_id)
+        except Exception:
+            return None
 
     def _filtered(self) -> list[dict[str, Any]]:
         rows = self._relics
@@ -220,7 +266,7 @@ class RelicsPage(QWidget):
             if w is not None:
                 w.deleteLater()
         self._price_labels = []
-        self._prices = {}
+        self._icon_labels = {}
         rows = self._sorted(self._filtered())
         shown = rows[:MAX_ROWS]
         self._view = shown
@@ -240,7 +286,16 @@ class RelicsPage(QWidget):
         self._list_layout.addStretch(1)
         total = len(self._relics)
         self._count_label.setText(f"{len(rows)} шт. · всего в игре {total}")
-        self._prefetch_prices(shown)
+        # Prices are only prefetched when they are actually useful on screen:
+        # «Мои реликвии» (few rows) or a price-based sort.  Opening the page on
+        # «Все реликвии» must not flood the shared 3 req/s market queue with 300
+        # reward items (that starved the icon downloads and price prefetch).
+        if self.isVisible() and (self._mode == "mine" or self._sort != "default"):
+            self._prefetch_prices(rows)
+        import time as _time
+
+        self._last_rebuild_ts = _time.monotonic()
+        self._sort_dirty = False
 
     def _make_row(self, r: dict[str, Any]) -> QWidget:
         w = QFrame()
@@ -249,6 +304,21 @@ class RelicsPage(QWidget):
         lay = QHBoxLayout(w)
         lay.setContentsMargins(10, 5, 10, 5)
         lay.setSpacing(10)
+
+        icon = QLabel("◇")
+        icon.setFixedSize(34, 34)
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon.setStyleSheet(
+            f"color: {theme.TEXT_MUTED}; background: {theme.BG_PANEL}; border-radius: 8px;"
+        )
+        lay.addWidget(icon)
+        if self._icons is not None and r.get("thumb"):
+            key = icon_key_for(r.get("thumb"))
+            if key:
+                pm = self._icons.request(r.get("thumb"))
+                if pm is not None:
+                    self._paint_icon(icon, pm)
+                self._icon_labels.setdefault(key, []).append(icon)
 
         name = QLabel(r.get("base_name") or "—")
         name.setMinimumWidth(170)
@@ -295,13 +365,7 @@ class RelicsPage(QWidget):
         return w
 
     def _price_for_item(self, item_id: Optional[str]) -> Optional[int]:
-        market = self._market()
-        if market is None or not item_id:
-            return None
-        try:
-            q = market.cached_quote(item_id)
-        except Exception:
-            return None
+        q = self._peek(item_id)
         if q is None or getattr(q, "platinum", None) is None:
             return None
         return int(q.platinum)
@@ -327,8 +391,14 @@ class RelicsPage(QWidget):
         for r in rows:
             for rw in r.get("rewards") or []:
                 iid = rw.get("item_id")
-                if iid and rw.get("slug") and iid not in items:
-                    items[iid] = {"id": iid, "slug": rw.get("slug")}
+                if not iid or not rw.get("slug") or iid in items:
+                    continue
+                q = self._peek(iid)
+                if q is not None and not getattr(q, "stale", False):
+                    continue  # fresh quote already in memory — no need to queue
+                items[iid] = {"id": iid, "slug": rw.get("slug")}
+                if len(items) >= 300:
+                    break
             if len(items) >= 300:
                 break
         if items:
@@ -340,18 +410,68 @@ class RelicsPage(QWidget):
     def _tick(self) -> None:
         if not self.isVisible() or not self._price_labels:
             return
-        before = len(self._prices)
+        market = self._market()
+        if market is None or not hasattr(market, "peek_quote"):
+            return
+        rows = self._filtered()
+        if not rows:
+            return
         changed = False
-        by_base = {r.get("base_name"): r for r in self._view}
-        # recompute only caches that the market worker filled since the last tick
-        for base, labels in self._price_labels:
-            relic = by_base.get(base)
-            if relic is None:
-                continue
-            pm = relic_prices(relic, self._market().cached_quote)
-            if pm != self._prices.get(base):
-                self._prices[base] = pm
-                self._paint_prices(labels, pm)
+        # Memory-only peek (no SQLite): cheap enough for all filtered relics.
+        for relic in rows:
+            base = relic.get("base_name") or ""
+            old = self._prices.get(base)
+            new = relic_prices(relic, self._peek)
+            if old is not None and int(new.get("have") or 0) < int(old.get("have") or 0):
+                continue  # don't lose prices loaded from the persisted cache
+            if new != old:
+                self._prices[base] = new
                 changed = True
-        if changed and self._sort != "default":
-            self._rebuild()
+        if not changed:
+            pass
+        else:
+            for base, labels in self._price_labels:
+                pm = self._prices.get(base)
+                if pm is not None:
+                    self._paint_prices(labels, pm)
+            if self._sort != "default":
+                self._sort_dirty = True
+        # Re-sorting + rebuilding 250 rows is the expensive part (~0.5-0.9 s):
+        # do it only when the prefetch queue has drained or at most once per 5 s,
+        # otherwise just update the labels in place (0.3.1 perf fix).
+        if self._sort != "default" and self._sort_dirty:
+            import time as _time
+
+            try:
+                pending = int(market._queue.qsize())
+            except Exception:
+                pending = 0
+            if pending == 0 or (
+                _time.monotonic() - float(getattr(self, "_last_rebuild_ts", 0.0)) >= 5.0
+            ):
+                self._sort_dirty = False
+                self._rebuild()
+
+    @staticmethod
+    def _paint_icon(label: QLabel, pm: Any) -> None:
+        try:
+            label.setText("")
+            label.setPixmap(
+                pm.scaled(
+                    30,
+                    30,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+        except Exception:
+            pass
+
+    def _on_icon_ready(self, key: str) -> None:
+        if self._icons is None:
+            return
+        pm = self._icons.pixmap(key)
+        if pm is None:
+            return
+        for label in self._icon_labels.get(key, []):
+            self._paint_icon(label, pm)

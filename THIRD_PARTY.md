@@ -108,3 +108,12 @@ with the `tessdata_fast` Russian model (`rus.traineddata`, https://github.com/te
 Tesseract is licensed under the Apache License 2.0; it is used as a fallback when the Windows OCR
 Russian language pack is not installed. `assets/tesseract/` is not part of the source repository —
 it is assembled into the release zip/setup by `HavvFrame.spec`.
+
+
+### Warframe item/relic icons (Warframe.Market static assets)
+
+The user UI (0.3.1+) displays Warframe item/relic icons fetched on demand from
+`https://warframe.market/static/assets/items/images/...` (128px thumbs, WebP/PNG) and caches them in
+`%LOCALAPPDATA%\HavvFrame\icons\`. They are game artwork © Digital Extremes, served by
+Warframe.Market; they are **not** shipped in this repository or in the release bundle and are **not**
+covered by the MIT license. Not affiliated with Digital Extremes or Warframe.Market.

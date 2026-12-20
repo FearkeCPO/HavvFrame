@@ -67,9 +67,12 @@ class AdminWindow(QWidget):
     #: Emitted when the user clicks "Проверить готовность" (also used by tests).
     selfcheck_requested = Signal()
 
-    def __init__(self, controller: Any) -> None:
+    def __init__(self, controller: Any, *, quits_app: bool = True) -> None:
         super().__init__()
         self._controller = controller
+        #: Only the real main window may quit the app on close (0.3.1): this window
+        #: is a secondary admin panel now, closing it must not kill HavvFrame.
+        self._quits_app = bool(quits_app)
         self._tray: Optional[Any] = None
         self._tray_notified = False
         self._notice_until = 0.0
@@ -342,9 +345,10 @@ class AdminWindow(QWidget):
                     pass
         else:
             event.accept()
-            from PySide6.QtWidgets import QApplication
+            if getattr(self, "_quits_app", True):
+                from PySide6.QtWidgets import QApplication
 
-            QApplication.quit()
+                QApplication.quit()
 
     # ------------------------------------------------------------------ dialogs
     def open_selfcheck_dialog(self) -> SelfCheckDialog:

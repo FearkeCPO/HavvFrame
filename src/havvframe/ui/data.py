@@ -28,8 +28,9 @@ ERA_RU = {
 RARITY_RU = {"Rare": "Золото", "Uncommon": "Серебро", "Common": "Бронза"}
 
 _PRIME_WHERE = "i.category IN ('prime_blueprint','prime_part')"
-_MODS_WHERE = "i.category = 'mod'"
-_ARCANES_WHERE = "i.game_ref LIKE '%CosmeticEnhancers%'"
+_MODS_WHERE = "i.category IN ('mod','riven')"
+# Arcanes (CosmeticEnhancers) — but «Peculiar» mods are real mods: exclude category 'mod'.
+_ARCANES_WHERE = "i.game_ref LIKE '%CosmeticEnhancers%' AND i.category <> 'mod'"
 _ITEMS_WHERE = (
     "i.category NOT IN ('prime_blueprint','prime_part','relic','set','mod') "
     "AND i.game_ref NOT LIKE '%CosmeticEnhancers%'"
@@ -45,6 +46,8 @@ def _row(r: dict[str, Any]) -> dict[str, Any]:
         "category": r.get("category") or "",
         "game_ref": r.get("game_ref") or "",
         "count": int(r.get("cnt") or 0),
+        "icon": r.get("icon") or "",
+        "thumb": r.get("thumb") or "",
     }
 
 
@@ -53,20 +56,41 @@ def inventory_rows(db: Any, tab: str) -> list[dict[str, Any]]:
     if tab in ("mods", "arcanes"):
         where = _MODS_WHERE if tab == "mods" else _ARCANES_WHERE
         rows = db.query(
-            "SELECT i.id, i.ru_name, i.slug, i.ducats, i.category, i.game_ref, "
-            "MAX(u.item_count) AS cnt "
+            "SELECT i.id, i.ru_name, i.slug, i.ducats, i.category, i.game_ref, i.icon, i.thumb, "
+            "SUM(u.item_count) AS cnt "
             "FROM inventory_upgrades u JOIN items i ON i.game_ref = u.game_ref "
             f"WHERE {where} GROUP BY i.id ORDER BY cnt DESC, i.ru_name"
         )
     else:
         where = _PRIME_WHERE if tab == "prime" else _ITEMS_WHERE
         rows = db.query(
-            "SELECT i.id, i.ru_name, i.slug, i.ducats, i.category, i.game_ref, "
-            "MAX(s.item_count) AS cnt "
+            "SELECT i.id, i.ru_name, i.slug, i.ducats, i.category, i.game_ref, i.icon, i.thumb, "
+            "SUM(s.item_count) AS cnt "
             "FROM inventory_stacks s JOIN items i ON i.game_ref = s.game_ref "
             f"WHERE {where} GROUP BY i.id ORDER BY cnt DESC, i.ru_name"
         )
-    return [_row(r) for r in rows]
+    out = [_row(r) for r in rows]
+    if tab == "items":
+        # leftovers held in the upgrades tables (e.g. an augment blueprint that
+        # AlecaFrame stores in Upgrades, category 'prime_part') — merge by id.
+        extra = db.query(
+            "SELECT i.id, i.ru_name, i.slug, i.ducats, i.category, i.game_ref, i.icon, i.thumb, "
+            "SUM(u.item_count) AS cnt "
+            "FROM inventory_upgrades u JOIN items i ON i.game_ref = u.game_ref "
+            "WHERE i.category NOT IN ('mod','riven') "
+            "AND i.game_ref NOT LIKE '%CosmeticEnhancers%' GROUP BY i.id"
+        )
+        by_id = {r["id"]: r for r in out}
+        for r in extra:
+            row = _row(r)
+            old = by_id.get(row["id"])
+            if old is not None:
+                old["count"] += row["count"]
+            else:
+                by_id[row["id"]] = row
+                out.append(row)
+        out.sort(key=lambda r: (-int(r.get("count") or 0), r.get("ru_name") or ""))
+    return out
 
 
 def relic_data(db: Any) -> list[dict[str, Any]]:
@@ -76,9 +100,16 @@ def relic_data(db: Any) -> list[dict[str, Any]]:
     canonical reward set (all tiers share the same drop list).
     """
     bases = db.query(
-        "SELECT base_name, era, code, MAX(vaulted) AS vaulted "
+        "SELECT base_name, era, code, MAX(vaulted) AS vaulted, MAX(market_slug) AS market_slug "
         "FROM relics GROUP BY base_name, era, code"
     )
+    icon_by_slug: dict[str, tuple[str, str]] = {}
+    try:
+        for r in db.query("SELECT slug, icon, thumb FROM items WHERE category = 'relic'"):
+            if r.get("slug"):
+                icon_by_slug[r["slug"]] = (r.get("icon") or "", r.get("thumb") or "")
+    except Exception:
+        pass
     uid_by_base: dict[str, str] = {}
     uid_to_base: dict[str, str] = {}
     for r in db.query("SELECT base_name, uid, tier FROM relics"):
@@ -103,12 +134,16 @@ def relic_data(db: Any) -> list[dict[str, Any]]:
     for b in bases:
         base = b["base_name"]
         uid = uid_by_base.get(base)
+        _ic, _th = icon_by_slug.get(b.get("market_slug") or "", ("", ""))
         out.append(
             {
                 "base_name": base,
                 "era": b.get("era") or "",
                 "code": b.get("code") or "",
                 "vaulted": bool(b.get("vaulted")),
+                "market_slug": b.get("market_slug") or "",
+                "icon": _ic,
+                "thumb": _th,
                 "uid": uid,
                 "rewards": rewards_by_uid.get(uid or "", []),
                 "owned": 0,
@@ -178,24 +213,55 @@ _NAME_RE = re.compile(r"Player name is ([^\s]+)")
 _NAME_CACHE: dict[str, Any] = {"key": None, "name": ""}
 
 
+def _name_from_text(text: str) -> str:
+    found = _NAME_RE.findall(text)
+    if not found:
+        return ""
+    name = found[-1].strip()
+    return re.sub(r"[^0-9A-Za-z_\-.]+$", "", name) or name
+
+
+def _read_tail_name(path: Any, tail: int = 262144) -> str:
+    """Read only the last 256 KB of EE.log (it can be several MB & grows live)."""
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as f:
+            if size > tail:
+                f.seek(size - tail)
+            data = f.read()
+        name = _name_from_text(data.decode("utf-8", "replace"))
+        if name:
+            return name
+    except Exception:
+        return ""
+    # the line may be older than the tail: full scan once, only if no name yet
+    if not _NAME_CACHE.get("name"):
+        try:
+            return _name_from_text(path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            return ""
+    return ""
+
+
 def player_name() -> str:
     """Nickname from the local EE.log (``Have player and loadout! Player name is X``).
 
-    Cached by (path, mtime) — the log can be several MB.  Returns "" when the
-    game has not written the line yet.
+    Only the log tail is read when mtime changes; the found name is remembered
+    (a tail without the line keeps the previous value).  Cached by (path, mtime).
+    Returns "" when the game has not written the line yet.
     """
     try:
         from ..core.paths import ee_log_path
 
         path = ee_log_path()
-        key = (str(path), path.stat().st_mtime)
+        try:
+            key = (str(path), path.stat().st_mtime)
+        except OSError:
+            return str(_NAME_CACHE.get("name") or "")
         if _NAME_CACHE.get("key") != key:
-            text = path.read_text(encoding="utf-8", errors="replace")
-            found = _NAME_RE.findall(text)
-            name = ""
-            if found:
-                name = found[-1].strip()
-                name = re.sub(r"[^0-9A-Za-z_\-.]+$", "", name) or name
+            name = _read_tail_name(path)
+            if not name:
+                name = str(_NAME_CACHE.get("name") or "")
             _NAME_CACHE["key"] = key
             _NAME_CACHE["name"] = name
         return str(_NAME_CACHE.get("name") or "")

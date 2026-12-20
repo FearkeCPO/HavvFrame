@@ -352,7 +352,9 @@ class SettingsPage(QWidget):
         except Exception:
             return None
         if self._selfcheck_dialog is None:
-            self._selfcheck_dialog = SelfCheckDialog(self._controller, self)
+            self._selfcheck_dialog = SelfCheckDialog(
+                self._controller, getattr(self, "_window", None) or self
+            )
         self._selfcheck_dialog.show()
         self._selfcheck_dialog.raise_()
         self._selfcheck_dialog.activateWindow()

@@ -52,6 +52,17 @@ def logs_dir() -> Path:
     return d
 
 
+def icons_cache_dir() -> Path:
+    """Per-user item-icon cache: %LOCALAPPDATA%\\HavvFrame\\icons (HAVVFRAME_DATA_DIR).
+
+    Icons are downloaded on demand from Warframe.Market static assets (game art,
+    © Digital Extremes) — they are not bundled with the app.
+    """
+    d = app_data_dir() / "icons"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def config_path() -> Path:
     return app_data_dir() / "config.json"
 

@@ -133,3 +133,19 @@ def test_relics_page_modes_and_era_filters_without_db(new_window):
     page._sort_box.setCurrentIndex(2)
     assert page._sort == "silver"
     assert page._relics == []
+
+
+def test_admin_close_does_not_quit_the_app(new_window, monkeypatch):
+    """ui-review 0.3.0: AdminWindow is secondary now — closing it must not quit."""
+    from PySide6.QtGui import QCloseEvent
+    from PySide6.QtWidgets import QApplication
+
+    w = new_window
+    admin = w.open_admin_panel()
+    assert admin._quits_app is False
+    called: list[int] = []
+    monkeypatch.setattr(QApplication, "quit", lambda *a, **k: called.append(1))
+    ev = QCloseEvent()
+    admin.closeEvent(ev)
+    assert called == []
+    assert ev.isAccepted()

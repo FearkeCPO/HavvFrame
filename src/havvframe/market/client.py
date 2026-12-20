@@ -613,6 +613,11 @@ class MarketClient:
     def platform_key(self) -> str:
         return self.platform
 
+    @property
+    def limiter(self) -> "RateLimiter":
+        """Shared request limiter (the icon cache reuses it: total <= rate_limit_rps)."""
+        return self._limiter
+
     def __enter__(self) -> "MarketClient":
         return self
 
@@ -788,6 +793,68 @@ class MarketClient:
                 self._flights.pop(key, None)
                 flight.event.set()
         return replace(quote)
+
+    def peek_quote(self, item_id: str, *, crossplay: Optional[bool] = None) -> Optional[PriceQuote]:
+        """Memory-only cache lookup: no DB, no network — for frequent UI polling.
+
+        Returns a copy of the in-memory quote (``stale=True`` when expired) or
+        ``None`` when this item is not in memory.  Unlike :meth:`cached_quote`
+        it never touches SQLite, so timers can call it for hundreds of items.
+        """
+        key = (
+            str(item_id),
+            self.platform,
+            1 if (self.crossplay if crossplay is None else bool(crossplay)) else 0,
+        )
+        with self._state_lock:
+            entry = self._mem.get(key)
+        if entry is None:
+            return None
+        out = replace(entry.quote)
+        if entry.expires_at <= self._wall():
+            out.stale = True
+        return out
+
+    def warm_cache_from_store(self, limit: int = 5000) -> int:
+        """Load persisted ``price_cache`` rows into memory (once per call).
+
+        The UI polls hundreds of cached quotes (Relics: 250 rows × 6 rewards);
+        after warming, :meth:`peek_quote`/`cached_quote` answer from memory and do
+        not hit SQLite per item.  Best-effort; returns the number loaded.
+        """
+        sql = (
+            "SELECT item_id, platform, crossplay, min_price, per_trade, min_price_unit, "
+            "quantity, seller_status, fetched_at, stale, error, source, raw_json "
+            "FROM price_cache LIMIT ?"
+        )
+        try:
+            rows = self._store._query(sql, (int(limit),))
+        except Exception:
+            return 0
+        loaded = 0
+        want_cross = 1 if self.crossplay else 0
+        with self._state_lock:
+            for r in rows:
+                try:
+                    get = r.get if isinstance(r, Mapping) else (lambda k, r=r: r[k])
+                    item_id = get("item_id")
+                    if not item_id or get("platform") != self.platform:
+                        continue
+                    try:
+                        if int(get("crossplay") or 0) != want_cross:
+                            continue
+                    except (TypeError, ValueError):
+                        continue
+                    key = (str(item_id), self.platform, want_cross)
+                    if key in self._mem:
+                        continue
+                    quote = _quote_from_row(str(item_id), r)
+                    expires = (quote.fetched_at or 0) + self.ttl
+                    self._mem[key] = _Entry(quote=quote, expires_at=expires)
+                    loaded += 1
+                except Exception:
+                    continue
+        return loaded
 
     def cached_quote(
         self, item_id: str, *, crossplay: Optional[bool] = None, include_stale: bool = True

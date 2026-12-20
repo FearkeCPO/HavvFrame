@@ -524,3 +524,44 @@ AlecaFrame»: слева вкладки (Инвентарь, Реликвии, +
 - Скриншоты (реальные, сняты с живого UI): `docs/screenshots/ui_inventory.png`, `ui_relics.png`,
   `ui_settings.png`, `ui_about.png`, `ui_profile.png`.
 - Продажа через Warframe.Market — НЕ входит в 0.3.0 (следующий этап: логин/ордера; UI-каркас готов).
+
+
+## 19. v0.3.1 (2026-12-20): иконки предметов/реликвий + фикс prefetch
+
+**Контекст.** После 0.3.0 пользователь попросил «красоты»; субагент `icons-research` проверил
+источники иконок: `items.icon/thumb` — относительные пути Warframe.Market (`items/images/{en,ru}/…`),
+база `https://warframe.market/static/assets/`, без авторизации; 128px thumb ≈8 МБ на весь инвентарь
+(реликвии: 820 URL → 17 картинок), `.png`-URL может отдаться WebP → формат по магии.
+`market-api-research` — API продаж (следующий этап, отчёт `docs/dev/market_api_research.md`).
+
+**Сделано:**
+- `ui/item_icons.py::ItemIconCache` — ленивый кэш (память + `%LOCALAPPDATA%\HavvFrame\icons\`),
+  фоновый воркер, общий `MarketClient.limiter` (3 req/s), ключ `hash:thumb|icon`, `unknown`/чужие
+  пути → placeholder без сети, ошибки не ретраятся, атомарная запись `.part→replace`, WebP/PNG по
+  магии, requests.Session.
+- `core/paths.icons_cache_dir()`, `MarketClient.limiter`, `app.icons` + `icons.close()` в shutdown.
+- `ui/data`: `icon`/`thumb` в `inventory_rows`; в `relic_data` — `market_slug`, `icon`, `thumb`
+  (join `relics.market_slug → items.slug`, 840/840, 17 hash).
+- `pages_inventory.py`/`pages_relics.py`: QLabel-иконка 34×34 (pixmap 30×30), `icon_ready` → обновление
+  живых строк; placeholder «◇».
+- **Фикс**: `RelicsPage._rebuild` prefetch только если страница видима и (`Мои реликвии` или сорт
+  по цене) — иначе при открытии «Все реликвии» в очередь цен уходило 300 предметов (~100 с), и
+  иконки/цены почти не двигались (замер: 48 иконок «Прайм хлама» грузились >40 с; после фикса — за
+  ~10–20 с на холодном кэше, с диска мгновенно).
+- Тесты: `tests/app/test_item_icons.py` (+6). Итог: **554 passed, 1 skipped**; чистый клон —
+  544 passed, 11 skipped. Живые скриншоты с иконками: `docs/screenshots/ui_inventory.png`,
+  `ui_relics.png` (кэш иконок после прогона: 73 файла, 0.78 МБ; полный обход ожидается ≈8 МБ).
+
+
+**Ревью `ui-review` (коммит 6eceea5, отчёт `docs/dev/ui_review_030.md`) — исправлено в 0.3.1:**
+1. AdminWindow.closeEvent при `quits_app=False` не вызывает `QApplication.quit()` (вторичное окно).
+2. Реликвии: `peek_quote()` (память, без SQLite) в `_tick`, кэш `_prices` между rebuild, rebuild при
+   сортировке по цене — только когда очередь prefetch пуста или раз в 5 с; замер: тик 17–22 мс
+   (было 0.9–1.2 с), rebuild ~0.7–1.0 с (250 строк Qt) — только при смене сортировки/загрузке.
+3. `SUM(u.item_count)` для модов/мистификаторов (было MAX, терялись копии Upgrades+RawUpgrades);
+   riven-моды в «Моды»; Peculiar-моды не в «Мистификаторах»; остатки upgrades → «Предметы».
+4. Ленивая RelicsPage (не строится на старте), `_on_inventory_changed` — только активная страница,
+   `_stale`-флаги; `warm_cache_from_store()`; prefetch фильтрует свежие до лимита 300.
+5. `player_name()` — чтение хвоста EE.log (256 КБ) вместо всего файла.
+6. Счётчик при пустом поиске; `SelfCheckDialog` parent = MainWindow.
+7. Тесты +2 (SUM/riven/арканы/остатки; AdminWindow close не вызывает quit).

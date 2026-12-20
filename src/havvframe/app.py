@@ -159,6 +159,20 @@ class HavvFrameApp(QObject):
             timeout=8.0,
             max_retries=1,
         )
+        # Lazy item/relic icons for the user UI (downloaded on demand from
+        # Warframe.Market static assets; same 3 req/s limiter as price requests).
+        self.icons: Optional[Any] = None
+        try:
+            from .core.paths import icons_cache_dir
+            from .ui.item_icons import ItemIconCache
+
+            self.icons = ItemIconCache(
+                icons_cache_dir(),
+                limiter=getattr(self.market, "limiter", None),
+                user_agent=getattr(self.market, "user_agent", ""),
+            )
+        except Exception:  # noqa: BLE001 - icons are cosmetic; never break startup
+            log.debug("icon cache unavailable", exc_info=True)
 
         self._recognizer: Optional[RewardRecognizer] = None
         self._recognizer_lock = threading.Lock()
@@ -263,6 +277,11 @@ class HavvFrameApp(QObject):
             self.market.close()
         except Exception:  # noqa: BLE001
             pass
+        if self.icons is not None:
+            try:
+                self.icons.close()
+            except Exception:  # noqa: BLE001
+                pass
         if self._overlay is not None:
             try:
                 self._overlay.close()

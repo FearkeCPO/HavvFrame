@@ -3,6 +3,54 @@
 Все заметные изменения HavvFrame. Формат — по мотивам [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [0.3.1] — 2026-12-20
+
+Иконки предметов/реликвий в новом UI (ленивая загрузка из Warframe.Market) + фикс флуда prefetch.
+
+### Added
+
+- **Иконки** (`ui/item_icons.py::ItemIconCache`): 128px thumb'ы Warframe.Market
+  (`https://warframe.market/static/assets/...`) качаются по требованию в `%LOCALAPPDATA%\HavvFrame\icons`
+  (диск + память, фоновый воркер, общий с ценами лимитер 3 req/s, WebP/PNG по магии, атомарная запись,
+  ошибки не ретраятся в сессии). Ключ кэша `hash:thumb` — 820 реликвий схлопываются в 17 картинок,
+  на экране «Прайм хлам» — 48 уникальных; полный обход ≈8 МБ, в сборку не входит. В строках
+  инвентаря/реликвий — иконка 34×34; пока грузится или у предмета нет иконки (`items/unknown…`) —
+  placeholder «◇». `core.paths.icons_cache_dir()`, `MarketClient.limiter`, `app.icons` (+`close()` в
+  shutdown), `ui/data` отдаёт `icon`/`thumb` (реликвии — через `relics.market_slug → items.slug`).
+- **Фикс**: RelicsPage больше не ставит в prefetch 300 наград при открытии «Все реликвии» (только
+  «Мои реликвии» или сортировка по цене) — раньше очередь цен (≈100 с) душила иконки и цены.
+### Fixed (по ревью `ui-review`, отчёт `docs/dev/ui_review_030.md`)
+
+- **AdminWindow больше не закрывает приложение**: старое окно — вторичное; его closeEvent при
+  `quits_app=False` (так его открывает `open_admin_panel`) просто закрывает окно (раньше без трея
+  вызывался `QApplication.quit()` и HavvFrame завершался).
+- **Реликвии: цена/сортировка не морозят UI**: `_tick` использует memory-only `MarketClient.peek_quote()`
+  (без SQLite), `_prices` кэшируются между rebuild; пересортировка/rebuild — только когда очередь
+  prefetch опустела или раз в 5 с (замер: тик 17–22 мс вместо 0.9–1.2 с); `warm_cache_from_store()`
+  поднимает price_cache в память; prefetch фильтрует уже свежие цены до лимита 300.
+- **Инвентарь: SUM(u.item_count)** для «Модов»/«Мистификаторов» (было MAX → терялись копии из
+  Upgrades+RawUpgrades: 187 строк, 192 копии); в «Моды» добавлены «Моды Разлома» (category riven),
+  «Мистификаторы» исключают Peculiar-моды (category mod), остатки upgrades (напр. аугмент-чертёж)
+  попадают в «Предметы».
+- **Ленивая загрузка страниц**: RelicsPage не строится на старте (только при первом открытии),
+  `_on_inventory_changed` перестраивает только активную страницу, остальные помечаются stale;
+  повторный вход на вкладку без изменений — без reload.
+- `player_name()` читает только хвост EE.log (256 КБ) вместо всего файла на каждое изменение mtime.
+- Счётчик Инвентаря при пустом поиске («0 из 675»), а не «675 шт.».
+- `SelfCheckDialog` из Настроек/«О программе» получает parent = MainWindow (не скрытую страницу).
+- Тесты: `tests/app/test_item_icons.py` (+1: SUM/моды-разлома/арканы/остатки), `tests/app/test_ui_new.py`
+  (+1: AdminWindow close не вызывает quit). Итог: **554 passed, 1 skipped**; чистый клон — 544 passed,
+  11 skipped.
+
+- Тесты: `tests/app/test_item_icons.py` (+6): key_for/url_for (unknown/обход/ru), диск-хит без сети,
+  fetch → диск → сигнал, ошибка без повторов, невалидные пути, data icon/thumb + relic join + цены.
+  Итог: **554 passed, 1 skipped**; чистый клон — 544 passed, 11 skipped.
+
+### Credits
+
+- Иконки — арт Digital Extremes, отдаётся Warframe.Market; не входят в MIT-лицензию и сборку,
+  грузятся в пользовательский кэш; см. `CREDITS.md`, `THIRD_PARTY.md`.
+
 ## [0.3.0] — 2026-12-20
 
 Новый пользовательский интерфейс в духе AlecaFrame. Старое окно статуса/настроек осталось
@@ -500,3 +548,4 @@ Tesseract 5 с русской моделью (`rus`), включается ав�
 [0.2.3]: #023--2026-12-20
 [0.2.4]: #024--2026-12-20
 [0.3.0]: #030--2026-12-20
+[0.3.1]: #031--2026-12-20

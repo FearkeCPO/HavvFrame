@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 
 from . import theme
 from .data import INVENTORY_TABS, inventory_rows
+from .item_icons import key_for as icon_key_for
 
 MAX_ROWS = 250
 _SORTS = [("count", "По количеству"), ("price", "По цене"), ("name", "По названию")]
@@ -37,10 +38,18 @@ class InventoryPage(QWidget):
         self._tab = "prime"
         self._sort = "count"
         self._query = ""
+        self._stale = True
         self._all_rows: list[dict[str, Any]] = []
         self._rows: list[dict[str, Any]] = []
         self._price_labels: list[tuple[str, QLabel]] = []
+        self._icon_labels: dict[str, list[QLabel]] = {}
         self._tab_buttons: dict[str, QPushButton] = {}
+        self._icons = getattr(controller, "icons", None)
+        if self._icons is not None:
+            try:
+                self._icons.icon_ready.connect(self._on_icon_ready)
+            except Exception:
+                pass
         self._dirty = False
         self._build()
         self._timer = QTimer(self)
@@ -137,11 +146,18 @@ class InventoryPage(QWidget):
 
     # ------------------------------------------------------------------ data
     def reload(self) -> None:
+        market = getattr(self._controller, "market", None)
+        if market is not None and hasattr(market, "warm_cache_from_store"):
+            try:
+                market.warm_cache_from_store()
+            except Exception:
+                pass
         try:
             self._all_rows = inventory_rows(self._controller.db, self._tab)
         except Exception:
             self._all_rows = []
         self._rebuild()
+        self._stale = False
 
     def set_tab(self, key: str) -> None:
         if key == self._tab:
@@ -201,6 +217,7 @@ class InventoryPage(QWidget):
             if w is not None:
                 w.deleteLater()
         self._price_labels = []
+        self._icon_labels = {}
         self._rows = self._sorted_rows()
         shown = self._rows[:MAX_ROWS]
         for row in shown:
@@ -218,7 +235,7 @@ class InventoryPage(QWidget):
             self._list_layout.addWidget(more)
         self._list_layout.addStretch(1)
         total = len(self._all_rows)
-        if self._rows and len(self._rows) != total:
+        if len(self._rows) != total:
             self._count_label.setText(f"{len(self._rows)} из {total} · {INVENTORY_TABS and dict(INVENTORY_TABS)[self._tab]}")
         else:
             self._count_label.setText(f"{total} шт. · {dict(INVENTORY_TABS)[self._tab]}")
@@ -231,6 +248,21 @@ class InventoryPage(QWidget):
         lay = QHBoxLayout(w)
         lay.setContentsMargins(10, 5, 10, 5)
         lay.setSpacing(10)
+
+        icon = QLabel("◇")
+        icon.setFixedSize(34, 34)
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon.setStyleSheet(
+            f"color: {theme.TEXT_MUTED}; background: {theme.BG_PANEL}; border-radius: 8px;"
+        )
+        lay.addWidget(icon)
+        if self._icons is not None and row.get("thumb"):
+            key = icon_key_for(row.get("thumb"))
+            if key:
+                pm = self._icons.request(row.get("thumb"))
+                if pm is not None:
+                    self._paint_icon(icon, pm)
+                self._icon_labels.setdefault(key, []).append(icon)
 
         cnt = QLabel(f"×{int(row.get('count') or 0)}")
         cnt.setFixedWidth(44)
@@ -266,6 +298,30 @@ class InventoryPage(QWidget):
         else:
             label.setText(f"{platinum} пл.")
             label.setStyleSheet(f"color: {theme.GOLD_BRIGHT}; font-weight: 600;")
+
+    @staticmethod
+    def _paint_icon(label: QLabel, pm: Any) -> None:
+        try:
+            label.setText("")
+            label.setPixmap(
+                pm.scaled(
+                    30,
+                    30,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+        except Exception:
+            pass
+
+    def _on_icon_ready(self, key: str) -> None:
+        if self._icons is None:
+            return
+        pm = self._icons.pixmap(key)
+        if pm is None:
+            return
+        for label in self._icon_labels.get(key, []):
+            self._paint_icon(label, pm)
 
     # ------------------------------------------------------------------ prices
     def _prefetch_prices(self, rows: list[dict[str, Any]]) -> None:

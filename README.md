@@ -31,9 +31,9 @@
 
 Скачайте последний релиз из **GitHub → Releases**:
 
-- **`HavvFrame-0.3.0-setup.exe`** — установщик (per-user, без прав администратора): ярлыки в
+- **`HavvFrame-0.3.1-setup.exe`** — установщик (per-user, без прав администратора): ярлыки в
   «Пуск» и на рабочем столе, деинсталляция, опция «Запустить HavvFrame».
-- **`HavvFrame-0.3.0-portable.zip`** — портативная сборка: распаковать в любую папку и запустить
+- **`HavvFrame-0.3.1-portable.zip`** — портативная сборка: распаковать в любую папку и запустить
   `HavvFrame.exe` из корня архива (рядом лежат `_internal/`, `docs/`, README).
 - `SHA256SUMS.txt` — контрольные суммы (`Get-FileHash <файл> -Algorithm SHA256`).
 
@@ -77,8 +77,9 @@ Python и права администратора **не нужны** — всё
 > overlay». Инвентарь (файл `lastData.dat`) при этом продолжит обновляться. Если что-то всё же
 > перекрывается — сдвиньте HUD в настройках HavvFrame.
 
-## Возможности (0.3.0)
+## Возможности (0.3.1)
 
+- **Иконки предметов и реликвий (0.3.1)** — строки инвентаря и реликвий показывают иконку (128px thumb с Warframe.Market, лениво, в кэш `%LOCALAPPDATA%\HavvFrame\icons`; в сборку не входят; иконки — арт Digital Extremes). Пока иконка не загрузилась — аккуратный placeholder.
 - **Новый пользовательский интерфейс (0.3.0)** — окно в духе AlecaFrame: слева сайдбар (профиль-чип с ником/MR, «Инвентарь», «Реликвии», «Запустить Warframe», «Настройки», «О программе»), профиль-поповер с платиной/кредитами/дукатами/эндо и прогрессом прайм-коллекции, вкладки инвентаря (Прайм хлам / Моды / Мистификаторы / Предметы) с поиском и сортировкой по количеству/цене, страница реликвий (все/мои, эры, сортировки Золото/Серебро/Бронза/Среднее). Старое окно осталось админ-панелью: **Настройки → «Админ-панель (для разработки)»** или **Ctrl+Shift+A**.
 - **Автоматический инвентарь** — пассивное чтение локального кэша AlecaFrame
   (`%LOCALAPPDATA%\AlecaFrame\lastData.dat`, AES-128-CBC/PKCS#7). Пометки: «Уже есть: N шт.
@@ -244,7 +245,7 @@ C:\Python311\python.exe -m venv .venv
 Inno Setup установщик, `dist\SHA256SUMS.txt`):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.3.0
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.3.1
 # опционально только проверки: -ChecksOnly
 ```
 
@@ -284,7 +285,8 @@ src/havvframe/
   vision/               screen (геометрия/UI scale), capture, layout_detect, ocr, reward_parser
   overlay/              hud (PySide6 click-through HUD, offset)
   market/               client (Warframe.Market v2, кэш, лимитер, prefetch)
-  ui/                   main_window, dialogs (Проверка готовности/О программе), tray, icons
+  ui/                   main_window (новый UI), pages_inventory/relics/misc, item_icons, theme, data,
+                      dialogs, admin_window (старое окно), tray, icons
 tools/                  demo_hud, layout_probe, live_snapshot, make_icon, grab_screen
 scripts/                release.ps1, sanitize_fixtures.py, check_release.py, install.ps1
 installer/              Inno Setup (HavvFrame.iss)
@@ -299,7 +301,7 @@ tests/                  pytest: core, vision, market, app
 ## Приватность и данные
 
 - Всё локально: `%LOCALAPPDATA%\HavvFrame\` (`havvframe.sqlite` — каталог + инвентарь + кэш цен;
-  `logs\havvframe.log`; `config.json`).
+  `logs\havvframe.log`; `config.json`; `icons\` — кэш иконок предметов, качаются с Warframe.Market по мере показа).
 - Сеть: только `api.warframe.market` (цены по slug). Никакой телеметрии/аналитики; инвентарь,
   `accountId`, nonce никуда не отправляются и не логируются.
 - Удаление: деинсталлировать приложение и удалить `%LOCALAPPDATA%\HavvFrame` (приложение не

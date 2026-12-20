@@ -201,15 +201,17 @@ class MainWindow(QWidget):
             b.style().polish(b)
         widget = self._pages[key]
         if key == "inventory":
-            try:
-                widget.reload()
-            except Exception:
-                pass
+            if getattr(widget, "_stale", True):
+                try:
+                    widget.reload()
+                except Exception:
+                    pass
         elif key == "relics":
-            try:
-                widget.reload()
-            except Exception:
-                pass
+            if getattr(widget, "_stale", True):
+                try:
+                    widget.reload()
+                except Exception:
+                    pass
         elif key == "settings":
             try:
                 widget.sync_from_config()
@@ -284,14 +286,18 @@ class MainWindow(QWidget):
 
     def _on_inventory_changed(self, *_args: Any) -> None:
         def _apply() -> None:
-            try:
-                self._inventory_page.reload()
-            except Exception:
-                pass
-            try:
-                self._relics_page.reload()
-            except Exception:
-                pass
+            # Only the page the user is looking at is rebuilt now; hidden pages
+            # reload lazily in show_page() (0.3.1: reloading the hidden RelicsPage
+            # cost ~0.9 s of UI thread + 300-item prefetch on every inventory sync).
+            for p in (self._inventory_page, self._relics_page):
+                p._stale = True
+            page = self._pages.get(self._current)
+            reload_fn = getattr(page, "reload", None)
+            if callable(reload_fn):
+                try:
+                    reload_fn()
+                except Exception:
+                    pass
             self._refresh_status()
 
         QTimer.singleShot(0, _apply)
@@ -367,7 +373,7 @@ class MainWindow(QWidget):
         from .admin_window import AdminWindow
 
         if self._admin_window is None:
-            self._admin_window = AdminWindow(self._controller)
+            self._admin_window = AdminWindow(self._controller, quits_app=False)
             try:
                 if self._tray is not None:
                     self._admin_window.set_tray(self._tray)
