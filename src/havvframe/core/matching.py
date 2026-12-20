@@ -158,6 +158,16 @@ def canonicalize(text: Any) -> str:
 core_name = canonicalize
 
 
+def _fold_й(text: str) -> str:
+    """OCR tolerance: Tesseract reads «Прайм» as «Праим» (й -> и).
+
+    Used only for *extra* exact-match alias keys (see ``_index_item``): the main
+    normalize()/fuzzy path (and its research benchmark numbers) is unchanged.
+    No two catalog names collide after the fold.
+    """
+    return text.replace("й", "и")
+
+
 def trigram_counts(s: str) -> collections.Counter:
     """Character 3-gram counts of a space-padded string."""
     s = " " + s + " "
@@ -319,9 +329,13 @@ class RewardMatcher:
                 self._choices_keys.append(key)
                 self._choices_ids.append(iid)
                 self._alias_to_id.setdefault(key, iid)
+                folded = _fold_й(key)
+                if folded != key:
+                    self._alias_to_id.setdefault(folded, iid)
             core = canonicalize(entry.get("ru_name"))
             if core:
                 self._core_to_id.setdefault(core, iid)
+                self._core_to_id.setdefault(_fold_й(core), iid)
             return iid
 
     def _candidate(self, iid: str, score: float, wratio: float, trigram: float) -> dict[str, Any]:

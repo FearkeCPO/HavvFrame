@@ -253,7 +253,13 @@ class FallbackMatcher:
             for k in ordered:
                 self._choices.append((k, iid))
                 self._alias_to_id.setdefault(k, iid)
+                # OCR tolerance: Tesseract reads «Прайм» as «Праим» (й -> и).
+                # Extra exact-match keys only; the fuzzy choice list is unchanged.
+                folded = k.replace("й", "и")
+                if folded != k:
+                    self._alias_to_id.setdefault(folded, iid)
             self._core_to_id.setdefault(c, iid)
+            self._core_to_id.setdefault(c.replace("й", "и"), iid)
 
     # -- public API ---------------------------------------------------------
     def canonicalize(self, text: str) -> str:

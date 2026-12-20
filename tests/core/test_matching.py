@@ -478,3 +478,17 @@ def test_ocr_cells_json_matches_expectations():
     assert {normalize(cell["ocr_text"]) for cell in by_cell.values()} == {
         normalize(cell[0]) for cell in REAL_OCR_CELLS
     }
+
+# --------------------------------------------------------------------------- 0.2.4: live Tesseract read
+def test_tesseract_yo_fold_orthos_prime_handle(matcher: RewardMatcher):
+    """Live friend log 17:58: Tesseract read «Ортос Праим: Рукоять» (й→и) -> 91.05 ambiguous.
+
+    Folded exact-alias keys turn it into an exact match (100) without touching the
+    fuzzy path (the research benchmark numbers stay the same).
+    """
+    res = matcher.match("Ортос Праим: Рукоять")
+    assert res.status == "exact" and res.score == 100.0 and res.margin == 100.0
+    assert res.item["slug"] == "orthos_prime_handle"
+    assert matcher.match("{ Ортос Праим: Рукоять").item["slug"] == "orthos_prime_handle"
+    assert matcher.match("Ортос Прайм: Рукоять").status == "exact"
+    assert matcher.match("абракадабра щщщ").status == "none"

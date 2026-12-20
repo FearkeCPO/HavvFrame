@@ -174,6 +174,10 @@ plate_height=132, card_count=None, ui_scale_info=None)`.
   «HavvFrame · идёт подсчёт» с анимированными точками (QTimer 350 мс). `_sync_visibility`:
   `want = active and focus_ok and (cards or loading)`; `set_cards()`/`clear()` снимают `_loading`.
   `show_overlay()` после alt-tab возвращает пилюлю, пока карточек ещё нет.
+- **й→и допуск (0.2.4):** Tesseract читает «Прайм» как «Праим» (91.05 → ambiguous). В
+  `core/matching.py::_index_item` и `vision/fallback.py` к exact-алиасам добавляются свёрнутые
+  ключи (`_fold_й`); fuzzy-путь и бенчмарк не меняются. Плюс `_apply_local`: если лог совпал с
+  лучшим кандидатом OCR, но OCR `ambiguous` → карточка становится `ok` (`diag["local_confirmed"]`).
 
 **Распознаватель** (`vision/reward_parser.py`): `RewardRecognizer.recognize(image=None, pool=None,
 local_item=None, *, ui_scale=None, card_count=None, capture=True) -> list[RewardCard]`; после
@@ -222,8 +226,8 @@ Warframe / `steamapps\common` / путь к `Warframe.x64.exe`; `WarframeAlready
 фикстурах); `tests/vision` — EE.log, DBWIN, state machine, OCR/матчинг, раскладки 1080p/4K/16:10/
 21:9/UI scale/1–4 карточки, capture, HUD; `tests/market` — Market-клиент (мок HTTP) + opt-in live;
 `tests/app` — конфиг, single-instance, selfcheck, UI smoke, лаунчер, layout propagation.
-Итог v0.2.3 (локально, с research-фикстурами и Tesseract): **536 passed, 1 skipped**; чистый
-клон без `research/` и `assets/tesseract`: **526 passed, 11 skipped** (live-тесты и Tesseract-
+Итог v0.2.4 (локально, с research-фикстурами и Tesseract): **539 passed, 1 skipped**; чистый
+клон без `research/` и `assets/tesseract`: **529 passed, 11 skipped** (live-тесты и Tesseract-
 тесты пропускаются; перепроверено перед релизом).
 CI: `.github/workflows/ci.yml`
 (core+market — обязательные; vision+app — advisory: ru-RU OCR не гарантирован на windows-latest).

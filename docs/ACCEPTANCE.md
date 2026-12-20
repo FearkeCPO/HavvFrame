@@ -468,3 +468,27 @@ underline n=3; Кува → текст n=1; 2bp → текст n=2.
   `test_paint_loading_draws_a_pill` (QImage: пиксели в полосе плашек есть, в углу — нет),
   `test_loading_pill_requested_on_ready` (app). Полный pytest — **536 passed, 1 skipped**; чистый
   клон — 526 passed, 11 skipped.
+
+## 17. v0.2.4 (2026-12-20): «?» у друга — Tesseract «Праим» вместо «Прайм»
+
+**Лог друга** (`%LOCALAPPDATA%\HavvFrame\logs\havvframe.log`, 464 строки, 16:51–17:59) + скрин 17:58:
+- `17:58:17 on_ready … local=True`; 3 попытки: `1/2 ok, score=191.1, detect=auto, conf=0.94, cards=2`;
+  `17:58:20 OCR result: 0=ambiguous:Ортос Прайм: Рукоять, 1=ok:Гаусс Прайм: Каркас (Чертеж)`;
+  `card 0 Ортос Прайм: Рукоять: item=orthos_prime_handle quote[platinum=2 available=True error=None stale=False]`
+  → цена ЕСТЬ; «?» на плашке = `status=ambiguous` (порог 92), а не проблема маркета.
+- `ambiguous` на «Ортос Прайм: Рукоять» трижды: 17:13:42 (+ok Форма), 17:18:22 (+ok Бёрстон,
+  `local=False` — первая «?»-жалоба), 17:58:20 (`local=True`).
+- **Репро на скрине 17:58** (наши Tesseract-попытки по карточкам 1080p-раскладки):
+  card0 mask/mask3 `{ Ортос Праим: Рукоять`, x3 `Ортос Праим: Рукоять` → **91.05** margin 16.11 →
+  `ambiguous`; card1 `Чертёж: Гаусс Прайм: Каркас` → 100 `ok`. Причина — «й» прочитана как «и».
+- В логе нет строк `OCR watch` (после 3 попыток на 17:58 — тишина до close) → у друга **0.2.1**
+  (до watch/merge 0.2.2 и пилюли 0.2.3). Т.е. его проблема не в watch, а в матчинге.
+
+**Фикс:**
+1. `core/matching.py::_fold_й` + `vision/fallback.py`: дополнительно регистрируются exact-алиасы
+   с `й→и` (`Прайм`→`праим`); `{ Ортос Праим: Рукоять` → `exact` 100 → `ok`. Fuzzy (`WRatio`+
+   триграммы) и его бенчмарк-числа не меняются; коллизий после свёртки между предметами — 0.
+2. `_apply_local`: `matched_first` + OCR `ambiguous` → лог подтверждает предмет → `status="ok"`,
+   score/margin 100, `diag["local_confirmed"]` (раньше апгрейд был только при mismatch-override).
+3. Тесты +3 (`test_matching.py`, `test_reward_ocr.py`). Полный pytest — **539 passed, 1 skipped**;
+   чистый клон — 529 passed, 11 skipped. На скриншоте 17:58 после фикса — 2/2 `ok` 100.

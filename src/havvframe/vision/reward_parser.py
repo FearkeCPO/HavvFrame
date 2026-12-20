@@ -608,6 +608,23 @@ class RewardRecognizer:
                 + [c for c in first.candidates if c.get("item_id") != local_id]
             )
             diag["local_override"] = {**old, "local_item_id": local_id, "local_ru_name": local_ru}
+        elif matched_first and first.status != "ok":
+            # EE.log ground truth agrees with the OCR's best candidate, but OCR was
+            # not confident (live 17:58: Tesseract read «Ортос Праим: Рукоять» ->
+            # ambiguous 91.05).  The log confirms the item: trust it and show the
+            # price instead of "?".
+            prev = {
+                "status": first.status,
+                "score": first.score,
+                "margin": first.margin,
+                "raw_text": first.raw_text,
+            }
+            first.status = "ok"
+            if first.score < 100.0:
+                first.score = 100.0
+            if first.margin < 100.0:
+                first.margin = 100.0
+            diag["local_confirmed"] = prev
         first.is_local_player = True
         for c in cards[1:]:
             if same_item(c) or c.item_id == local_id:

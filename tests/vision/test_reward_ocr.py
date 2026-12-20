@@ -360,3 +360,45 @@ def test_recognize_texts_helper(fallback_recognizer):
 def test_reward_card_contract_fields_are_models():
     card = RewardCard(index=0)
     assert card.status == "pending" and card.quote is None and card.marks is None
+
+# --------------------------------------------------------------------------- 0.2.4: friend's «?» (live 17:58)
+ORTHOS_ID = "54a73e65e779893a797fff52"
+ORTHOS_REF = "/Lotus/StoreItems/Types/Recipes/Weapons/WeaponParts/PrimePolearmHand"
+GAUSS_ID = "65a7fc5aed5b0d2e3eb462b5"
+
+
+def test_fallback_matcher_ocr_yo_fold(fallback_components):
+    hit = fallback_components.matcher.match("Ортос Праим: Рукоять")
+    assert hit.status == "exact" and hit.score == 100.0
+    assert hit.item["slug"] == "orthos_prime_handle"
+
+
+def test_local_reward_log_confirms_ambiguous_ocr_card(fallback_recognizer):
+    """The log's ground truth agrees with the OCR candidate -> trust the log.
+
+    Live 17:58 (friend, Tesseract): card 0 «Ортос Праим: Рукоять» was ambiguous
+    (91.05) while EE.log said the local player got PrimePolearmHandle — the same
+    item.  It must become ``ok`` (not stay "?") and keep the OCR text/candidates.
+    """
+    cards = [
+        RewardCard(index=0, status="ambiguous", ru_name="Ортос Прайм: Рукоять",
+                   item_id=ORTHOS_ID, slug="orthos_prime_handle",
+                   raw_text="{ Ортос Праим: Рукоять", score=91.05, margin=16.11),
+        RewardCard(index=1, status="ok", ru_name="Гаусс Прайм: Каркас (Чертеж)",
+                   item_id=GAUSS_ID, slug="gauss_prime_chassis_blueprint",
+                   raw_text="Чертёж: Гаусс Прайм: Каркас", score=100.0, margin=100.0),
+    ]
+    local = {"id": ORTHOS_ID, "slug": "orthos_prime_handle",
+             "ru_name": "Ортос Прайм: Рукоять", "game_ref": ORTHOS_REF}
+    diag = {}
+    fallback_recognizer._apply_local(cards, local, diag)
+    first = cards[0]
+    assert first.status == "ok" and first.score == 100.0 and first.margin == 100.0
+    assert first.ru_name == "Ортос Прайм: Рукоять" and first.item_id == ORTHOS_ID
+    assert first.raw_text == "{ Ортос Праим: Рукоять"  # OCR text kept for diagnostics
+    assert first.is_local_player is True
+    assert diag.get("local_override") is None
+    assert diag["local_matched_first"] is True
+    assert diag["local_confirmed"]["status"] == "ambiguous"
+    assert diag["local_confirmed"]["score"] == 91.05
+    assert cards[1].status == "ok" and not cards[1].is_local_player
