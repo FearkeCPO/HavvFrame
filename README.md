@@ -39,17 +39,21 @@
 |---|---|
 | ![Мистификаторы](docs/screenshots/ui_inventory_arcanes.png) | ![Мистификаторы rank](docs/screenshots/ui_inventory_arcanes_rank.png) |
 
-| Прайм хлам — «Мои ордера» и бейджи | «Мои ордера» Warframe.Market (только чтение) |
+| Прайм хлам — подсветка выставленного (логотип WFM) | Warframe.Market — вход в аккаунт |
 |---|---|
-| ![Прайм хлам: мои ордера](docs/screenshots/ui_inventory_prime_orders.png) | ![Мои ордера](docs/screenshots/ui_my_orders.png) |
+| ![Прайм хлам: WFM-метки](docs/screenshots/ui_inventory_wfm_marks.png) | ![Warframe.Market: вход](docs/screenshots/ui_market_login.png) |
+
+| Warframe.Market — «Мои ордера» (только чтение) | |
+|---|---|
+| ![Warframe.Market: мои ордера](docs/screenshots/ui_market_orders.png) | |
 
 ## Установка и первый запуск
 
 Скачайте последний релиз из **GitHub → Releases**:
 
-- **`HavvFrame-0.4.0-setup.exe`** — установщик (per-user, без прав администратора): ярлыки в
+- **`HavvFrame-0.4.1-setup.exe`** — установщик (per-user, без прав администратора): ярлыки в
   «Пуск» и на рабочем столе, деинсталляция, опция «Запустить HavvFrame».
-- **`HavvFrame-0.4.0-portable.zip`** — портативная сборка: распаковать в любую папку и запустить
+- **`HavvFrame-0.4.1-portable.zip`** — портативная сборка: распаковать в любую папку и запустить
   `HavvFrame.exe` из корня архива (рядом лежат `_internal/`, `docs/`, README).
 - `SHA256SUMS.txt` — контрольные суммы (`Get-FileHash <файл> -Algorithm SHA256`).
 
@@ -93,8 +97,11 @@ Python и права администратора **не нужны** — всё
 > overlay». Инвентарь (файл `lastData.dat`) при этом продолжит обновляться. Если что-то всё же
 > перекрывается — сдвиньте HUD в настройках HavvFrame.
 
-## Возможности (0.4.0)
+## Возможности (0.4.1)
 
+- **Warframe.Market — отдельная вкладка (0.4.1)** — вход в аккаунт и «Мои ордера» переехали из
+  настроек в сайдбар под профиль игры; выставленные предметы в «Прайм хламе» подсвечиваются и получают
+  значок с логотипом Warframe.Market; кнопка «Мои ордера» видна всегда.
 - **Warframe.Market — аккаунт и «Мои ордера» (0.4.0, только чтение)** — вход по email/паролю или
   токеном из браузера (токен — в DPAPI-хранилище, пароль не сохраняется); список своих sell-ордеров;
   в «Прайм хламе» — бейдж «мой ордер 8 пл. ×2» и кнопка «Мои ордера». Пока только чтение: ордера
@@ -277,7 +284,7 @@ C:\Python311\python.exe -m venv .venv
 Inno Setup установщик, `dist\SHA256SUMS.txt`):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.4.0
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.4.1
 # опционально только проверки: -ChecksOnly
 ```
 

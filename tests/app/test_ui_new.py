@@ -632,69 +632,74 @@ def test_inventory_arcanes_sort_options_and_rank_badge(new_window):
     assert page._sort == "count"
 
 
-# --------------------------------------------------------------------------- 0.4.0: Warframe.Market account UI
-def test_settings_market_account_ui_states(new_window):
+# --------------------------------------------------------------------------- 0.4.1: Warframe.Market page, WFM marks
+def test_market_page_sidebar_nav_and_login_states(new_window):
     w = new_window
-    page = w._settings_page
     ctrl = w._controller
+    page = w._market_page
+
+    # new sidebar tab exists and sits right under the game profile chip
+    assert "market" in w._nav_buttons and w._nav_buttons["market"].text() == "Warframe.Market"
+    assert w._nav_buttons["market"].icon().isNull() is False
+    side_lay = w._user_chip.parentWidget().layout()
+    assert (
+        side_lay.indexOf(w._user_chip)
+        < side_lay.indexOf(w._nav_buttons["market"])
+        < side_lay.indexOf(w._nav_buttons["inventory"])
+    )
+    assert "market" in w._pages
+
     ctrl.market_account_status = lambda: {
         "available": True, "logged_in": False, "name": "", "verified": False, "orders": 0,
     }
-    signin_calls = []
-    ctrl.market_signin = lambda email, pw: signin_calls.append((email, pw))
+    w.show_page("market")
+    assert w._current == "market" and w._stack.currentWidget() is page
     page.refresh_account_ui()
-    assert "Вход не выполнен" in page._market_status.text()
-    assert page._market_login_row.isHidden() is False
-    assert page._market_logged_row.isHidden() is True
+    assert "Вход не выполнен" in page._status.text()
+    assert page._login_row.isHidden() is False
+    assert page._logged_row.isHidden() is True
+    assert page._tab == "orders" and page._panels["orders"].isHidden() is False
+    assert set(page._tab_buttons) == {"orders"}  # room for future tabs
+    assert "Зайди в аккаунт" in page._orders_view.text()
 
-    page._market_email.setText("tenno@example.com")
-    page._market_password.setText("hunter2")
-    page._btn_market_login.click()
-    assert signin_calls == [("tenno@example.com", "hunter2")]
-    assert page._market_password.text() == "", "the password field is cleared after sign-in"
+    calls = []
+    ctrl.market_signin = lambda email, pw: calls.append((email, pw))
+    page._email.setText("tenno@example.com")
+    page._password.setText("hunter2")
+    page._btn_login.click()
+    assert calls == [("tenno@example.com", "hunter2")]
+    assert page._password.text() == ""
 
     ctrl.market_account_status = lambda: {
         "available": True, "logged_in": True, "name": "Tenno", "verified": True, "orders": 2,
     }
-    page.refresh_account_ui()
-    assert "Вход выполнен: Tenno" in page._market_status.text()
-    assert "sell-ордеров: 2" in page._market_status.text()
-    assert page._market_logged_row.isHidden() is False
-    assert page._market_login_row.isHidden() is True
-    assert page._market_token_row.isHidden() is True
-
-
-def test_settings_token_login_and_orders_dialog(new_window):
-    w = new_window
-    page = w._settings_page
-    ctrl = w._controller
-    token_calls = []
-    ctrl.market_login_with_token = lambda tok: token_calls.append(tok)
-    ctrl.market_account_status = lambda: {
-        "available": True, "logged_in": True, "name": "Tenno", "verified": False, "orders": 1,
-    }
     ctrl.my_sell_orders = lambda: [
-        {"id": "o1", "itemId": "i1", "type": "sell", "platinum": 8, "quantity": 2, "visible": True}
+        {"id": "o1", "itemId": "p1", "type": "sell", "platinum": 8, "quantity": 2, "visible": True}
     ]
     page.refresh_account_ui()
-    page._market_token_edit.setText("JWT browser-token")
-    page._btn_market_token.click()
-    assert token_calls == ["JWT browser-token"]
-    assert page._market_token_edit.text() == ""
+    assert "Вход выполнен: Tenno" in page._status.text()
+    assert "sell-ордеров: 2" in page._status.text()
+    assert page._logged_row.isHidden() is False
+    assert page._login_row.isHidden() is True
+    assert page._token_row.isHidden() is True
+    assert "sell-ордеров: 1" in page._orders_summary.text()
+    assert "8 пл." in page._orders_view.text()
 
-    page._btn_market_orders.click()
-    dlg = w._orders_dialog
-    assert dlg is not None
-    try:
-        assert "Вошёл как Tenno" in dlg._summary.text()
-        assert "sell-ордеров: 1" in dlg._summary.text()
-        assert "только чтение" in dlg._summary.text().lower()
-    finally:
-        dlg.close()
+    tok = []
+    ctrl.market_login_with_token = lambda value: tok.append(value)
+    page._token_edit.setText("JWT browser-token")
+    page._btn_token.click()
+    assert tok == ["JWT browser-token"] and page._token_edit.text() == ""
+
+    # «Выйти» calls the controller
+    out = []
+    ctrl.market_logout = lambda: out.append(1)
+    page._btn_logout.click()
+    assert out == [1]
 
 
 def test_format_orders_html_groups_prime_junk_first():
-    from havvframe.ui.dialogs import format_orders_html
+    from havvframe.ui.pages_market import format_orders_html
 
     class _Cat:
         def get_item(self, item_id):
@@ -719,7 +724,7 @@ def test_format_orders_html_groups_prime_junk_first():
     assert "ордеров на продажу нет" in format_orders_html([], _C())
 
 
-def test_inventory_shows_my_prime_order_badge(new_window):
+def test_inventory_marks_items_listed_on_wfm(new_window):
     w = new_window
     page = w._inventory_page
     ctrl = w._controller
@@ -734,26 +739,59 @@ def test_inventory_shows_my_prime_order_badge(new_window):
         {"id": "p2", "ru_name": "Брэйтон Прайм: Приклад", "count": 1, "ducats": 15},
     ]
     page.sync_account()
+    # the orders button is always visible now (opens the Market page)
     assert page._btn_my_orders.isHidden() is False
     assert page._btn_my_orders.text() == "Мои ордера (1)"
-    from PySide6.QtWidgets import QLabel
 
-    texts = [lab.text() for lab in page._scroll.widget().findChildren(QLabel)]
-    assert "мой ордер 8 пл. ×2" in texts
+    # the listed row is highlighted ([listed="true"]) and carries the WFM logo mark
+    from PySide6.QtWidgets import QFrame
 
-    # the badge is a «Прайм хлам»-only feature (0.4.0 scope)
-    assert page._tab == "prime" and page._order_badge({"id": "p1"}) is not None
+    frames = [f for f in page._scroll.widget().findChildren(QFrame) if f.objectName() == "row"]
+    listed = [f for f in frames if bool(f.property("listed"))]
+    assert len(listed) == 1
+    mark = page._wfm_mark({"id": "p1"})
+    assert mark is not None and mark.pixmap() is not None and not mark.pixmap().isNull()
+    assert "8 пл." in mark.toolTip() and "×2" in mark.toolTip()
+    assert page._wfm_mark({"id": "p2"}) is None
+    assert page._listed_order({"id": "p1"}) is not None
+
+    # hidden orders do not highlight the item (it is not listed publicly)
+    ctrl.my_sell_orders_by_item = lambda: {
+        "p1": {"itemId": "p1", "type": "sell", "platinum": 8, "quantity": 2, "visible": False}
+    }
+    page.sync_account()
+    assert page._wfm_mark({"id": "p1"}) is None
+    assert page._listed_order({"id": "p1"}) is None
+
+    # the mark is a «Прайм хлам»-only feature (0.4.x scope)
+    ctrl.my_sell_orders_by_item = lambda: {
+        "p1": {"itemId": "p1", "type": "sell", "platinum": 8, "quantity": 2, "visible": True}
+    }
+    page.sync_account()
+    assert page._wfm_mark({"id": "p1"}) is not None
     page.set_tab("mods")
-    page._all_rows = [{"id": "p1", "ru_name": "Бёрстон Прайм: Приёмник", "count": 3}]
-    page._rebuild()
-    assert page._order_badge({"id": "p1"}) is None
+    assert page._listed_order({"id": "p1"}) is None and page._wfm_mark({"id": "p1"}) is None
 
 
-def test_inventory_hides_orders_button_when_logged_out(new_window):
+def test_inventory_orders_button_opens_market_page(new_window):
     w = new_window
     page = w._inventory_page
     ctrl = w._controller
     ctrl.market_account_status = lambda: {"available": True, "logged_in": False, "orders": 0}
     page.sync_account()
-    assert page._btn_my_orders.isHidden() is True
-    assert page._orders_map == {}
+    assert page._btn_my_orders.isHidden() is False, "button must be visible even when logged out"
+    assert page._btn_my_orders.text() == "Мои ордера"
+    page._btn_my_orders.click()
+    assert w._current == "market"
+    assert w._stack.currentWidget() is w._market_page
+    assert w._market_page._tab == "orders"
+
+
+def test_wfm_logo_pixmap_asset():
+    from havvframe.ui.icons import wfm_logo_pixmap
+
+    pm = wfm_logo_pixmap(20)
+    assert pm is not None and not pm.isNull()
+    assert pm.height() == 20 and pm.width() > 20
+    dim = wfm_logo_pixmap(20, dim=True)
+    assert dim is not None and not dim.isNull()

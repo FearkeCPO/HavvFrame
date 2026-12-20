@@ -143,3 +143,40 @@ def currency_pixmap(name: str, size: int = 28) -> "QPixmap":
         pm = QPixmap()
     _CURRENCY_CACHE[key] = pm
     return pm
+
+
+_WFM_LOGO_CACHE: dict[tuple[int, bool], "QPixmap"] = {}
+
+
+def wfm_logo_pixmap(height: int = 22, *, dim: bool = False) -> "QPixmap":
+    """Warframe.Market logo mark (assets/ui/wfm_logo.png) scaled to ``height`` px.
+
+    0.4.1: marks items listed on Warframe.Market (inventory highlight, sidebar
+    entry, «Мои ордера» button).  ``dim=True`` — faded variant for an inactive
+    sidebar item.
+    """
+    key = (int(height), bool(dim))
+    cached = _WFM_LOGO_CACHE.get(key)
+    if cached is not None:
+        return cached
+    pm = QPixmap()
+    try:
+        from ..core.paths import assets_dir
+
+        path = assets_dir() / "ui" / "wfm_logo.png"
+        if path.is_file():
+            raw = QPixmap(str(path))
+            if not raw.isNull():
+                pm = raw.scaledToHeight(int(height), Qt.TransformationMode.SmoothTransformation)
+                if dim and not pm.isNull():
+                    faded = QPixmap(pm.size())
+                    faded.fill(Qt.GlobalColor.transparent)
+                    painter = QPainter(faded)
+                    painter.setOpacity(0.55)
+                    painter.drawPixmap(0, 0, pm)
+                    painter.end()
+                    pm = faded
+    except Exception:
+        pm = QPixmap()
+    _WFM_LOGO_CACHE[key] = pm
+    return pm

@@ -919,3 +919,42 @@ docs/dev/reward_hud_incident_2325.md, docs/dev/ocr_timing_forensics.md.
   Вход с реальным аккаунтом не выполнялся (нет учётных данных) — проверяет пользователь.
 - **Скриншоты**: ui_settings_market_account.png (ui_settings.png обновлён), ui_inventory_prime_orders.png,
   ui_my_orders.png (ордера — демо-состояние: реальные предметы из каталога, ордера синтетические).
+
+
+## 35. v0.4.1 (2026-12-21): Warframe.Market — отдельная вкладка; WFM-логотип на выставленных предметах
+
+Фидбек по 0.4.0: (1) «у меня нет кнопки "мои ордера"»; (2) «перенеси профиль маркета из настроек в новую
+вкладку, прямо под профиль игры… внутри уже будут вкладки (мои ордера + место для будущих новых)»;
+(3) «предметы, которые выставлены на варфрейм маркет, будут сразу подсвечены в инвентаре… Подготовь
+значёк с логотипом warframe.market».
+- **Причина (1)**: кнопка «Мои ордера» в «Прайм хламе» была видна только при `logged_in` → без входа её
+  не было. Теперь кнопка **видна всегда** (`sync_account` больше не прячет), текст «Мои ордера (N)» при
+  входе, иконка WFM; клик → вкладка «Warframe.Market» → «Мои ордера» (не вошли — покажет вход).
+- **Новая вкладка**: `ui/pages_market.py::MarketPage`; сайдбар — пункт «Warframe.Market» с логотипом WFM
+  сразу под `UserChip` (перед «Коллекцией»); `_pages["market"]`, `show_page("market")` → `on_show()`
+  (обновляет статус; при входе — тянет ордера). Внутри: карточка «АККАУНТ WARFRAME.MARKET» (email+пароль
+  / токен из браузера / статус / «↻ Обновить ордера» / «Выйти» / подсказка) + вкладки
+  `_MARKET_TABS = [("orders", "Мои ордера")]` и `_panels` (QStacked-подобное переключение `set_tab`);
+  «Скоро здесь: продажа и массовая продажа»; список ордеров (`format_orders_html`, «ПРАЙМ ХЛАМ»/«ДРУГОЕ»).
+  Из «Настроек» карточка аккаунта и её методы удалены; `dialogs.MyOrdersDialog` удалён (список — на
+  странице), `format_orders_html` переехал в `pages_market`. `MainWindow._sync_account_ui` →
+  `market_page.refresh_account_ui`; `open_my_orders` → `show_page("market")` + `set_tab("orders")`.
+- **Подсветка**: `pages_inventory._listed_order(row)` (только `tab == "prime"`, только `visible != False`);
+  в `_make_row`/`_make_card` — `setProperty("listed", True)`; QSS в theme.py:
+  `QFrame#row[listed="true"] { background:#12262c; border-left:2px solid #399fb9; }` (+hover),
+  `QFrame#card[listed="true"] { background:#12262c; border:1px solid #2f6f80; }`; `_wfm_mark(row)` —
+  QLabel с pixmap `wfm_logo_pixmap(20|18)`, тултип «Выставлено на Warframe.Market: продажа 8 пл. ×2 шт.»;
+  вставляется перед именем в строке и в meta-строке карточки. Старый текстовый бейдж «мой ордер …» удалён.
+- **Логотип**: `assets/ui/wfm_logo.png` (92×64 RGBA) — из официального android-chrome-128
+  (`warframe.market/static/assets/favicons/…`), обрезан по alpha-контенту (bbox 8,22–120,99) и уменьшен;
+  `icons.wfm_logo_pixmap(height=22, dim=False)` (кэш; `dim` — opacity 0.55). Иконка: сайдбар (dim/active),
+  заголовок страницы (34px), кнопка «Мои ордера» (18), метка предмета (20/18). Атрибуция — THIRD_PARTY.md
+  («Warframe.Market logo»). check_release `embedded` — добавлен `assets/ui/wfm_logo.png`.
+- **Тесты**: переписаны 5 (0.4.0) под новое: `test_market_page_sidebar_nav_and_login_states` (нав-пункт под
+  профилем, страница, вход/статус/токен/выход, вкладки), `test_inventory_marks_items_listed_on_wfm`
+  (свойство listed, pixmap-метка, тултип, скрытый ордер не метится, только «Прайм хлам»),
+  `test_inventory_orders_button_opens_market_page` (кнопка всегда видна → страница), `test_wfm_logo_pixmap_asset`,
+  `test_format_orders_html_groups_prime_junk_first` (импорт из pages_market). Итог: 636 passed, 1 skipped;
+  чистый клон — 626 passed, 11 skipped.
+- **Скриншоты**: `ui_inventory_wfm_marks.png` (реальные прайм-вещи + демо-ордера), `ui_market_login.png`,
+  `ui_market_orders.png` (демо), `ui_settings.png`; старые удалены.

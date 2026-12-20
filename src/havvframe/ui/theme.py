@@ -113,9 +113,12 @@ QComboBox#sort QAbstractItemView {{
 QComboBox#sort::drop-down {{ border: none; width: 22px; }}
 QComboBox QAbstractItemView::item {{ padding: 6px 10px; min-height: 22px; }}
 QFrame#card {{ background: {BG_CARD}; border: 1px solid {BORDER_SOFT}; border-radius: 14px; }}
+QFrame#card[listed="true"] {{ background: #12262c; border: 1px solid #2f6f80; }}
 QFrame#tile {{ background: {BG_PANEL}; border: 1px solid {BORDER_SOFT}; border-radius: 12px; }}
 QFrame#row {{ background: transparent; border: none; border-bottom: 1px solid {BORDER_SOFT}; }}
 QFrame#row:hover {{ background: {BG_CARD_HOVER}; }}
+QFrame#row[listed="true"] {{ background: #12262c; border-left: 2px solid #399fb9; }}
+QFrame#row[listed="true"]:hover {{ background: #16313a; }}
 QLabel#pageTitle {{ color: {TEXT}; font-size: 25px; font-weight: 700; }}
 QLabel#pageSub {{ color: {TEXT_DIM}; font-size: 12px; }}
 QLabel#field {{ color: {TEXT_DIM}; font-size: 12px; }}

@@ -225,6 +225,8 @@ def audit_stage(stage: Path, errors: list[str], warnings: list[str]) -> None:
     # 0.3.6: original currency icons (Platinum/Credits/Ducats/Endo) are bundled.
     for _cur in ("platinum", "credits", "ducats", "endo"):
         embedded[f"_internal/assets/ui/currency/{_cur}.png"] = f"assets/ui/currency/{_cur}.png"
+    # 0.4.1: Warframe.Market logo mark (inventory highlight / sidebar / Market page).
+    embedded["_internal/assets/ui/wfm_logo.png"] = "assets/ui/wfm_logo.png"
     for rel, repo_rel in embedded.items():
         staged = stage / rel
         repo_file = ROOT / repo_rel

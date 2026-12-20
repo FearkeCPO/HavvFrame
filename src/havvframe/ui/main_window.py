@@ -2,7 +2,7 @@
 
 AlecaFrame-like layout: a left sidebar (user chip + section nav + launch
 button + settings/about), a stacked content area with Inventory / Relics /
-Settings / About pages, a profile popover (Platinum / Credits / Ducats / Endo)
+Warframe.Market / Settings / About pages, a profile popover (Platinum / Credits / Ducats / Endo)
 and the old status window kept as the developer Admin panel
 (Ctrl+Shift+A or Settings -> «Админ-панель (для разработки)»).
 """
@@ -27,6 +27,7 @@ from .. import __version__
 from . import theme
 from .icons import make_app_icon
 from .pages_inventory import InventoryPage
+from .pages_market import MarketPage
 from .pages_misc import AboutPage, ProfilePopup, SettingsPage
 from .pages_relics import RelicsPage
 from .theme import QSS, fmt_compact
@@ -52,7 +53,6 @@ class MainWindow(QWidget):
         self._profile_popup: Optional[ProfilePopup] = None
         self._selfcheck_dialog: Optional[Any] = None
         self._about_dialog: Optional[Any] = None
-        self._orders_dialog: Optional[Any] = None
         self._current = "inventory"
         self._nav_buttons: dict[str, QPushButton] = {}
 
@@ -75,9 +75,11 @@ class MainWindow(QWidget):
         self._relics_page = RelicsPage(controller)
         self._settings_page = SettingsPage(controller, self)
         self._about_page = AboutPage(controller, self)
+        self._market_page = MarketPage(controller, self)
         self._pages: dict[str, QWidget] = {
             "inventory": self._inventory_page,
             "relics": self._relics_page,
+            "market": self._market_page,
             "settings": self._settings_page,
             "about": self._about_page,
         }
@@ -172,10 +174,6 @@ class MainWindow(QWidget):
         lay.addWidget(self._user_chip)
         lay.addSpacing(10)
 
-        sec = QLabel("КОЛЛЕКЦИЯ")
-        sec.setObjectName("navSection")
-        lay.addWidget(sec)
-
         self._nav_icons: dict[str, dict[str, QIcon]] = {}
         self._nav_kinds = {
             "inventory": "inventory",
@@ -199,6 +197,26 @@ class MainWindow(QWidget):
             b.clicked.connect(lambda _=False, k=key: self.show_page(k))
             self._nav_buttons[key] = b
             return b
+
+        # 0.4.1: Warframe.Market tab — right under the game profile chip.
+        mk = _nav_button("market", "Warframe.Market")
+        try:
+            from .icons import wfm_logo_pixmap
+
+            self._nav_icons["market"] = {
+                "dim": QIcon(wfm_logo_pixmap(18, dim=True)),
+                "active": QIcon(wfm_logo_pixmap(18)),
+            }
+            mk.setIcon(self._nav_icons["market"]["dim"])
+            mk.setIconSize(QSize(24, 20))
+        except Exception:  # noqa: BLE001 - cosmetic
+            pass
+        lay.addWidget(mk)
+        lay.addSpacing(8)
+
+        sec = QLabel("КОЛЛЕКЦИЯ")
+        sec.setObjectName("navSection")
+        lay.addWidget(sec)
 
         for key, label in _NAV:
             lay.addWidget(_nav_button(key, label))
@@ -252,7 +270,7 @@ class MainWindow(QWidget):
 
     def _sync_account_ui(self) -> None:
         try:
-            self._settings_page.refresh_account_ui()
+            self._market_page.refresh_account_ui()
         except Exception:  # noqa: BLE001
             pass
         try:
@@ -261,19 +279,15 @@ class MainWindow(QWidget):
             pass
 
     def open_my_orders(self) -> Any:
-        """0.4.0: open the read-only «Мои ордера» Warframe.Market dialog."""
-        try:
-            from .dialogs import MyOrdersDialog
-        except Exception:  # noqa: BLE001
-            return None
-        dlg = getattr(self, "_orders_dialog", None)
-        if dlg is None:
-            dlg = MyOrdersDialog(self._controller, self)
-            self._orders_dialog = dlg
-        dlg.show()
-        dlg.raise_()
-        dlg.activateWindow()
-        return dlg
+        """0.4.1: open the Warframe.Market page on its «Мои ордера» tab."""
+        self.show_page("market")
+        page = getattr(self, "_market_page", None)
+        if page is not None:
+            try:
+                page.set_tab("orders")
+            except Exception:  # noqa: BLE001
+                pass
+        return page
 
     # ------------------------------------------------------------------ navigation
     def show_page(self, key: str) -> None:
@@ -299,6 +313,13 @@ class MainWindow(QWidget):
             if getattr(widget, "_stale", True):
                 try:
                     widget.reload()
+                except Exception:
+                    pass
+        elif key == "market":
+            on_show = getattr(widget, "on_show", None)
+            if callable(on_show):
+                try:
+                    on_show()
                 except Exception:
                     pass
         elif key == "settings":

@@ -14,7 +14,8 @@ import math
 import time
 from typing import Any, Optional
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -32,6 +33,7 @@ from PySide6.QtWidgets import (
 
 from . import theme
 from .data import INVENTORY_TABS, inventory_rows
+from .icons import wfm_logo_pixmap
 from .item_icons import key_for as icon_key_for
 from .widgets import SIZE_COLUMNS, SIZE_ICON, SIZE_LIMIT, SizeSelector, columns_for, normalize_size
 
@@ -160,15 +162,21 @@ class InventoryPage(QWidget):
         self._sort_box.currentIndexChanged.connect(self._on_sort)
         bar.addWidget(self._sort_box)
         bar.addStretch(1)
-        # 0.4.0: own Warframe.Market orders (read-only) — visible only when logged in.
+        # 0.4.1: Warframe.Market orders — ALWAYS visible; opens the Market page
+        # (login if needed, then the «Мои ордера» tab).  The count is added when
+        # logged in (sync_account).
         self._btn_my_orders = QPushButton("Мои ордера")
         self._btn_my_orders.setObjectName("ghost")
         self._btn_my_orders.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_my_orders.setToolTip(
-            "Мои sell-ордера на Warframe.Market (0.4.0 — только чтение)"
+            "Warframe.Market: мои sell-ордера и вход в аккаунт (страница «Warframe.Market»)"
         )
+        try:
+            self._btn_my_orders.setIcon(QIcon(wfm_logo_pixmap(18)))
+            self._btn_my_orders.setIconSize(QSize(20, 18))
+        except Exception:
+            pass
         self._btn_my_orders.clicked.connect(self.my_orders_requested.emit)
-        self._btn_my_orders.setVisible(False)
         bar.addWidget(self._btn_my_orders)
         root.addLayout(bar)
 
@@ -258,11 +266,13 @@ class InventoryPage(QWidget):
         lab.setObjectName("field")
         return lab
 
-    # ------------------------------------------------------------------ own orders (0.4.0, read-only)
+    # ------------------------------------------------------------------ listed on Warframe.Market (0.4.1)
     def sync_account(self, state: Optional[dict[str, Any]] = None) -> None:
-        """0.4.0: show the «Мои ордера» button when logged in; reload own-order badges.
+        """0.4.1: reload own-order marks (Warframe.Market logo) for the inventory.
 
-        The badge itself is shown only in «Прайм хлам» (the 0.4.0 scope).
+        The «Мои ордера» button is always visible (it opens the Market page: login
+        when needed, then the «Мои ордера» tab); the count is shown when logged in.
+        Marks are shown only in «Прайм хлам» so far.
         """
         if state is None:
             fn = getattr(self._controller, "market_account_status", None)
@@ -275,7 +285,7 @@ class InventoryPage(QWidget):
         btn = getattr(self, "_btn_my_orders", None)
         if btn is not None:
             btn.setText(f"Мои ордера ({count})" if count else "Мои ордера")
-            btn.setVisible(self._account_logged)
+            btn.setVisible(True)
         self._load_orders()
         self._rebuild()
 
@@ -290,12 +300,23 @@ class InventoryPage(QWidget):
             except Exception:
                 self._orders_map = {}
 
-    def _order_badge(self, row: dict[str, Any]) -> Optional[QLabel]:
-        """0.4.0: «мой ордер 8 пл. ×2» pill for a prime-junk row with my sell order."""
+    def _listed_order(self, row: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """0.4.1: my VISIBLE sell order for this row (only «Прайм хлам» so far)."""
         if self._tab != "prime":
             return None
         order = self._orders_map.get(str(row.get("id") or ""))
-        if not isinstance(order, dict):
+        if not isinstance(order, dict) or order.get("visible") is False:
+            return None
+        return order
+
+    def _wfm_mark(self, row: dict[str, Any]) -> Optional[QLabel]:
+        """0.4.1: the Warframe.Market logo mark on an item listed for sale.
+
+        The row/card itself is highlighted (QSS ``[listed="true"]``); the mark is a
+        transparent label with the WFM logo, its tooltip shows the order details.
+        """
+        order = self._listed_order(row)
+        if order is None:
             return None
         try:
             price = int(order.get("platinum") or 0)
@@ -305,20 +326,21 @@ class InventoryPage(QWidget):
             qty = int(order.get("quantity") or 0)
         except (TypeError, ValueError):
             qty = 0
-        text = f"мой ордер {price} пл." + (f" ×{qty}" if qty else "")
-        badge = QLabel(text)
-        badge.setObjectName("badge")
-        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        badge.setMaximumHeight(22)
-        hidden = order.get("visible") is False
-        if hidden:
-            badge.setStyleSheet(f"color: {theme.TEXT_DIM};")
-            text += " (скрыт)"
-        badge.setToolTip(
-            f"Твой ордер на Warframe.Market: продажа {price} пл. ×{qty} шт."
-            + (" Сейчас скрыт." if hidden else "")
+        mark = QLabel()
+        pm = wfm_logo_pixmap(20 if self._size != "small" else 18)
+        if not pm.isNull():
+            mark.setPixmap(pm)
+        else:
+            mark.setText("WFM")
+            mark.setObjectName("badge")
+        mark.setFixedHeight(22)
+        mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        mark.setStyleSheet("background: transparent;")
+        mark.setToolTip(
+            f"Выставлено на Warframe.Market: продажа {price} пл. ×{qty} шт.\n"
+            "Подробности — вкладка «Warframe.Market» → «Мои ордера»."
         )
-        return badge
+        return mark
 
     # ------------------------------------------------------------------ sizing
     def _on_size(self, key: str) -> None:
@@ -826,6 +848,8 @@ class InventoryPage(QWidget):
     def _make_row(self, row: dict[str, Any]) -> QWidget:
         w = QFrame()
         w.setObjectName("row")
+        if self._listed_order(row) is not None:
+            w.setProperty("listed", True)  # 0.4.1: highlighted — listed on Warframe.Market
         w.setMinimumHeight(40)
         lay = QHBoxLayout(w)
         lay.setContentsMargins(10, 5, 10, 5)
@@ -838,6 +862,10 @@ class InventoryPage(QWidget):
         cnt.setStyleSheet(f"color: {theme.GOLD if (row.get('count') or 0) > 1 else theme.TEXT_DIM}; font-weight: 600;")
         lay.addWidget(cnt)
 
+        mark = self._wfm_mark(row)
+        if mark is not None:
+            lay.addWidget(mark)
+
         name = QLabel(row.get("ru_name") or "—")
         name.setToolTip(row.get("ru_name") or "")
         lay.addWidget(name, 1)
@@ -845,9 +873,6 @@ class InventoryPage(QWidget):
         badge = self._make_rank_badge(row)
         if badge is not None:
             lay.addWidget(badge)
-        obadge = self._order_badge(row)
-        if obadge is not None:
-            lay.addWidget(obadge)
 
         duc = row.get("ducats")
         if duc:
@@ -870,6 +895,8 @@ class InventoryPage(QWidget):
         """Medium/large block: icon + name + count/ducats + platinum price."""
         card = QFrame()
         card.setObjectName("card")
+        if self._listed_order(row) is not None:
+            card.setProperty("listed", True)  # 0.4.1: highlighted — listed on Warframe.Market
         big = self._size == "large"
         lay = QVBoxLayout(card)
         lay.setContentsMargins(12, 10, 12, 10)
@@ -894,12 +921,12 @@ class InventoryPage(QWidget):
             f"color: {theme.GOLD if cnt > 1 else theme.TEXT_DIM}; font-weight: 600; background: transparent;"
         )
         meta_row.addWidget(cnt_lbl)
+        mark = self._wfm_mark(row)
+        if mark is not None:
+            meta_row.addWidget(mark)
         badge = self._make_rank_badge(row, card=True)
         if badge is not None:
             meta_row.addWidget(badge)
-        obadge = self._order_badge(row)
-        if obadge is not None:
-            meta_row.addWidget(obadge)
         duc = row.get("ducats")
         if duc:
             meta_row.addWidget(self._make_ducats_widget(int(duc), card=True))

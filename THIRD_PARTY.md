@@ -126,3 +126,11 @@ come from the WARFRAME Wiki (Platinum64.png, IconCredits.png, OrokinDucats.png, 
 artwork (c) Digital Extremes, not covered by the MIT license. The player's glyph avatar is downloaded
 on demand via Digital Extremes' official Public Export (`content.warframe.com/PublicExport`) and
 cached in `%LOCALAPPDATA%\HavvFrame\avatar\`; no avatar images are bundled.
+
+### Warframe.Market logo
+
+`assets/ui/wfm_logo.png` is the Warframe.Market logo mark derived from the site's own app icon
+(`https://warframe.market/static/assets/favicons/android-chrome-128x128.png`, trimmed and scaled to
+92×64). It is used only to mark items listed on Warframe.Market (inventory highlight, sidebar entry,
+the Market page). The logo is a trademark of Warframe.Market; it is not covered by the MIT license
+and does not imply endorsement.
