@@ -222,6 +222,9 @@ def audit_stage(stage: Path, errors: list[str], warnings: list[str]) -> None:
         "_internal/assets/fixtures/reward_user_0324.png": "assets/fixtures/reward_user_0324.png",
         "_internal/assets/havvframe_catalog.sqlite": "assets/havvframe_catalog.sqlite",
     }
+    # 0.3.6: original currency icons (Platinum/Credits/Ducats/Endo) are bundled.
+    for _cur in ("platinum", "credits", "ducats", "endo"):
+        embedded[f"_internal/assets/ui/currency/{_cur}.png"] = f"assets/ui/currency/{_cur}.png"
     for rel, repo_rel in embedded.items():
         staged = stage / rel
         repo_file = ROOT / repo_rel
