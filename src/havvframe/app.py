@@ -736,6 +736,24 @@ class HavvFrameApp(QObject):
                 pass
         for card in out:
             self._enrich_card(card)
+        for card in out:
+            q = getattr(card, "quote", None)
+            if q is None:
+                qs = "none"
+            else:
+                qs = (
+                    f"platinum={getattr(q, 'platinum', None)} "
+                    f"available={getattr(q, 'available', None)} "
+                    f"error={getattr(q, 'error', None)!r} "
+                    f"stale={getattr(q, 'stale', None)}"
+                )
+            log.info(
+                "card %d %s: item=%s quote[%s]",
+                int(card.index),
+                card.ru_name or "?",
+                card.slug or card.item_id or "-",
+                qs,
+            )
         self._cards = out
         self._sync_overlay()
         for card in out:
@@ -782,6 +800,14 @@ class HavvFrameApp(QObject):
             return
         if not self._demo_active and not self.state_machine.is_ready:
             return
+        log.info(
+            "quote ready for card %s: platinum=%s available=%s error=%r stale=%s",
+            index,
+            getattr(quote, "platinum", None),
+            getattr(quote, "available", None),
+            getattr(quote, "error", None),
+            getattr(quote, "stale", None),
+        )
         for card in self._cards:
             if int(card.index) == int(index):
                 card.quote = quote  # type: ignore[assignment]

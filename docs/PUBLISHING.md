@@ -90,7 +90,7 @@ git branch -M main
 git add -A
 git status --short                 # просмотреть список файлов глазами
 # --- чек-лист PII ниже ---
-git commit -m "HavvFrame 0.2.0"
+git commit -m "HavvFrame 0.2.1"
 git remote add origin https://github.com/<USER>/HavvFrame.git
 git push -u origin main
 ```
@@ -140,24 +140,24 @@ Get-ChildItem -Recurse -File -Include *.md,*.py,*.ps1,*.iss,*.yml,*.json,*.txt |
 
 ## 6. Тег и GitHub Release
 
-Версия в `CHANGELOG.md` — `[0.2.0] — 2026-12-20`; `src/havvframe/__init__.py` и `pyproject.toml`
-должны быть `0.2.0` (это делает `scripts/release.ps1 -Version 0.2.0`).
+Версия в `CHANGELOG.md` — `[0.2.1] — 2026-12-20`; `src/havvframe/__init__.py` и `pyproject.toml`
+должны быть `0.2.1` (это делает `scripts/release.ps1 -Version 0.2.1`).
 
 ```powershell
 git add -A
-git commit -m "Release 0.2.0"
-git tag -a v0.2.0 -m "HavvFrame 0.2.0"
+git commit -m "Release 0.2.1"
+git tag -a v0.2.1 -m "HavvFrame 0.2.1"
 git push origin main
-git push origin v0.2.0
+git push origin v0.2.1
 ```
 
-На GitHub: **Releases → Draft a new release** → tag `v0.2.0`, title `HavvFrame 0.2.0`, описание —
-секция `[0.2.0]` из `CHANGELOG.md`. Прикрепить ассеты из `dist/`:
+На GitHub: **Releases → Draft a new release** → tag `v0.2.1`, title `HavvFrame 0.2.1`, описание —
+секция `[0.2.1]` из `CHANGELOG.md`. Прикрепить ассеты из `dist/`:
 
 | Ассет | Что это |
 |---|---|
-| `HavvFrame-0.2.0-portable.zip` | портативная сборка: `HavvFrame.exe` + `_internal/` + публичные docs/скриншоты |
-| `HavvFrame-0.2.0-setup.exe` | установщик Inno Setup (per-user, ярлыки, деинсталляция) — если собран |
+| `HavvFrame-0.2.1-portable.zip` | портативная сборка: `HavvFrame.exe` + `_internal/` + публичные docs/скриншоты |
+| `HavvFrame-0.2.1-setup.exe` | установщик Inno Setup (per-user, ярлыки, деинсталляция) — если собран |
 | `SHA256SUMS.txt` | SHA-256 zip и setup (проверка: `Get-FileHash <файл> -Algorithm SHA256`) |
 
 GitHub сам добавит Source code (zip/tar.gz) — отдельный `-src.zip` не нужен. `dist/` в git не
@@ -183,7 +183,7 @@ winget install --id JRSoftware.InnoSetup --exact --silent
 zip → installer → SHA256):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.2.0
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.2.1
 ```
 
 Что делает `scripts/release.ps1`:
@@ -197,8 +197,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version
    пересобирается из публичных документов (`SAFETY.md`, `ACCEPTANCE.md`, `PUBLISHING.md`,
    `docs/screenshots/*`), а `docs/dev`, `research`, `live`, `tests` удаляются, даже если старый
    `build.ps1` их туда положил. Staging проверяется `check_release.py --scan-dir`.
-6. `dist\HavvFrame-0.2.0-portable.zip` (если не `-SkipZip`).
-7. `dist\HavvFrame-0.2.0-setup.exe` через ISCC (если найден и не `-SkipInstaller`; ищет
+6. `dist\HavvFrame-0.2.1-portable.zip` (если не `-SkipZip`).
+7. `dist\HavvFrame-0.2.1-setup.exe` через ISCC (если найден и не `-SkipInstaller`; ищет
    `ISCC.exe` в `%LOCALAPPDATA%\Programs\Inno Setup 6`, `Program Files`, `PATH` или `$env:ISCC_PATH`).
 8. `dist\SHA256SUMS.txt` и итоговая сводка.
 
@@ -207,7 +207,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -ChecksOnly                              # только аудит PII/фикстур
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -SkipTests -SkipBuild -SkipInstaller    # пересобрать staging+zip из готового dist
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.2.0 -SkipBuild -SkipInstaller # пересобрать zip/setup из уже собранного exe
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.2.1 -SkipBuild -SkipInstaller # пересобрать zip/setup из уже собранного exe
 ```
 
 Замечания:
@@ -254,7 +254,7 @@ pytest 9.2.0, winrt-* 4.2.1/4!10.0.28000.3231 и т.д.).
 - Ручная сборка (если нужно без `release.ps1`): сначала подготовить staging (см. шаг 5 выше), затем
   ```powershell
   & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" `
-    /DMyAppVersion=0.2.0 /DMyAppVersionNumeric=0.2.0.0 `
+    /DMyAppVersion=0.2.1 /DMyAppVersionNumeric=0.2.1.0 `
     /DStageDir="$PWD\build\release_stage\HavvFrame" installer\HavvFrame.iss
   ```
   `-DStageDir` должен быть абсолютным путём; по умолчанию `.iss` берёт `..\dist\HavvFrame`.
@@ -266,7 +266,7 @@ per-user способом (ярлыки + запись в «Приложения
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1                                  # последний dist\HavvFrame-*-portable.zip
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -ZipPath dist\HavvFrame-0.2.0-portable.zip -NoLaunch
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -ZipPath dist\HavvFrame-0.2.1-portable.zip -NoLaunch
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -Uninstall                       # снять установку (данные в %LOCALAPPDATA%\HavvFrame остаются)
 ```
 
@@ -292,9 +292,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -Uninsta
 ## 10. Что осталось сделать вручную (владельцу)
 
 1. Проверить `README.md` (ссылки на `docs/screenshots/*` и публичные docs).
-2. Прогнать `scripts\release.ps1 -Version 0.2.0` на финальном коде (после всех правок), проверить
-   `dist\HavvFrame-0.2.0-portable.zip`, `dist\HavvFrame-0.2.0-setup.exe`, `dist\SHA256SUMS.txt`.
-3. `git init` → `git add -A` → чек-лист PII → commit → push; тег `v0.2.0`; GitHub Release с
+2. Прогнать `scripts\release.ps1 -Version 0.2.1` на финальном коде (после всех правок), проверить
+   `dist\HavvFrame-0.2.1-portable.zip`, `dist\HavvFrame-0.2.1-setup.exe`, `dist\SHA256SUMS.txt`.
+3. `git init` → `git add -A` → чек-лист PII → commit → push; тег `v0.2.1`; GitHub Release с
    ассетами.
 4. По желанию: проверить установщик на чистом ПК/друге (SmartScreen, ярлыки, деинсталляция),
    прогнать `pytest` из свежего клона.
