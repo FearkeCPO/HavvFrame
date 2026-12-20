@@ -148,8 +148,11 @@ class ProfilePopup(QFrame):
         self._vals["platinum"].setText(fmt_int(inv.get("platinum")))
         self._vals["credits"].setText(fmt_compact(inv.get("credits")))
         self._vals["ducats"].setText(fmt_int(inv.get("ducats")))
-        self._vals["endo"].setText("—")
-        self._vals["endo"].setToolTip("В данных AlecaFrame эндо нет")
+        endo = inv.get("endo")
+        self._vals["endo"].setText(fmt_compact(endo))
+        self._vals["endo"].setToolTip(
+            f"Эндо: {fmt_int(endo)} (FusionPoints из AlecaFrame)" if endo is not None else "Эндо: нет данных"
+        )
         try:
             done, total = prime_collection(getattr(self._controller, "db", None), inv)
         except Exception:
@@ -334,9 +337,8 @@ class SettingsPage(QWidget):
 
         root.addStretch(1)
         safety = QLabel(
-            "Безопасный режим: только EE.log, скриншот/OCR, HUD, публичный API Warframe.Market "
-            "и локальный кэш AlecaFrame. Без перехвата трафика, чтения памяти и изменения файлов игры. "
-            "Стороннее ПО в Warframe — «use at your own risk»."
+            "Как это работает: EE.log, скриншот/OCR, HUD, публичный API Warframe.Market и локальный "
+            "кэш AlecaFrame. Игра не изменяется — перехвата трафика и чтения памяти нет."
         )
         safety.setObjectName("hint")
         safety.setWordWrap(True)
@@ -488,8 +490,7 @@ class AboutPage(QWidget):
         desc = QLabel(
             "Показывает минимальные онлайн-цены наград реликвий прямо поверх экрана наград Warframe, "
             "считает дукаты, подсказывает, что уже есть в инвентаре и для каких сетов не хватает деталей. "
-            "Работает в безопасном режиме: EE.log, скриншот/OCR, HUD, публичный API Warframe.Market и "
-            "локальный кэш AlecaFrame."
+            "Использует EE.log, скриншот/OCR, HUD, публичный API Warframe.Market и локальный кэш AlecaFrame."
         )
         desc.setWordWrap(True)
         desc.setStyleSheet(f"color: {theme.TEXT_DIM};")
@@ -544,9 +545,11 @@ class AboutPage(QWidget):
         root.addWidget(card3)
 
         root.addStretch(1)
-        from .dialogs import ABOUT_SAFETY
-
-        safety = QLabel(ABOUT_SAFETY)
+        safety = QLabel(
+            "HavvFrame не связан с Digital Extremes и Warframe.Market. Игра не изменяется; "
+            "используются только EE.log, скриншоты, публичный API Warframe.Market и локальный кэш "
+            "AlecaFrame. Стороннее ПО в Warframe — «use at your own risk»."
+        )
         safety.setWordWrap(True)
         safety.setObjectName("hint")
         root.addWidget(safety)

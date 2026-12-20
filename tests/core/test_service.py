@@ -87,7 +87,10 @@ def test_initial_state_is_empty(svc):
 # --------------------------------------------------------------------------- real payload
 def test_apply_real_payload_persists_all_tables(svc, real_payload):
     db, catalog, service = svc
+    # 0.3.5: the public fixture predates Endo parsing — inject FusionPoints (= Endo).
+    real_payload = {**real_payload, "FusionPoints": 24444}
     applied = service.apply_raw_payload(real_payload, "alecaframe")
+    assert applied.endo == 24444
     assert applied.source == "alecaframe"
     assert isinstance(applied.fetched_at, int) and applied.fetched_at > 0
     assert len(applied.stacks) == 1026
@@ -108,7 +111,7 @@ def test_apply_real_payload_persists_all_tables(svc, real_payload):
     assert counts["inventory_mastery"] == 168
     assert counts["inventory_pending"] == 15
     assert counts["inventory_upgrades"] == 956  # 363 Upgrades + 593 RawUpgrades ref rows
-    assert counts["inventory_meta"] == 8  # last_sync, fetched_at, source, credits, platinum, ducats, player_level, unmapped
+    assert counts["inventory_meta"] == 9  # last_sync, fetched_at, source, credits, platinum, ducats, endo, player_level, unmapped
 
     meta = {r["key"]: r["value"] for r in db.query("SELECT key, value FROM inventory_meta")}
     assert set(meta) == set(META_KEYS)
@@ -124,6 +127,7 @@ def test_apply_real_payload_persists_all_tables(svc, real_payload):
         assert int(meta["ducats"]) == applied.ducats
     if applied.player_level is not None:
         assert int(meta["player_level"]) == applied.player_level
+    assert int(meta["endo"]) == 24444
 
     # sections column and pending timestamps round-trip through the DB
     bronze = "/Lotus/Types/Game/Projections/T2VoidProjectionStyanaxPrimeBBronze"
@@ -420,3 +424,19 @@ def test_snapshot_fixture_and_db_agree_on_counts(svc, real_payload, real_snapsho
     assert snapshot_fingerprint(loaded) == snapshot_fingerprint(applied)
     assert loaded.fetched_at == applied.fetched_at
     assert len(loaded.pending) == 15
+
+
+def test_fusion_points_become_endo_and_roundtrip(svc):
+    """0.3.5: AlecaFrame's FusionPoints is Endo (the profile popover shows it)."""
+    db, catalog, service = svc
+    payload = make_small()
+    payload["FusionPoints"] = 24444
+    snap = service.apply_raw_payload(payload, "test")
+    assert snap.endo == 24444
+    assert service.summary()["endo"] == 24444
+    meta = {r["key"]: r["value"] for r in db.query("SELECT key, value FROM inventory_meta")}
+    assert meta["endo"] == "24444"
+    # a fresh service (app restart) loads endo from inventory_meta
+    fresh = InventoryService(db, catalog)
+    assert fresh.load_snapshot().endo == 24444
+    assert fresh.summary()["endo"] == 24444

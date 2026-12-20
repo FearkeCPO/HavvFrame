@@ -35,3 +35,82 @@ def make_app_icon(size: int = 64) -> QIcon:
     p.drawEllipse(QPointF(cx, cy), size * 0.035, size * 0.035)
     p.end()
     return QIcon(pm)
+
+
+# --------------------------------------------------------------------------- 0.3.5 user UI
+def nav_icon(kind: str, color: str = "#c9b88f", size: int = 18) -> QPixmap:
+    """Small line-art sidebar icons (inventory / relics / settings / about)."""
+    from PySide6.QtCore import QRectF
+    from PySide6.QtGui import QFont
+
+    s = max(12, int(size))
+    pm = QPixmap(s, s)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    pen = QPen(QColor(color), max(1.3, s * 0.09))
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    u = s / 18.0
+    if kind == "inventory":
+        for x, y in ((2.5, 2.5), (10.0, 2.5), (2.5, 10.0), (10.0, 10.0)):
+            p.drawRoundedRect(QRectF(x * u, y * u, 5.5 * u, 5.5 * u), 1.6 * u, 1.6 * u)
+    elif kind == "relics":
+        pts = [QPointF(9 * u, 1.5 * u), QPointF(16.5 * u, 9 * u), QPointF(9 * u, 16.5 * u), QPointF(1.5 * u, 9 * u)]
+        p.drawPolygon(QPolygonF(pts))
+        p.setBrush(QColor(color))
+        p.drawEllipse(QPointF(9 * u, 9 * u), 1.9 * u, 1.9 * u)
+    elif kind == "settings":
+        p.drawEllipse(QPointF(9 * u, 9 * u), 4.2 * u, 4.2 * u)
+        p.drawEllipse(QPointF(9 * u, 9 * u), 1.5 * u, 1.5 * u)
+        for i in range(8):
+            ang = math.radians(i * 45)
+            x1 = 9 * u + 5.6 * u * math.cos(ang)
+            y1 = 9 * u + 5.6 * u * math.sin(ang)
+            x2 = 9 * u + 7.6 * u * math.cos(ang)
+            y2 = 9 * u + 7.6 * u * math.sin(ang)
+            p.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+    elif kind == "about":
+        p.drawEllipse(QPointF(9 * u, 9 * u), 7.0 * u, 7.0 * u)
+        f = QFont("Segoe UI", int(round(8.5 * u)))
+        f.setBold(True)
+        p.setFont(f)
+        p.drawText(QRectF(0, 0, 18 * u, 18 * u), Qt.AlignmentFlag.AlignCenter, "i")
+    p.end()
+    return pm
+
+
+def avatar_pixmap(letter: str, size: int = 42, online: bool = False) -> QPixmap:
+    """Round avatar: gradient + initial letter + gold ring (+ green status dot)."""
+    from PySide6.QtCore import QRectF
+    from PySide6.QtGui import QFont, QFontMetricsF, QLinearGradient
+
+    s = max(24, int(size))
+    pm = QPixmap(s, s)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+    r = QRectF(1.5, 1.5, s - 3.0, s - 3.0)
+    grad = QLinearGradient(0, 0, 0, s)
+    grad.setColorAt(0.0, QColor(72, 58, 32, 255))
+    grad.setColorAt(0.55, QColor(38, 46, 62, 255))
+    grad.setColorAt(1.0, QColor(26, 32, 46, 255))
+    p.setBrush(grad)
+    p.setPen(QPen(QColor(200, 170, 105, 255), max(1.4, s * 0.045)))
+    p.drawEllipse(r)
+    text = (letter or "?").strip()[:1].upper()
+    f = QFont("Segoe UI", int(round(s * 0.42)))
+    f.setBold(True)
+    p.setFont(f)
+    p.setPen(QColor(246, 220, 160, 255))
+    p.drawText(QRectF(0, 0, s, s), Qt.AlignmentFlag.AlignCenter, text)
+    if online:
+        d = max(8, int(round(s * 0.28)))
+        p.setPen(QPen(QColor(11, 15, 22, 255), max(1.5, s * 0.055)))
+        p.setBrush(QColor(143, 214, 164, 255))
+        p.drawEllipse(QRectF(s - d - 0.5, s - d - 0.5, d, d))
+    p.end()
+    return pm

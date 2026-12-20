@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from . import theme
 
@@ -79,6 +79,77 @@ class SizeSelector(QWidget):
             b.setChecked(k == key)
         if emit and changed:
             self.changed.emit(key)
+
+
+# --------------------------------------------------------------------------- user chip (0.3.5)
+class UserChip(QFrame):
+    """Sidebar profile chip: avatar + nickname + MR pill + credits; click -> popup."""
+
+    clicked = Signal()
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("userChip")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setToolTip("Профиль: платина, кредиты, дукаты, эндо, прайм-коллекция")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(9, 7, 8, 7)
+        lay.setSpacing(9)
+        self._avatar = QLabel()
+        self._avatar.setFixedSize(38, 38)
+        self._avatar.setStyleSheet("background: transparent; border: none;")
+        lay.addWidget(self._avatar)
+        texts = QVBoxLayout()
+        texts.setSpacing(2)
+        self._name = QLabel("Игрок")
+        self._name.setStyleSheet(
+            f"color: {theme.TEXT}; font-size: 13.5px; font-weight: 700; background: transparent;"
+        )
+        texts.addWidget(self._name)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self._mr = QLabel("MR —")
+        self._mr.setStyleSheet(
+            f"color: {theme.GOLD_BRIGHT}; background: {theme.BG_ACTIVE}; border-radius: 7px;"
+            " padding: 1px 6px; font-size: 10px; font-weight: 700;"
+        )
+        row.addWidget(self._mr)
+        self._sub = QLabel("нет данных")
+        self._sub.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 10.5px; background: transparent;")
+        row.addWidget(self._sub)
+        row.addStretch(1)
+        texts.addLayout(row)
+        lay.addLayout(texts, 1)
+        self.set_player("Игрок", None, "нет данных", online=False)
+
+    def set_player(self, name: str, mr: Optional[int], sub: str, *, online: bool = False) -> None:
+        from .icons import avatar_pixmap
+
+        name = (name or "Игрок").strip() or "Игрок"
+        self._name.setText(name)
+        self._name.setToolTip(name)
+        self._mr.setText(f"MR {int(mr)}" if mr else "MR —")
+        self._mr.setVisible(bool(mr))
+        self._sub.setText(sub or "нет данных")
+        self._avatar.setPixmap(avatar_pixmap(name[:1], 38, online=online))
+
+    def text(self) -> str:
+        return f"{self._name.text()}\n{self._mr.text()} · {self._sub.text()}"
+
+    def mouseReleaseEvent(self, ev: Any) -> None:  # noqa: N802
+        try:
+            from PySide6.QtCore import QPointF
+
+            pos = ev.position() if hasattr(ev, "position") else QPointF(ev.pos())
+            if ev.button() == Qt.MouseButton.LeftButton and self.rect().contains(pos.toPoint()):
+                self.clicked.emit()
+        except Exception:
+            pass
+        try:
+            super().mouseReleaseEvent(ev)
+        except Exception:
+            pass
 
 
 # --------------------------------------------------------------------------- relic price badges

@@ -30,6 +30,7 @@ from .pages_inventory import InventoryPage
 from .pages_misc import AboutPage, ProfilePopup, SettingsPage
 from .pages_relics import RelicsPage
 from .theme import QSS, fmt_compact
+from .widgets import UserChip
 
 _NAV = [
     ("inventory", "Инвентарь"),
@@ -111,7 +112,11 @@ class MainWindow(QWidget):
 
     # ------------------------------------------------------------------ sidebar
     def _build_sidebar(self) -> QWidget:
+        from PySide6.QtCore import QSize
+        from PySide6.QtGui import QIcon
         from PySide6.QtWidgets import QFrame
+
+        from .icons import nav_icon
 
         side = QFrame()
         side.setObjectName("sidebar")
@@ -129,7 +134,7 @@ class MainWindow(QWidget):
         bt.setSpacing(0)
         bname = QLabel("HavvFrame")
         bname.setObjectName("brand")
-        bsub = QLabel(f"v{__version__} · безопасный режим")
+        bsub = QLabel(f"v{__version__} · Warframe-компаньон")
         bsub.setObjectName("brandSub")
         bt.addWidget(bname)
         bt.addWidget(bsub)
@@ -138,25 +143,41 @@ class MainWindow(QWidget):
         lay.addLayout(brand)
         lay.addSpacing(6)
 
-        self._user_chip = QPushButton("Игрок\nMR —")
-        self._user_chip.setObjectName("userChip")
-        self._user_chip.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._user_chip.setToolTip("Профиль: платина, кредиты, дукаты, эндо, прайм-коллекция")
+        self._user_chip = UserChip()
         self._user_chip.clicked.connect(self._show_profile)
         lay.addWidget(self._user_chip)
-        lay.addSpacing(8)
+        lay.addSpacing(10)
 
         sec = QLabel("КОЛЛЕКЦИЯ")
         sec.setObjectName("navSection")
         lay.addWidget(sec)
-        for key, label in _NAV:
+
+        self._nav_icons: dict[str, dict[str, QIcon]] = {}
+        self._nav_kinds = {
+            "inventory": "inventory",
+            "relics": "relics",
+            "settings": "settings",
+            "about": "about",
+        }
+
+        def _nav_button(key: str, label: str) -> QPushButton:
             b = QPushButton(label)
             b.setObjectName("nav")
             b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setIconSize(QSize(18, 18))
+            kind = self._nav_kinds.get(key, "inventory")
+            self._nav_icons[key] = {
+                "dim": QIcon(nav_icon(kind, theme.TEXT_DIM)),
+                "active": QIcon(nav_icon(kind, theme.GOLD_BRIGHT)),
+            }
+            b.setIcon(self._nav_icons[key]["active" if key == self._current else "dim"])
             b.setProperty("active", key == self._current)
             b.clicked.connect(lambda _=False, k=key: self.show_page(k))
             self._nav_buttons[key] = b
-            lay.addWidget(b)
+            return b
+
+        for key, label in _NAV:
+            lay.addWidget(_nav_button(key, label))
 
         lay.addStretch(1)
 
@@ -180,14 +201,17 @@ class MainWindow(QWidget):
         sep.setStyleSheet(f"background: {theme.BORDER_SOFT}; border: none;")
         lay.addWidget(sep)
         for key, label in (("settings", "Настройки"), ("about", "О программе")):
-            b = QPushButton(label)
-            b.setObjectName("nav")
-            b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.setProperty("active", False)
-            b.clicked.connect(lambda _=False, k=key: self.show_page(k))
-            self._nav_buttons[key] = b
-            lay.addWidget(b)
+            lay.addWidget(_nav_button(key, label))
         return side
+
+    def _apply_nav_state(self, key: str) -> None:
+        for k, b in self._nav_buttons.items():
+            b.setProperty("active", k == key)
+            icons = getattr(self, "_nav_icons", {}).get(k)
+            if icons:
+                b.setIcon(icons["active" if k == key else "dim"])
+            b.style().unpolish(b)
+            b.style().polish(b)
 
     # ------------------------------------------------------------------ navigation
     def show_page(self, key: str) -> None:
@@ -195,10 +219,7 @@ class MainWindow(QWidget):
             return
         self._current = key
         self._stack.setCurrentWidget(self._pages[key])
-        for k, b in self._nav_buttons.items():
-            b.setProperty("active", k == key)
-            b.style().unpolish(b)
-            b.style().polish(b)
+        self._apply_nav_state(key)
         widget = self._pages[key]
         sync_size = getattr(widget, "sync_size", None)
         if callable(sync_size):
@@ -289,9 +310,12 @@ class MainWindow(QWidget):
         except Exception:
             nick = "Игрок"
         lvl = inv.get("player_level")
-        mr = f"MR {int(lvl)}" if lvl else "MR —"
-        credits = fmt_compact(inv.get("credits")) if inv.get("loaded") else "нет данных"
-        self._user_chip.setText(f"{nick}\n{mr}  ·  {credits} кр.")
+        loaded = bool(inv.get("loaded"))
+        sub = (f"{fmt_compact(inv.get('credits'))} кр.") if loaded else "нет данных"
+        try:
+            self._user_chip.set_player(nick, lvl if lvl else None, sub, online=loaded)
+        except Exception:
+            pass
         if self._current == "settings":
             try:
                 self._settings_page.sync_from_config()

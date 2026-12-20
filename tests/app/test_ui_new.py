@@ -210,3 +210,19 @@ def test_grid_modes_render_empty_without_db(new_window):
     w.show_page("relics")
     w._relics_page._size_sel.set_value("large", emit=True)
     assert w._relics_page._size == "large"
+
+
+def test_user_chip_avatar_and_nav_icons(qapp):
+    from havvframe.ui.icons import avatar_pixmap, nav_icon
+    from havvframe.ui.widgets import UserChip
+
+    chip = UserChip()
+    chip.set_player("Tenno", 17, "8,30 млн кр.", online=True)
+    assert "Tenno" in chip.text() and "MR 17" in chip.text() and "8,30 млн кр." in chip.text()
+    assert not chip._avatar.pixmap().isNull()
+    chip.set_player("Tenno", None, "нет данных", online=False)
+    assert "MR —" in chip.text() and chip._mr.isVisible() is False
+    for kind in ("inventory", "relics", "settings", "about"):
+        pm = nav_icon(kind)
+        assert pm is not None and not pm.isNull()
+    assert not avatar_pixmap("T", 42, online=True).isNull()

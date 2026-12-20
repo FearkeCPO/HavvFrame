@@ -209,12 +209,21 @@ def relic_prices(relic: dict[str, Any], cached_quote: Any) -> dict[str, Optional
 
 
 # --------------------------------------------------------------------------- player
-_NAME_RE = re.compile(r"Player name is ([^\s]+)")
+_NAME_RE = re.compile(r"Have player and loadout! Player name is ([^\s]+)")
+_NAME_ANY_RE = re.compile(r"Player name is ([^\s]+)")
 _NAME_CACHE: dict[str, Any] = {"key": None, "name": ""}
 
 
 def _name_from_text(text: str) -> str:
     found = _NAME_RE.findall(text)
+    if not found:
+        # Fallback: any "Player name is" line that is NOT a squad-mate replica
+        # ("…replicated. Player name is X" lines appear for every player in the squad).
+        for line in text.splitlines():
+            if "Player name is" in line and "replicated" not in line:
+                m = _NAME_ANY_RE.search(line)
+                if m:
+                    found.append(m.group(1))
     if not found:
         return ""
     name = found[-1].strip()

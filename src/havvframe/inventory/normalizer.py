@@ -519,6 +519,7 @@ def normalize_payload(
     else:
         snapshot.ducats = None
     snapshot.player_level = _optional_int(raw.get("PlayerLevel"))
+    snapshot.endo = _optional_int(raw.get("FusionPoints"))
 
     if catalog is not None:
         snapshot.unmapped = count_unmapped(snapshot, catalog)

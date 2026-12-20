@@ -33,7 +33,12 @@ QSS = f"""
 * {{ font-family: "Segoe UI", "Inter", "Arial", sans-serif; }}
 QWidget#root {{ background: {BG}; }}
 QWidget#page {{ background: {BG}; }}
-QFrame#sidebar {{ background: {BG_SIDEBAR}; border-right: 1px solid {BORDER_SOFT}; }}
+QFrame#sidebar {{
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #101724, stop:0.5 {BG_SIDEBAR}, stop:1 #090d14);
+    border-right: 1px solid {BORDER_SOFT};
+}}
+QFrame#userChip {{ background: {BG_CARD}; border: 1px solid {BORDER}; border-radius: 12px; }}
+QFrame#userChip:hover {{ background: {BG_CARD_HOVER}; border-color: {GOLD_DIM}; }}
 QLabel#brand {{ color: {GOLD_BRIGHT}; font-size: 17px; font-weight: 700; letter-spacing: 0.3px; }}
 QLabel#brandSub {{ color: {TEXT_MUTED}; font-size: 10.5px; }}
 QLabel#navSection {{ color: {TEXT_MUTED}; font-size: 10.5px; font-weight: 700; letter-spacing: 1.4px; }}
@@ -43,6 +48,7 @@ QPushButton#nav {{
     font-size: 13.5px;
 }}
 QPushButton#nav:hover {{ background: {BG_HOVER}; color: {TEXT}; }}
+QPushButton#nav:pressed {{ background: {BG_ACTIVE}; }}
 QPushButton#nav[active="true"] {{
     background: {BG_ACTIVE}; color: {GOLD_BRIGHT}; border-left: 3px solid {GOLD};
     font-weight: 600;
@@ -67,6 +73,7 @@ QPushButton#chip {{
     padding: 5px 13px; color: {TEXT_DIM}; font-size: 12.5px;
 }}
 QPushButton#chip:hover {{ background: {BG_HOVER}; color: {TEXT}; }}
+QPushButton#chip:pressed, QPushButton#seg:pressed, QPushButton#tab:pressed {{ color: {GOLD_BRIGHT}; }}
 QPushButton#chip[active="true"] {{
     background: {BG_ACTIVE}; color: {GOLD_BRIGHT}; border-color: {GOLD_DIM}; font-weight: 600;
 }}
