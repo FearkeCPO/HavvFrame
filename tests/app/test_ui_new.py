@@ -630,3 +630,130 @@ def test_inventory_arcanes_sort_options_and_rank_badge(new_window):
     mods_keys = [page._sort_box.itemData(i) for i in range(page._sort_box.count())]
     assert mods_keys == ["count", "price", "ratio", "name"]
     assert page._sort == "count"
+
+
+# --------------------------------------------------------------------------- 0.4.0: Warframe.Market account UI
+def test_settings_market_account_ui_states(new_window):
+    w = new_window
+    page = w._settings_page
+    ctrl = w._controller
+    ctrl.market_account_status = lambda: {
+        "available": True, "logged_in": False, "name": "", "verified": False, "orders": 0,
+    }
+    signin_calls = []
+    ctrl.market_signin = lambda email, pw: signin_calls.append((email, pw))
+    page.refresh_account_ui()
+    assert "Вход не выполнен" in page._market_status.text()
+    assert page._market_login_row.isHidden() is False
+    assert page._market_logged_row.isHidden() is True
+
+    page._market_email.setText("tenno@example.com")
+    page._market_password.setText("hunter2")
+    page._btn_market_login.click()
+    assert signin_calls == [("tenno@example.com", "hunter2")]
+    assert page._market_password.text() == "", "the password field is cleared after sign-in"
+
+    ctrl.market_account_status = lambda: {
+        "available": True, "logged_in": True, "name": "Tenno", "verified": True, "orders": 2,
+    }
+    page.refresh_account_ui()
+    assert "Вход выполнен: Tenno" in page._market_status.text()
+    assert "sell-ордеров: 2" in page._market_status.text()
+    assert page._market_logged_row.isHidden() is False
+    assert page._market_login_row.isHidden() is True
+    assert page._market_token_row.isHidden() is True
+
+
+def test_settings_token_login_and_orders_dialog(new_window):
+    w = new_window
+    page = w._settings_page
+    ctrl = w._controller
+    token_calls = []
+    ctrl.market_login_with_token = lambda tok: token_calls.append(tok)
+    ctrl.market_account_status = lambda: {
+        "available": True, "logged_in": True, "name": "Tenno", "verified": False, "orders": 1,
+    }
+    ctrl.my_sell_orders = lambda: [
+        {"id": "o1", "itemId": "i1", "type": "sell", "platinum": 8, "quantity": 2, "visible": True}
+    ]
+    page.refresh_account_ui()
+    page._market_token_edit.setText("JWT browser-token")
+    page._btn_market_token.click()
+    assert token_calls == ["JWT browser-token"]
+    assert page._market_token_edit.text() == ""
+
+    page._btn_market_orders.click()
+    dlg = w._orders_dialog
+    assert dlg is not None
+    try:
+        assert "Вошёл как Tenno" in dlg._summary.text()
+        assert "sell-ордеров: 1" in dlg._summary.text()
+        assert "только чтение" in dlg._summary.text().lower()
+    finally:
+        dlg.close()
+
+
+def test_format_orders_html_groups_prime_junk_first():
+    from havvframe.ui.dialogs import format_orders_html
+
+    class _Cat:
+        def get_item(self, item_id):
+            return {
+                "p1": {"ru_name": "Бёрстон Прайм: Приёмник", "category": "prime_part"},
+                "x1": {"ru_name": "Мистический Удар", "category": "other"},
+            }.get(item_id)
+
+    class _C:
+        catalog = _Cat()
+
+    orders = [
+        {"id": "o1", "itemId": "x1", "type": "sell", "platinum": 5, "quantity": 1, "visible": True},
+        {"id": "o2", "itemId": "p1", "type": "sell", "platinum": 8, "quantity": 2, "visible": True},
+        {"id": "o3", "itemId": "p1", "type": "buy", "platinum": 3, "quantity": 1},
+    ]
+    text = format_orders_html(orders, _C())
+    assert "ПРАЙМ ХЛАМ — 1" in text and "ДРУГОЕ — 1" in text
+    assert text.index("ПРАЙМ ХЛАМ") < text.index("Бёрстон Прайм: Приёмник") < text.index("ДРУГОЕ")
+    assert "8 пл." in text and "×2 шт." in text and "Мистический Удар" in text
+    assert "buy" not in text and "3 пл." not in text
+    assert "ордеров на продажу нет" in format_orders_html([], _C())
+
+
+def test_inventory_shows_my_prime_order_badge(new_window):
+    w = new_window
+    page = w._inventory_page
+    ctrl = w._controller
+    ctrl.market_account_status = lambda: {
+        "available": True, "logged_in": True, "name": "Tenno", "verified": True, "orders": 1,
+    }
+    ctrl.my_sell_orders_by_item = lambda: {
+        "p1": {"itemId": "p1", "type": "sell", "platinum": 8, "quantity": 2, "visible": True}
+    }
+    page._all_rows = [
+        {"id": "p1", "ru_name": "Бёрстон Прайм: Приёмник", "count": 3, "ducats": 15},
+        {"id": "p2", "ru_name": "Брэйтон Прайм: Приклад", "count": 1, "ducats": 15},
+    ]
+    page.sync_account()
+    assert page._btn_my_orders.isHidden() is False
+    assert page._btn_my_orders.text() == "Мои ордера (1)"
+    from PySide6.QtWidgets import QLabel
+
+    texts = [lab.text() for lab in page._scroll.widget().findChildren(QLabel)]
+    assert "мой ордер 8 пл. ×2" in texts
+
+    # the badge is a «Прайм хлам»-only feature (0.4.0 scope)
+    assert page._tab == "prime" and page._order_badge({"id": "p1"}) is not None
+    page.set_tab("mods")
+    page._all_rows = [{"id": "p1", "ru_name": "Бёрстон Прайм: Приёмник", "count": 3}]
+    page._rebuild()
+    assert page._order_badge({"id": "p1"}) is None
+
+
+def test_inventory_hides_orders_button_when_logged_out(new_window):
+    w = new_window
+    page = w._inventory_page
+    ctrl = w._controller
+    ctrl.market_account_status = lambda: {"available": True, "logged_in": False, "orders": 0}
+    page.sync_account()
+    assert page._btn_my_orders.isHidden() is True
+    assert page._orders_map == {}

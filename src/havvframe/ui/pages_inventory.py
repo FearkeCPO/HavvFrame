@@ -14,7 +14,7 @@ import math
 import time
 from typing import Any, Optional
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -48,11 +48,16 @@ _ARCANE_SORTS = [
 
 
 class InventoryPage(QWidget):
+    #: 0.4.0: «Мои ордера» button asked the window to open the read-only orders dialog.
+    my_orders_requested = Signal()
+
     def __init__(self, controller: Any, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setObjectName("page")
         self._controller = controller
         self._tab = "prime"
+        self._orders_map: dict[str, dict[str, Any]] = {}
+        self._account_logged = False
         self._sort = "count"
         self._query = ""
         self._stale = True
@@ -155,6 +160,16 @@ class InventoryPage(QWidget):
         self._sort_box.currentIndexChanged.connect(self._on_sort)
         bar.addWidget(self._sort_box)
         bar.addStretch(1)
+        # 0.4.0: own Warframe.Market orders (read-only) — visible only when logged in.
+        self._btn_my_orders = QPushButton("Мои ордера")
+        self._btn_my_orders.setObjectName("ghost")
+        self._btn_my_orders.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_my_orders.setToolTip(
+            "Мои sell-ордера на Warframe.Market (0.4.0 — только чтение)"
+        )
+        self._btn_my_orders.clicked.connect(self.my_orders_requested.emit)
+        self._btn_my_orders.setVisible(False)
+        bar.addWidget(self._btn_my_orders)
         root.addLayout(bar)
 
         # count (left) + block size (right) on their own row: keeps the search box
@@ -242,6 +257,68 @@ class InventoryPage(QWidget):
         lab = QLabel(text)
         lab.setObjectName("field")
         return lab
+
+    # ------------------------------------------------------------------ own orders (0.4.0, read-only)
+    def sync_account(self, state: Optional[dict[str, Any]] = None) -> None:
+        """0.4.0: show the «Мои ордера» button when logged in; reload own-order badges.
+
+        The badge itself is shown only in «Прайм хлам» (the 0.4.0 scope).
+        """
+        if state is None:
+            fn = getattr(self._controller, "market_account_status", None)
+            try:
+                state = dict(fn() or {}) if callable(fn) else {}
+            except Exception:
+                state = {}
+        self._account_logged = bool(state.get("logged_in"))
+        count = int(state.get("orders") or 0)
+        btn = getattr(self, "_btn_my_orders", None)
+        if btn is not None:
+            btn.setText(f"Мои ордера ({count})" if count else "Мои ордера")
+            btn.setVisible(self._account_logged)
+        self._load_orders()
+        self._rebuild()
+
+    def _load_orders(self) -> None:
+        self._orders_map = {}
+        if not self._account_logged:
+            return
+        fn = getattr(self._controller, "my_sell_orders_by_item", None)
+        if callable(fn):
+            try:
+                self._orders_map = dict(fn() or {})
+            except Exception:
+                self._orders_map = {}
+
+    def _order_badge(self, row: dict[str, Any]) -> Optional[QLabel]:
+        """0.4.0: «мой ордер 8 пл. ×2» pill for a prime-junk row with my sell order."""
+        if self._tab != "prime":
+            return None
+        order = self._orders_map.get(str(row.get("id") or ""))
+        if not isinstance(order, dict):
+            return None
+        try:
+            price = int(order.get("platinum") or 0)
+        except (TypeError, ValueError):
+            price = 0
+        try:
+            qty = int(order.get("quantity") or 0)
+        except (TypeError, ValueError):
+            qty = 0
+        text = f"мой ордер {price} пл." + (f" ×{qty}" if qty else "")
+        badge = QLabel(text)
+        badge.setObjectName("badge")
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.setMaximumHeight(22)
+        hidden = order.get("visible") is False
+        if hidden:
+            badge.setStyleSheet(f"color: {theme.TEXT_DIM};")
+            text += " (скрыт)"
+        badge.setToolTip(
+            f"Твой ордер на Warframe.Market: продажа {price} пл. ×{qty} шт."
+            + (" Сейчас скрыт." if hidden else "")
+        )
+        return badge
 
     # ------------------------------------------------------------------ sizing
     def _on_size(self, key: str) -> None:
@@ -768,6 +845,9 @@ class InventoryPage(QWidget):
         badge = self._make_rank_badge(row)
         if badge is not None:
             lay.addWidget(badge)
+        obadge = self._order_badge(row)
+        if obadge is not None:
+            lay.addWidget(obadge)
 
         duc = row.get("ducats")
         if duc:
@@ -817,6 +897,9 @@ class InventoryPage(QWidget):
         badge = self._make_rank_badge(row, card=True)
         if badge is not None:
             meta_row.addWidget(badge)
+        obadge = self._order_badge(row)
+        if obadge is not None:
+            meta_row.addWidget(obadge)
         duc = row.get("ducats")
         if duc:
             meta_row.addWidget(self._make_ducats_widget(int(duc), card=True))

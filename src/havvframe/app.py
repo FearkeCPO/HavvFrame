@@ -33,6 +33,7 @@ from .game.debug_output import DebugOutputWatcher, event_timestamp
 from .game.state_machine import OPEN, READY, RewardStateMachine
 from .inventory.alecaframe import AlecaFrameWatcher, read_alecaframe
 from .inventory.service import InventoryService
+from .market.account import MarketAccount
 from .market.client import MarketClient
 from .overlay.hud import HudOverlay
 from .vision.reward_parser import RewardRecognizer
@@ -120,6 +121,8 @@ class HavvFrameApp(QObject):
     notice = Signal(str)
     error = Signal(str)
     inventory_changed = Signal(object)
+    #: 0.4.0: Warframe.Market account state changed (login/logout/own orders).
+    account_changed = Signal()
     #: Emitted on the Qt main thread when a background readiness check finishes.
     selfcheck_done = Signal(object)
 
@@ -134,6 +137,8 @@ class HavvFrameApp(QObject):
     _quote_ready = Signal(int, int, object)
     _quote_failed = Signal(int, int, str)
     _selfcheck_done = Signal(int, object)
+    #: 0.4.0: worker -> main thread for account calls (kind, payload).
+    _account_result = Signal(str, object)
 
     def __init__(
         self,
@@ -159,6 +164,22 @@ class HavvFrameApp(QObject):
             timeout=8.0,
             max_retries=1,
         )
+        # 0.4.0: Warframe.Market account (sign-in + own orders, read-only).  Optional:
+        # any failure here must never break the price client / HUD.
+        self.account: Optional[MarketAccount] = None
+        self._account_user: Optional[dict[str, Any]] = None
+        self._my_orders: list[dict[str, Any]] = []
+        self._orders_fetched_at: Optional[int] = None
+        self._orders_quiet = False
+        try:
+            self.account = MarketAccount(
+                limiter=getattr(self.market, "limiter", None),
+                user_agent=getattr(self.market, "user_agent", ""),
+            )
+            if self.account.is_logged_in:
+                self._account_user = self.account.user
+        except Exception:  # noqa: BLE001 - account is optional
+            log.debug("market account unavailable", exc_info=True)
         # Lazy item/relic icons for the user UI (downloaded on demand from
         # Warframe.Market static assets; same 3 req/s limiter as price requests).
         self.icons: Optional[Any] = None
@@ -260,6 +281,7 @@ class HavvFrameApp(QObject):
         self._quote_ready.connect(self._handle_quote_ready)
         self._quote_failed.connect(self._handle_quote_failed)
         self._selfcheck_done.connect(self._handle_selfcheck_done)
+        self._account_result.connect(self._handle_account_result)
 
     # ------------------------------------------------------------------ lifecycle
     def start(self) -> None:
@@ -269,6 +291,8 @@ class HavvFrameApp(QObject):
             self._start_ee_watcher()
         if self.config.inventory_source in ("auto", "alecaframe"):
             self._start_aleca_watcher()
+        if self.account is not None and self.account.is_logged_in:
+            self.refresh_my_orders(quiet=True)  # 0.4.0: own orders for the badges
         self.status_changed.emit()
 
     def shutdown(self) -> None:
@@ -293,6 +317,11 @@ class HavvFrameApp(QObject):
             self.market.close()
         except Exception:  # noqa: BLE001
             pass
+        if self.account is not None:
+            try:
+                self.account.close()
+            except Exception:  # noqa: BLE001
+                pass
         if self.icons is not None:
             try:
                 self.icons.close()
@@ -1145,6 +1174,110 @@ class HavvFrameApp(QObject):
                     pass
         if self._demo_active or self.state_machine.is_ready:
             self._sync_overlay()
+
+    # ------------------------------------------------------------------ Warframe.Market account (0.4.0)
+    def market_account_status(self) -> dict[str, Any]:
+        """What the Settings page shows: logged-in flag, name, own-orders count."""
+        acc = self.account
+        logged = bool(acc is not None and acc.is_logged_in)
+        user = self._account_user or {}
+        return {
+            "available": acc is not None,
+            "logged_in": logged,
+            "name": str(user.get("ingame_name") or (acc.display_name if logged else "") or ""),
+            "verified": bool(user.get("verified")),
+            "orders": sum(
+                1
+                for o in self._my_orders
+                if isinstance(o, dict) and str(o.get("type") or "") == "sell"
+            ),
+            "orders_fetched_at": self._orders_fetched_at,
+        }
+
+    def _market_account_work(self, kind_ok: str, kind_err: str, fn: Any) -> None:
+        acc = self.account
+        if acc is None:
+            self.error.emit("Warframe.Market: аккаунт недоступен")
+            return
+
+        def work() -> None:
+            try:
+                result = fn(acc)
+                self._account_result.emit(kind_ok, result)
+            except Exception as exc:  # noqa: BLE001 - message is user-facing
+                self._account_result.emit(kind_err, str(exc) or type(exc).__name__)
+
+        threading.Thread(target=work, name="havvframe-market-account", daemon=True).start()
+
+    def market_signin(self, email: str, password: str) -> None:
+        """0.4.0: sign in to Warframe.Market (e-mail + password) in a worker thread."""
+        self._market_account_work("login_ok", "login_err", lambda acc: acc.signin(email, password))
+
+    def market_login_with_token(self, token: str) -> None:
+        """0.4.0: paste-a-JWT fallback (browser cookie), validated via GET /v2/me."""
+        self._market_account_work("login_ok", "login_err", lambda acc: acc.login_with_token(token))
+
+    def market_logout(self) -> None:
+        """0.4.0: sign out (POST /v1/auth/signout + drop the stored token)."""
+
+        def _logout(acc: MarketAccount) -> None:
+            acc.signout()
+            return None
+
+        self._market_account_work("logout", "logout", _logout)
+
+    def refresh_my_orders(self, quiet: bool = False) -> None:
+        """0.4.0: GET /v2/orders/my in a worker thread (read-only)."""
+        self._orders_quiet = bool(quiet)
+        self._market_account_work("orders", "orders_err", lambda acc: acc.my_orders())
+
+    def my_sell_orders(self) -> list[dict[str, Any]]:
+        """My sell orders (newest first as returned by WFM), read-only copy."""
+        return [dict(o) for o in self._my_orders if isinstance(o, dict) and str(o.get("type") or "") == "sell"]
+
+    def my_sell_orders_by_item(self) -> dict[str, dict[str, Any]]:
+        """item_id -> my sell order (visible preferred) for the inventory badge (0.4.0)."""
+        out: dict[str, dict[str, Any]] = {}
+        for o in self._my_orders:
+            if not isinstance(o, dict) or str(o.get("type") or "") != "sell":
+                continue
+            item_id = str(o.get("itemId") or o.get("item_id") or "")
+            if not item_id:
+                continue
+            prev = out.get(item_id)
+            if prev is None or (not bool(prev.get("visible", True)) and bool(o.get("visible", True))):
+                out[item_id] = o
+        return out
+
+    def _handle_account_result(self, kind: str, data: object) -> None:
+        if self._shutdown:
+            return
+        quiet = self._orders_quiet
+        self._orders_quiet = False
+        if kind == "login_ok":
+            self._account_user = dict(data) if isinstance(data, dict) else {}
+            user = self._account_user
+            log.info("market account: signed in as %s", user.get("ingame_name") or "?")
+            self.notice.emit("Warframe.Market: вход выполнен")
+            self.refresh_my_orders()
+        elif kind == "login_err":
+            log.info("market account: sign-in failed")
+            self.error.emit(f"Warframe.Market: {data}")
+        elif kind == "logout":
+            self._account_user = None
+            self._my_orders = []
+            self._orders_fetched_at = None
+            self.notice.emit("Warframe.Market: выход выполнен")
+        elif kind == "orders":
+            self._my_orders = [o for o in data if isinstance(o, dict)] if isinstance(data, list) else []
+            self._orders_fetched_at = int(time.time())
+            log.info("market account: %d own orders", len(self._my_orders))
+        elif kind == "orders_err":
+            log.info("market account: own orders failed")
+            if not quiet:
+                self.error.emit(f"Warframe.Market: {data}")
+        self.account_changed.emit()
+        self.status_changed.emit()
 
     def refresh_inventory(self) -> None:
         """Force a re-read of the AlecaFrame cache (user button)."""

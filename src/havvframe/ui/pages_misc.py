@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -223,11 +224,25 @@ class SettingsPage(QWidget):
         self._controller = controller
         self._window = window
         self._selfcheck_dialog: Optional[Any] = None
-        self._build()
+        # 0.4.0: the settings page became scrollable (the account card made it taller
+        # than the 780 px window).
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        holder = QWidget()
+        holder.setObjectName("page")
+        scroll.setWidget(holder)
+        outer.addWidget(scroll)
+        self._build(holder)
         self.sync_from_config()
+        self.refresh_account_ui()
 
-    def _build(self) -> None:
-        root = QVBoxLayout(self)
+    def _build(self, host: Optional[QWidget] = None) -> None:
+        root = QVBoxLayout(host if host is not None else self)
         root.setContentsMargins(28, 22, 28, 18)
         root.setSpacing(12)
 
@@ -280,6 +295,75 @@ class SettingsPage(QWidget):
         hint.setObjectName("hint")
         l1.addWidget(hint)
         root.addWidget(c1)
+
+        # --- Warframe.Market account (0.4.0, read-only) ----------------------
+        ca = _card()
+        la = QVBoxLayout(ca)
+        la.setContentsMargins(16, 12, 16, 12)
+        la.setSpacing(8)
+        la.addWidget(_section_title("WARFRAME.MARKET — АККАУНТ"))
+        self._market_status = QLabel("")
+        self._market_status.setObjectName("field")
+        self._market_status.setWordWrap(True)
+        la.addWidget(self._market_status)
+
+        self._market_login_row = QWidget()
+        lr = QHBoxLayout(self._market_login_row)
+        lr.setContentsMargins(0, 0, 0, 0)
+        lr.setSpacing(6)
+        self._market_email = QLineEdit()
+        self._market_email.setPlaceholderText("email Warframe.Market")
+        lr.addWidget(self._market_email, 1)
+        self._market_password = QLineEdit()
+        self._market_password.setPlaceholderText("пароль")
+        self._market_password.setEchoMode(QLineEdit.EchoMode.Password)
+        self._market_password.returnPressed.connect(self._market_login)
+        lr.addWidget(self._market_password, 1)
+        self._btn_market_login = QPushButton("Войти")
+        self._btn_market_login.setObjectName("ghost")
+        self._btn_market_login.clicked.connect(self._market_login)
+        lr.addWidget(self._btn_market_login)
+        la.addWidget(self._market_login_row)
+
+        self._market_token_row = QWidget()
+        tr = QHBoxLayout(self._market_token_row)
+        tr.setContentsMargins(0, 0, 0, 0)
+        tr.setSpacing(6)
+        self._market_token_edit = QLineEdit()
+        self._market_token_edit.setPlaceholderText(
+            "…или вставь токен из браузера (cookie JWT на warframe.market)"
+        )
+        tr.addWidget(self._market_token_edit, 1)
+        self._btn_market_token = QPushButton("Войти по токену")
+        self._btn_market_token.setObjectName("ghost")
+        self._btn_market_token.clicked.connect(self._market_login_token)
+        tr.addWidget(self._btn_market_token)
+        la.addWidget(self._market_token_row)
+
+        self._market_logged_row = QWidget()
+        lg = QHBoxLayout(self._market_logged_row)
+        lg.setContentsMargins(0, 0, 0, 0)
+        lg.setSpacing(6)
+        self._btn_market_orders = QPushButton("Мои ордера")
+        self._btn_market_orders.setObjectName("ghost")
+        self._btn_market_orders.clicked.connect(self._market_open_orders)
+        lg.addWidget(self._btn_market_orders)
+        self._btn_market_logout = QPushButton("Выйти")
+        self._btn_market_logout.setObjectName("ghost")
+        self._btn_market_logout.clicked.connect(self._market_logout)
+        lg.addWidget(self._btn_market_logout)
+        lg.addStretch(1)
+        la.addWidget(self._market_logged_row)
+
+        market_hint = QLabel(
+            "Вход в аккаунт Warframe.Market. 0.4.0 — только чтение: список своих ордеров. "
+            "Пароль не сохраняется; токен лежит в защищённом хранилище Windows (DPAPI). "
+            "Создавать ордера может только verified-аккаунт."
+        )
+        market_hint.setObjectName("hint")
+        market_hint.setWordWrap(True)
+        la.addWidget(market_hint)
+        root.addWidget(ca)
 
         # --- HUD ------------------------------------------------------------
         c2 = _card()
@@ -431,6 +515,79 @@ class SettingsPage(QWidget):
         except Exception:
             pass
 
+    # ------------------------------------------------------------------ Warframe.Market account (0.4.0)
+    def _market_login(self) -> None:
+        fn = getattr(self._controller, "market_signin", None)
+        if not callable(fn):
+            return
+        email = self._market_email.text().strip()
+        password = self._market_password.text()
+        try:
+            fn(email, password)
+        except Exception:
+            pass
+        self._market_password.clear()
+
+    def _market_login_token(self) -> None:
+        fn = getattr(self._controller, "market_login_with_token", None)
+        if not callable(fn):
+            return
+        try:
+            fn(self._market_token_edit.text().strip())
+        except Exception:
+            pass
+        self._market_token_edit.clear()
+
+    def _market_logout(self) -> None:
+        fn = getattr(self._controller, "market_logout", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+
+    def _market_open_orders(self) -> Any:
+        fn = getattr(self._window, "open_my_orders", None)
+        if callable(fn):
+            try:
+                return fn()
+            except Exception:
+                return None
+        return None
+
+    def refresh_account_ui(self) -> None:
+        """0.4.0: reflect the controller's account state (logged in / out / count)."""
+        state: dict[str, Any] = {}
+        fn = getattr(self._controller, "market_account_status", None)
+        if callable(fn):
+            try:
+                state = dict(fn() or {})
+            except Exception:
+                state = {}
+        available = bool(state.get("available", False))
+        logged = bool(state.get("logged_in", False))
+        for name in ("_market_login_row", "_market_token_row", "_market_logged_row"):
+            w = getattr(self, name, None)
+            if w is not None:
+                w.setVisible(False)
+        if not available:
+            self._market_status.setText("Аккаунт Warframe.Market недоступен в этой сборке.")
+            return
+        if logged:
+            name = str(state.get("name") or "аккаунт")
+            bits = [f"Вход выполнен: {name}"]
+            if state.get("verified"):
+                bits.append("verified")
+            bits.append(f"моих sell-ордеров: {int(state.get('orders') or 0)}")
+            self._market_status.setText(" · ".join(bits))
+            self._market_logged_row.setVisible(True)
+        else:
+            self._market_status.setText(
+                "Вход не выполнен. Войди по email и паролю или вставь токен из браузера."
+            )
+            self._market_login_row.setVisible(True)
+            self._market_token_row.setVisible(True)
+
     def _on_game_dir_edited(self) -> None:
         try:
             self._controller.set_game_dir(self._game_dir_edit.text().strip())
@@ -483,6 +640,7 @@ class SettingsPage(QWidget):
                         spin.blockSignals(False)
         except Exception:
             pass
+        self.refresh_account_ui()
 
 
 def controller_cfg(controller: Any) -> Any:

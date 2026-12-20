@@ -65,6 +65,24 @@ class FakeSession:
             return nxt(url, headers, timeout)
         return nxt
 
+    def post(self, url: str, json: Any = None, headers: Optional[dict] = None, timeout: Any = None) -> Any:
+        with self._lock:
+            self.calls.append(
+                {"method": "POST", "url": url, "json": json, "headers": dict(headers or {}), "timeout": timeout}
+            )
+            if self.responses:
+                nxt = self.responses.pop(0)
+                self._last = nxt
+            elif self._last is not None:
+                nxt = self._last
+            else:
+                raise AssertionError(f"unexpected HTTP call: {url}")
+        if isinstance(nxt, BaseException):
+            raise nxt
+        if callable(nxt) and not isinstance(nxt, FakeResponse):
+            return nxt(url, headers, timeout)
+        return nxt
+
     def close(self) -> None:
         self.closed = True
 

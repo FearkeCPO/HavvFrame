@@ -52,6 +52,7 @@ class MainWindow(QWidget):
         self._profile_popup: Optional[ProfilePopup] = None
         self._selfcheck_dialog: Optional[Any] = None
         self._about_dialog: Optional[Any] = None
+        self._orders_dialog: Optional[Any] = None
         self._current = "inventory"
         self._nav_buttons: dict[str, QPushButton] = {}
 
@@ -83,6 +84,10 @@ class MainWindow(QWidget):
         for page in self._pages.values():
             self._stack.addWidget(page)
         self._stack.setCurrentWidget(self._inventory_page)
+        try:
+            self._inventory_page.my_orders_requested.connect(self.open_my_orders)
+        except Exception:  # noqa: BLE001 - older/fake pages may not have the signal
+            pass
 
         # Player avatar (Warframe glyph) — official DE Public Export, cached, best effort.
         self._avatar_loader: Optional[Any] = None
@@ -115,12 +120,19 @@ class MainWindow(QWidget):
             controller.error.connect(self._on_error)
         except Exception:
             pass
+        try:
+            sig = getattr(controller, "account_changed", None)
+            if sig is not None:
+                sig.connect(self._on_account_changed)
+        except Exception:
+            pass
 
         self._refresh_timer = QTimer(self)
         self._refresh_timer.setInterval(1000)
         self._refresh_timer.timeout.connect(self._refresh_status)
         self._refresh_timer.start()
         self._refresh_status()
+        self._sync_account_ui()
 
     # ------------------------------------------------------------------ sidebar
     def _build_sidebar(self) -> QWidget:
@@ -224,6 +236,44 @@ class MainWindow(QWidget):
                 b.setIcon(icons["active" if k == key else "dim"])
             b.style().unpolish(b)
             b.style().polish(b)
+
+    # ------------------------------------------------------------------ Warframe.Market account (0.4.0)
+    def _account_state(self) -> dict[str, Any]:
+        fn = getattr(self._controller, "market_account_status", None)
+        if callable(fn):
+            try:
+                return dict(fn() or {})
+            except Exception:  # noqa: BLE001
+                return {}
+        return {}
+
+    def _on_account_changed(self) -> None:
+        self._sync_account_ui()
+
+    def _sync_account_ui(self) -> None:
+        try:
+            self._settings_page.refresh_account_ui()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._inventory_page.sync_account(self._account_state())
+        except Exception:  # noqa: BLE001
+            pass
+
+    def open_my_orders(self) -> Any:
+        """0.4.0: open the read-only «Мои ордера» Warframe.Market dialog."""
+        try:
+            from .dialogs import MyOrdersDialog
+        except Exception:  # noqa: BLE001
+            return None
+        dlg = getattr(self, "_orders_dialog", None)
+        if dlg is None:
+            dlg = MyOrdersDialog(self._controller, self)
+            self._orders_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        return dlg
 
     # ------------------------------------------------------------------ navigation
     def show_page(self, key: str) -> None:

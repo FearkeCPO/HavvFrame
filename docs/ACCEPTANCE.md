@@ -875,3 +875,47 @@ docs/dev/reward_hud_incident_2325.md, docs/dev/ocr_timing_forensics.md.
   запись в price_cache), `test_cache_db` (replay из raw_json; fallback без raw_json), `test_hud`
   (подпись). Итог: 610 passed, 1 skipped; чистый клон — 600 passed, 11 skipped.
 - **Скриншоты**: ui_inventory_arcanes*.png перерисованы с новыми ценами (Ярость 8).
+
+
+## 34. v0.4.0 (2026-12-21): Warframe.Market — вход в аккаунт и «Мои ордера» (только чтение), «Прайм хлам»
+
+Запрос: «начнём с малого… в пределах только прайм хлама. Начнём с версии 0.4.0» (план: 0.4.0 = вход +
+«Мои ордера» только чтение; 0.4.1 — продажа одной вещи; 0.4.2 — мультивыбор; 0.4.3 — массовая продажа).
+Разведка API: docs/dev/market_api_research.md.
+- **`market/account.py`**: `MarketAccount` + `TokenStore` + DPAPI (`CryptProtectData`/`CryptUnprotectData`,
+  ctypes) + `MarketAccountError(code)`.
+  - Вход: `POST /v1/auth/signin` JSON `{auth_type:"header", email, password, device_id}` + заголовок
+    `Authorization: JWT` (литерал); JWT — из заголовка ответа (`JWT <tok>` / `Bearer <tok>`), fallback из
+    тела; затем `/v2/*` c `Authorization: Bearer <tok>`; `GET /v2/me` подтверждает и обновляет профиль.
+  - Ротация токена: новый `Authorization` в любом ответе → сохраняется; cookies сессии очищаются.
+  - `login_with_token(raw)` — вставить JWT из браузера, валидируется `GET /v2/me` (при ошибке прежний
+    токен восстанавливается). `signout()` — best-effort `POST /v1/auth/signout` + очистка.
+  - `my_orders()` — `GET /v2/orders/my` → список (видимые и скрытые).
+  - Ошибки: 401/400 при входе — «неверный email или пароль…», 401 в API — «сессия истекла», 403 —
+    «Cloudflare… попробуй токен из браузера», 429 — «слишком много запросов», сеть — «не удалось
+    связаться». `device_id` — постоянный UUID (хранится вместе с токеном, переживает выход).
+  - Хранилище: `%LOCALAPPDATA%\HavvFrame\market_account.dat` = `HVF1` + DPAPI(JSON {token,user,device_id}),
+    атомарная запись; пароль/email не пишутся (тест: в файле нет ни пароля, ни email, ни открытого токена).
+- **app.py**: `self.account` (создаётся в `__init__`, при ошибке — None; `start()` при сохранённом токене
+  тихо обновляет ордера; `shutdown()` закрывает), сигнал `account_changed`, методы `market_account_status`,
+  `market_signin`, `market_login_with_token`, `market_logout`, `refresh_my_orders(quiet=False)`,
+  `my_sell_orders`, `my_sell_orders_by_item` (видимый ордер приоритетнее), `_handle_account_result`
+  (login_ok → notice + авто-`refresh_my_orders`; login_err/orders_err → error; logout → очистка;
+  orders → `_my_orders` + время). «orders» в статусе = число sell-ордеров.
+- **UI**: `pages_misc.SettingsPage` — прокручиваемая (QScrollArea) + карточка «WARFRAME.MARKET — АККАУНТ»
+  (статус; email/пароль + «Войти»; токен + «Войти по токену»; в состоянии входа — «Мои ордера»/«Выйти»;
+  подсказка про DPAPI/verified). `dialogs.MyOrdersDialog` + `format_orders_html` («ПРАЙМ ХЛАМ» vs
+  «ДРУГОЕ», цена/кол-во/ранг/«скрыт»). `pages_inventory.InventoryPage`: кнопка «Мои ордера (N)» (только
+  при входе; сигнал `my_orders_requested` → `MainWindow.open_my_orders`), бейдж «мой ордер 8 пл. ×2»
+  на строках/карточках — только во вкладке «Прайм хлам»; `sync_account(state)` перегружает бейджи.
+  `MainWindow`: подписка на `account_changed` → `_sync_account_ui()` (настройки + инвентарь), начальная
+  синхронизация.
+- **Тесты**: +26: `tests/market/test_account.py` (16), `tests/app/test_market_account_app.py` (5),
+  `tests/app/test_ui_new.py` (5: карточка аккаунта, токен-вход + диалог, `format_orders_html`,
+  бейдж в «Прайм хламе» и его отсутствие в «Модах», скрытая кнопка без входа). `FakeSession.post` добавлен.
+  Итог: 636 passed, 1 skipped; чистый клон — 626 passed, 11 skipped.
+- **Живые пробы**: `GET /v2/me` (мусорный Bearer) → 401 `app.jwt.invalid`; `POST /v1/auth/signin`
+  (несуществующий email) → 400 `app.account.email_not_exist` — эндпоинты доступны, CF не мешает с этого IP.
+  Вход с реальным аккаунтом не выполнялся (нет учётных данных) — проверяет пользователь.
+- **Скриншоты**: ui_settings_market_account.png (ui_settings.png обновлён), ui_inventory_prime_orders.png,
+  ui_my_orders.png (ордера — демо-состояние: реальные предметы из каталога, ордера синтетические).
