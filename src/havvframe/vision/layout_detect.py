@@ -437,9 +437,26 @@ def detect_cards(
         if scale_best is not None:
             conf, st, layout = scale_best
             cand = (conf, base.ui_scale, st, layout, s)
-            if best is None or conf > best[0] + 0.01 or (
-                abs(conf - best[0]) <= 0.01 and abs(base.ui_scale - ui0) < abs(best[1] - ui0)
-            ):
+            # Near-ties prefer the configured UI scale (live 15:33 at UI 125%:
+            # 0.95 scored 0.963 vs configured 1.0 = 0.939, but the card text
+            # centres 720/959/1202 align with 1.0's columns 719/960/1201, not
+            # with 0.95's 731/960/1189).  The configured-scale incumbent stays
+            # unless another fit is clearly better (0.035).  Between two
+            # non-configured scales the old 0.01 rule applies, so a wrong EE.cfg
+            # is still rescued to the true scale.
+            cfg_incumbent = best is not None and abs(best[1] - ui0) < 1e-6
+            cfg_challenger = abs(base.ui_scale - ui0) < 1e-6
+            if best is None:
+                take = True
+            elif cfg_incumbent:
+                take = conf > best[0] + 0.035
+            elif cfg_challenger:
+                take = conf > best[0] - 0.035
+            else:
+                take = conf > best[0] + 0.01 or (
+                    abs(conf - best[0]) <= 0.01 and abs(base.ui_scale - ui0) < abs(best[1] - ui0)
+                )
+            if take:
                 best = cand
             if ci == 0 and int(st["n"]) == CARD_COUNT:
                 # A confident 4-card fit at the configured scale is the strongest

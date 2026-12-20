@@ -974,12 +974,17 @@ class HudOverlay(QWidget):
 
     def show_overlay(self) -> None:
         """Show the HUD for the current cards (state machine ``on_show``)."""
+        # The state machine says "the game is focused / the screen is shown":
+        # clear a stale focus flag left by an alt-tab during an EARLIER screen.
+        # This must happen even when no cards are loaded yet (on_show fires right
+        # after ``ready``, before OCR finishes) — otherwise ``_focus_ok=False``
+        # stayed stuck and every later HUD stayed hidden (live 15:33: alt-tab at
+        # 15:31 -> the 125% UI screen showed no HUD at all).
+        self._focus_ok = True
+        self._game_hwnd = None
         if not self._cards:
             return
-        if not self._active:
-            self._game_hwnd = None
         self._active = True
-        self._focus_ok = True
         self._sync_visibility()
 
     def hide_overlay(self) -> None:

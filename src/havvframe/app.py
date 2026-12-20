@@ -578,7 +578,10 @@ class HavvFrameApp(QObject):
             log.info("open watchdog: state is %s (not ready) - skipped", self.state_machine.state)
 
     def _on_show(self) -> None:
-        if self._overlay is not None and self._cards:
+        if self._overlay is not None:
+            # Always forward: even with no cards yet this resets the overlay's
+            # stale focus flag (alt-tab during a previous screen used to leave
+            # _focus_ok=False and hide all later HUDs).
             self._overlay.show_overlay()
 
     def _on_hide(self) -> None:

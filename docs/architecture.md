@@ -150,6 +150,11 @@ plate_height=132, card_count=None, ui_scale_info=None)`.
   оранжевая ИЛИ яркостный контраст (серые линии «в наличии»), фит по колонкам (coverage/recall),
   только на настроенном UI scale. (0.1.4 пробовал underline первым → на 1080p 3-card кадре
   оранжевая средняя линия дала n=1 при верном текстовом n=3.)
+  **0.1.6:** настроенный UI scale — «чемпион» с допуском 0.035 (на 125% UI фит 0.95 давал conf
+  0.963 против 0.939 у 1.0, но центры текста совпадают с 1.0); спасение неверного EE.cfg — прежнее
+  правило 0.01 между не-настроенными масштабами. Фокус: `HudOverlay.show_overlay()` сбрасывает
+  `_focus_ok=True` до проверки карточек, `app._on_show` всегда его зовёт — иначе alt-tab на
+  прошлом экране оставлял `_focus_ok=False` и HUD следующего экрана не показывался (15:33).
 - `vision/capture.py` — debug-захват при `HAVVFRAME_CAPTURE_DIR`: `full.png`, кропы,
   `info.json`, `diag.json`, `cards.json`, `latest.txt/json`.
 
@@ -200,7 +205,7 @@ Warframe / `steamapps\common` / путь к `Warframe.x64.exe`; `WarframeAlready
 фикстурах); `tests/vision` — EE.log, DBWIN, state machine, OCR/матчинг, раскладки 1080p/4K/16:10/
 21:9/UI scale/1–4 карточки, capture, HUD; `tests/market` — Market-клиент (мок HTTP) + opt-in live;
 `tests/app` — конфиг, single-instance, selfcheck, UI smoke, лаунчер, layout propagation.
-Итог v0.1.5 (локально, с research-фикстурами): **518 passed, 1 skipped**; чистый клон без
-`research/`: **510 passed, 9 skipped** (live-тесты пропускаются; перепроверено перед релизом).
+Итог v0.1.6 (локально, с research-фикстурами): **521 passed, 1 skipped**; чистый клон без
+`research/`: **513 passed, 9 skipped** (live-тесты пропускаются; перепроверено перед релизом).
 CI: `.github/workflows/ci.yml`
 (core+market — обязательные; vision+app — advisory: ru-RU OCR не гарантирован на windows-latest).

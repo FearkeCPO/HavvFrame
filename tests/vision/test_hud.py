@@ -450,3 +450,36 @@ def test_ref_plate_geometry_constant():
     assert REF_PLATE_HEIGHT == 132
     lay = ScreenLayout.for_size(2560, 1440)
     assert lay.plate_top == 730 and lay.plate_top + REF_PLATE_HEIGHT == 862
+
+
+def test_show_overlay_before_cards_resets_stale_focus_flag(qapp):
+    """Alt-tab during screen A must not hide screen B's HUD forever.
+
+    Live 15:33: alt-tab at 15:31 left ``_focus_ok=False``; the next reward screen
+    fired ``on_show`` (``show_overlay()``) BEFORE OCR produced cards — it returned
+    early without resetting the flag, ``set_cards`` then saw ``want=False`` and
+    the HUD never appeared (and the foreground timer never started).  The error
+    state must be cleared on ``show_overlay`` even with empty cards.
+    """
+    overlay = HudOverlay(catalog=_FakeCatalog(), auto_show=True, foreground_watch=False)
+    cards = make_cards()
+    try:
+        overlay.set_cards(cards)
+        qapp.processEvents()
+        assert overlay.is_visible
+
+        overlay.set_focus(False)  # alt-tab during screen A
+        qapp.processEvents()
+        assert not overlay.is_visible
+
+        overlay.clear()  # screen A closes
+        qapp.processEvents()
+        overlay.show_overlay()  # screen B: state machine on_show (cards not ready yet)
+        qapp.processEvents()
+        assert not overlay.is_visible and overlay.cards == []
+
+        overlay.set_cards(cards)  # OCR finished
+        qapp.processEvents()
+        assert overlay.is_visible, "HUD must appear on the next screen after an alt-tab"
+    finally:
+        overlay.close()

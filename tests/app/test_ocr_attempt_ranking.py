@@ -57,6 +57,7 @@ def test_ranking_uses_ratio_confidence_then_counts():
 class _FakeOverlay:
     def __init__(self) -> None:
         self.calls: list[Any] = []
+        self.shows = 0
 
     def set_cards(self, cards, **kw: Any) -> None:
         self.calls.append((list(cards), kw.get("layout", "<omitted>")))
@@ -65,7 +66,7 @@ class _FakeOverlay:
         pass
 
     def show_overlay(self) -> None:
-        pass
+        self.shows += 1
 
     def clear(self) -> None:
         pass
@@ -259,3 +260,13 @@ def test_special_reward_without_market_slug_gets_unavailable_quote(make_app):
     assert card.quote.error == "no market slug"
     big, _suffix, _tail, kind = price_parts(card)
     assert (big, kind) == ("не продаётся", "unavailable")
+
+
+def test_on_show_is_forwarded_even_before_cards(make_app):
+    # on_show must reach the overlay even when no cards are loaded yet: it clears
+    # a stale focus flag (alt-tab during a previous screen).
+    app = make_app()
+    app._overlay = _FakeOverlay()
+    app._cards = []
+    app._on_show()
+    assert app._overlay.shows == 1
