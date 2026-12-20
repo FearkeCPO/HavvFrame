@@ -18,6 +18,8 @@ from havvframe.inventory.normalizer import (
     aggregate_equipment,
     aggregate_stacks,
     aggregate_upgrades,
+    aggregate_upgrade_levels,
+    upgrade_level,
     count_unmapped,
     is_inventory_payload,
     is_relic_ref,
@@ -423,3 +425,45 @@ def test_normalizer_does_not_log_payload_data(caplog: pytest.LogCaptureFixture):
     assert "PII_MARKER_EMAIL" not in caplog.text
     assert "PII_MARKER_LOADOUT" not in caplog.text
     assert caplog.records == []
+
+
+def test_aggregate_upgrade_levels_reads_fingerprint():
+    """0.3.14: UpgradeFingerprint {"lvl": N} -> per-level counts (arcane rank)."""
+    arc = "/Lotus/Upgrades/CosmeticEnhancers/Offensive/MeleeDamageOnCrit"
+    other = "/Lotus/Upgrades/Mods/Immortal/ImmortalOneMod"
+    raw = {
+        "Upgrades": [
+            {"ItemType": arc, "UpgradeFingerprint": '{"lvl":5}'},
+            {"ItemType": arc, "UpgradeFingerprint": '{"lvl":3}'},
+            {"ItemType": arc, "UpgradeFingerprint": {"lvl": 2}},
+            {"ItemType": arc},  # no fingerprint -> unranked (0)
+            {"ItemType": arc, "UpgradeFingerprint": "not json"},  # broken -> 0
+            {"ItemType": other, "UpgradeFingerprint": '{"lvl":10}'},
+            {"ItemType": "  "},
+            "junk",
+        ],
+        "RawUpgrades": [
+            {"ItemType": arc, "ItemCount": 4},
+            {"ItemType": other, "ItemCount": 2},
+            {"ItemType": arc, "ItemCount": 0},  # zero stacks ignored
+            {"ItemType": arc},
+        ],
+    }
+    assert upgrade_level({"UpgradeFingerprint": '{"lvl":5}'}) == 5
+    assert upgrade_level({"UpgradeFingerprint": {"lvl": 2}}) == 2
+    assert upgrade_level({}) == 0
+    assert upgrade_level({"UpgradeFingerprint": "oops"}) == 0
+    assert aggregate_upgrade_levels(raw) == {
+        (arc, "Upgrades", 5): 1,
+        (arc, "Upgrades", 3): 1,
+        (arc, "Upgrades", 2): 1,
+        (arc, "Upgrades", 0): 2,
+        (other, "Upgrades", 10): 1,
+        (arc, "RawUpgrades", 0): 5,  # 4 + default 1
+        (other, "RawUpgrades", 0): 2,
+    }
+    # per-source totals agree with aggregate_upgrades
+    summed: dict[tuple[str, str], int] = {}
+    for (ref, src, _lvl), n in aggregate_upgrade_levels(raw).items():
+        summed[(ref, src)] = summed.get((ref, src), 0) + n
+    assert summed == aggregate_upgrades(raw)

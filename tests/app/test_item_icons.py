@@ -121,9 +121,11 @@ class _Db:
         self.con.executescript(
             """
             create table items(id text, ru_name text, slug text, ducats int, category text,
-                               game_ref text, icon text, thumb text);
+                               game_ref text, icon text, thumb text, max_rank int);
             create table inventory_stacks(game_ref text, item_count int, sections text, updated_at int);
             create table inventory_upgrades(game_ref text, source text, item_count int, updated_at int);
+            create table inventory_upgrade_levels(game_ref text, source text, level int,
+                                                   item_count int, updated_at int);
             create table relics(uid text, name text, base_name text, era text, code text, tier text,
                                 vaulted int, market_slug text, rewards_count int);
             create table relic_rewards(relic_uid text, item_id text, game_ref text, rarity text, chance real);
@@ -144,7 +146,7 @@ def test_inventory_and_relic_data_expose_icon_fields():
 
     db = _Db()
     db.con.executemany(
-        "insert into items values(?,?,?,?,?,?,?,?)",
+        "insert into items(id, ru_name, slug, ducats, category, game_ref, icon, thumb) values(?,?,?,?,?,?,?,?)",
         [
             ("p1", "Бёрстон Прайм: Приёмник", "burston_prime_receiver", 15, "prime_part", "/ref/Burston", f"items/images/en/burston.{H}.webp", THUMB),
             ("m1", "Мод", "some_mod", None, "mod", "/ref/Mod", "", f"items/images/en/thumbs/some_mod.{H}.128x128.png"),
@@ -189,7 +191,7 @@ def test_inventory_upgrade_counts_use_sum_and_cover_riven_arcanes():
 
     db = _Db()
     db.con.executemany(
-        "insert into items values(?,?,?,?,?,?,?,?)",
+        "insert into items(id, ru_name, slug, ducats, category, game_ref, icon, thumb) values(?,?,?,?,?,?,?,?)",
         [
             ("m2", "Мод Дубль", "dup_mod", None, "mod", "/ref/Dup", "", ""),
             ("rv", "Мод Разлома", "riven_mod", None, "riven", "/ref/Riven", "", ""),
@@ -217,3 +219,61 @@ def test_inventory_upgrade_counts_use_sum_and_cover_riven_arcanes():
     assert arcanes == {"Мистическая Ярость": 3}
     items = {r["ru_name"]: r["count"] for r in inventory_rows(db, "items")}
     assert items == {"Молекулярное Деление": 1}
+
+
+def test_arcane_rows_carry_rank_and_max_rank():
+    """0.3.14: arcane rows expose ranks {level: copies}, rank (max) and catalog max_rank."""
+    from havvframe.ui.data import inventory_rows
+
+    db = _Db()
+    db.con.executemany(
+        "insert into items(id, ru_name, slug, ducats, category, game_ref, icon, thumb, max_rank) "
+        "values(?,?,?,?,?,?,?,?,?)",
+        [
+            ("a1", "Мистический Удар", "arcane_strike", None, "other", "/Lotus/Upgrades/CosmeticEnhancers/Test/Arc1", "", "", 5),
+            ("a2", "Мистический Темп", "arcane_tempo", None, "other", "/Lotus/Upgrades/CosmeticEnhancers/Test/Arc2", "", "", 5),
+            ("a3", "Вспышка Каскадии", "arcane_cascade", None, "other", "/Lotus/Upgrades/CosmeticEnhancers/Test/Arc3", "", "", 5),
+        ],
+    )
+    db.con.executemany(
+        "insert into inventory_upgrades values(?,?,?,?)",
+        [
+            ("/Lotus/Upgrades/CosmeticEnhancers/Test/Arc1", "Upgrades", 1, 1),
+            ("/Lotus/Upgrades/CosmeticEnhancers/Test/Arc1", "RawUpgrades", 4, 1),
+            ("/Lotus/Upgrades/CosmeticEnhancers/Test/Arc2", "RawUpgrades", 11, 1),
+            ("/Lotus/Upgrades/CosmeticEnhancers/Test/Arc3", "Upgrades", 1, 1),
+            ("/Lotus/Upgrades/CosmeticEnhancers/Test/Arc3", "RawUpgrades", 3, 1),
+        ],
+    )
+    db.con.executemany(
+        "insert into inventory_upgrade_levels values(?,?,?,?,?)",
+        [
+            ("/Lotus/Upgrades/CosmeticEnhancers/Test/Arc1", "Upgrades", 5, 1, 1),
+            ("/Lotus/Upgrades/CosmeticEnhancers/Test/Arc1", "RawUpgrades", 0, 4, 1),
+            ("/Lotus/Upgrades/CosmeticEnhancers/Test/Arc2", "RawUpgrades", 0, 11, 1),
+            ("/Lotus/Upgrades/CosmeticEnhancers/Test/Arc3", "Upgrades", 4, 1, 1),
+            ("/Lotus/Upgrades/CosmeticEnhancers/Test/Arc3", "RawUpgrades", 0, 3, 1),
+        ],
+    )
+    rows = {r["ru_name"]: r for r in inventory_rows(db, "arcanes")}
+    assert rows["Мистический Удар"]["count"] == 5
+    assert rows["Мистический Удар"]["ranks"] == {5: 1, 0: 4}
+    assert rows["Мистический Удар"]["rank"] == 5
+    assert rows["Мистический Удар"]["max_rank"] == 5
+    assert rows["Мистический Темп"]["rank"] == 0 and rows["Мистический Темп"]["ranks"] == {0: 11}
+    assert rows["Вспышка Каскадии"]["rank"] == 4 and rows["Вспышка Каскадии"]["ranks"] == {4: 1, 0: 3}
+
+
+def test_arcane_rank_tolerates_db_without_level_table():
+    """Old DB without inventory_upgrade_levels: rows still load, ranks empty, rank 0."""
+    from havvframe.ui.data import inventory_rows
+
+    db = _Db()
+    db.con.execute("drop table inventory_upgrade_levels")
+    db.con.execute(
+        "insert into items(id, ru_name, slug, ducats, category, game_ref, icon, thumb) "
+        "values('a1','Мистический Удар','s',NULL,'other','/Lotus/Upgrades/CosmeticEnhancers/Test/Arc1','','')"
+    )
+    db.con.execute("insert into inventory_upgrades values('/Lotus/Upgrades/CosmeticEnhancers/Test/Arc1','Upgrades',2,1)")
+    rows = inventory_rows(db, "arcanes")
+    assert len(rows) == 1 and rows[0]["ranks"] == {} and rows[0]["rank"] == 0

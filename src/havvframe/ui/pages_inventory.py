@@ -37,6 +37,14 @@ from .widgets import SIZE_COLUMNS, SIZE_ICON, SIZE_LIMIT, SizeSelector, columns_
 
 MAX_ROWS = 250
 _SORTS = [("count", "По количеству"), ("price", "По цене"), ("ratio", "По выгоде (дук./пл.)"), ("name", "По названию")]
+#: 0.3.14: «Мистификаторы» have no ducats at all — «По выгоде (дук./пл.)» can never work
+#: there, so the tab gets its own list: «По уровню прокачки» (arcane rank) instead.
+_ARCANE_SORTS = [
+    ("count", "По количеству"),
+    ("price", "По цене"),
+    ("rank", "По уровню прокачки"),
+    ("name", "По названию"),
+]
 
 
 class InventoryPage(QWidget):
@@ -142,7 +150,7 @@ class InventoryPage(QWidget):
         bar.addWidget(self._dim_label("Сортировка:"))
         self._sort_box = QComboBox()
         self._sort_box.setObjectName("sort")
-        for key, label in _SORTS:
+        for key, label in self._sort_options():
             self._sort_box.addItem(label, key)
         self._sort_box.currentIndexChanged.connect(self._on_sort)
         bar.addWidget(self._sort_box)
@@ -305,12 +313,7 @@ class InventoryPage(QWidget):
         self._tab = key
         if key != "prime" and self._sort == "ratio":
             self._sort = "count"
-            try:
-                self._sort_box.blockSignals(True)
-                self._sort_box.setCurrentIndex(0)
-                self._sort_box.blockSignals(False)
-            except Exception:
-                pass
+        self._sync_sort_box()
         self._sync_ratio_bar()
         for k, b in self._tab_buttons.items():
             b.setProperty("active", k == key)
@@ -332,6 +335,29 @@ class InventoryPage(QWidget):
         self._sort = str(self._sort_box.currentData() or "count")
         self._sync_ratio_bar()
         self._rebuild()
+
+    def _sort_options(self) -> list[tuple[str, str]]:
+        """0.3.14: sort choices depend on the tab (arcanes: rank instead of ducats)."""
+        return _ARCANE_SORTS if self._tab == "arcanes" else _SORTS
+
+    def _sync_sort_box(self) -> None:
+        """Rebuild the sort combo for the current tab, keeping a valid selection."""
+        box = getattr(self, "_sort_box", None)
+        if box is None:
+            return
+        options = self._sort_options()
+        if self._sort not in [k for k, _ in options]:
+            self._sort = "count"
+        box.blockSignals(True)
+        try:
+            box.clear()
+            for key, label in options:
+                box.addItem(label, key)
+            idx = box.findData(self._sort)
+            if idx >= 0:
+                box.setCurrentIndex(idx)
+        finally:
+            box.blockSignals(False)
 
     # ------------------------------------------------------------------ ducat threshold
     @staticmethod
@@ -530,11 +556,18 @@ class InventoryPage(QWidget):
         sort = self._sort
         if sort == "ratio" and self._tab != "prime":
             sort = "count"
+        if sort == "rank" and self._tab != "arcanes":
+            sort = "count"
         if sort == "name":
             rows.sort(key=lambda r: (r.get("ru_name") or ""))
         elif sort == "price":
             rows.sort(key=lambda r: (-(self._price(r.get("id")) or -1), -(r.get("count") or 0)))
             rows.sort(key=lambda r: 0 if self._price(r.get("id")) is not None else 1)
+        elif sort == "rank":
+            # 0.3.14: highest arcane rank first, then more copies, then name.
+            rows.sort(
+                key=lambda r: (-int(r.get("rank") or 0), -(r.get("count") or 0), r.get("ru_name") or "")
+            )
         elif sort == "ratio":
             rows.sort(key=lambda r: (-(self._ratio(r) or -1.0), -(r.get("count") or 0), r.get("ru_name") or ""))
             rows.sort(key=lambda r: 0 if self._ratio(r) is not None else 1)
@@ -729,6 +762,10 @@ class InventoryPage(QWidget):
         name.setToolTip(row.get("ru_name") or "")
         lay.addWidget(name, 1)
 
+        badge = self._make_rank_badge(row)
+        if badge is not None:
+            lay.addWidget(badge)
+
         duc = row.get("ducats")
         if duc:
             lay.addWidget(self._make_ducats_widget(int(duc)))
@@ -774,6 +811,9 @@ class InventoryPage(QWidget):
             f"color: {theme.GOLD if cnt > 1 else theme.TEXT_DIM}; font-weight: 600; background: transparent;"
         )
         meta_row.addWidget(cnt_lbl)
+        badge = self._make_rank_badge(row, card=True)
+        if badge is not None:
+            meta_row.addWidget(badge)
         duc = row.get("ducats")
         if duc:
             meta_row.addWidget(self._make_ducats_widget(int(duc), card=True))
@@ -791,6 +831,58 @@ class InventoryPage(QWidget):
         lay.addLayout(top)
         card.setToolTip(row.get("ru_name") or "")
         return card
+
+    # ------------------------------------------------------------------ arcane rank (0.3.14)
+    @staticmethod
+    def _rank_text(row: dict[str, Any]) -> str:
+        """«ур. 5» — the highest arcane rank; « (+4)» when lower-rank copies also exist."""
+        ranks = row.get("ranks") or {}
+        if not ranks:
+            return ""
+        try:
+            items = sorted(((int(k), int(v)) for k, v in ranks.items()), key=lambda kv: -kv[0])
+        except (TypeError, ValueError):
+            return ""
+        top = items[0][0]
+        extra = sum(v for _, v in items[1:])
+        text = f"ур. {top}"
+        if extra:
+            text += f" (+{extra})"
+        return text
+
+    def _make_rank_badge(self, row: dict[str, Any], *, card: bool = False) -> Optional[QLabel]:
+        """Rank pill «ур. N» for an arcane row (None for tabs/rows without rank data)."""
+        text = self._rank_text(row)
+        if not text:
+            return None
+        ranks = row.get("ranks") or {}
+        try:
+            top = max(int(k) for k in ranks)
+        except (TypeError, ValueError):
+            top = 0
+        try:
+            mr = int(row.get("max_rank")) if row.get("max_rank") is not None else None
+        except (TypeError, ValueError):
+            mr = None
+        badge = QLabel(text)
+        badge.setObjectName("badge")
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.setMaximumHeight(22)
+        if mr is not None and top < mr:
+            badge.setStyleSheet(f"color: {theme.TEXT_DIM};")
+        lines = [f"Уровень прокачки: {top}" + (f" из {mr}" if mr is not None else "")]
+        if sum(int(v) for v in ranks.values()) > 1:
+            lines.append(
+                "Копии: "
+                + ", ".join(
+                    f"ур. {lvl} ×{n}"
+                    for lvl, n in sorted(
+                        ((int(k), int(v)) for k, v in ranks.items()), key=lambda kv: -kv[0]
+                    )
+                )
+            )
+        badge.setToolTip("\n".join(lines))
+        return badge
 
     @staticmethod
     def _fmt_num(value: float, digits: int = 1) -> str:

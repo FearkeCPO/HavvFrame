@@ -90,7 +90,52 @@ def inventory_rows(db: Any, tab: str) -> list[dict[str, Any]]:
                 by_id[row["id"]] = row
                 out.append(row)
         out.sort(key=lambda r: (-int(r.get("count") or 0), r.get("ru_name") or ""))
+    if tab == "arcanes":
+        _attach_arcane_ranks(db, out)
     return out
+
+
+def _attach_arcane_ranks(db: Any, rows: list[dict[str, Any]]) -> None:
+    """0.3.14: per-level copy counts for arcane rows (``ranks`` / ``rank`` / ``max_rank``).
+
+    ``inventory_upgrade_levels`` is filled from ``Upgrades[].UpgradeFingerprint``
+    (``{"lvl": N}`` = arcane rank, 0..5; ``RawUpgrades`` stacks are level 0).
+    Tolerates a DB that predates the table (no levels → no badge, rank 0).
+    """
+    try:
+        level_rows = db.query(
+            "SELECT game_ref, level, SUM(item_count) AS cnt FROM inventory_upgrade_levels "
+            "GROUP BY game_ref, level"
+        )
+    except Exception:
+        level_rows = []
+    by_ref: dict[str, dict[int, int]] = {}
+    for r in level_rows:
+        ref = str(r.get("game_ref") or "")
+        if not ref:
+            continue
+        try:
+            lvl = int(r.get("level") or 0)
+        except (TypeError, ValueError):
+            lvl = 0
+        by_ref.setdefault(ref, {})[lvl] = int(r.get("cnt") or 0)
+    max_rank: dict[str, int] = {}
+    try:
+        for r in db.query(
+            "SELECT game_ref, MAX(max_rank) AS mr FROM items "
+            "WHERE max_rank IS NOT NULL GROUP BY game_ref"
+        ):
+            if r.get("game_ref") and r.get("mr") is not None:
+                max_rank[str(r["game_ref"])] = int(r["mr"])
+    except Exception:
+        max_rank = {}
+    for row in rows:
+        ref = str(row.get("game_ref") or "")
+        levels = by_ref.get(ref) or {}
+        row["ranks"] = {int(k): int(v) for k, v in levels.items()}
+        row["rank"] = max(levels) if levels else 0
+        mr = max_rank.get(ref)
+        row["max_rank"] = int(mr) if mr is not None else None
 
 
 def relic_data(db: Any) -> list[dict[str, Any]]:

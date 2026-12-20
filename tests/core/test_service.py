@@ -112,6 +112,15 @@ def test_apply_real_payload_persists_all_tables(svc, real_payload):
     assert counts["inventory_mastery"] == 168
     assert counts["inventory_pending"] == 15
     assert counts["inventory_upgrades"] == 956  # 363 Upgrades + 593 RawUpgrades ref rows
+    levels = {
+        r["source"]: (int(r["n"]), int(r["s"]))
+        for r in db.query(
+            "SELECT source, COUNT(*) AS n, SUM(item_count) AS s FROM inventory_upgrade_levels GROUP BY source"
+        )
+    }
+    assert sum(n for n, _s in levels.values()) > 900  # 0.3.14: per-level rows
+    assert sum(s for _n, s in levels.values()) == sum(applied.upgrades.values())
+    assert levels["Upgrades"][1] == 373  # every Upgrades instance counted once (fixture)
     assert counts["inventory_meta"] == 11  # ... + endo, mastery_xp, avatar_id, player_level
 
     meta = {r["key"]: r["value"] for r in db.query("SELECT key, value FROM inventory_meta")}
@@ -447,3 +456,30 @@ def test_fusion_points_become_endo_and_roundtrip(svc):
     assert fresh.load_snapshot().endo == 24444
     assert fresh.summary()["endo"] == 24444
     assert fresh.summary()["avatar_id"] == snap.avatar_id
+
+
+def test_upgrade_levels_store_fingerprint_ranks(svc):
+    """0.3.14: UpgradeFingerprint lvl -> inventory_upgrade_levels (arcane rank)."""
+    db, _catalog, service = svc
+    arc = "/Lotus/Upgrades/CosmeticEnhancers/Offensive/MeleeDamageOnCrit"
+    payload = {
+        "Suits": [],
+        "Upgrades": [
+            {"ItemType": arc, "UpgradeFingerprint": '{"lvl":5}'},
+            {"ItemType": arc, "UpgradeFingerprint": '{"lvl":2}'},
+            {"ItemType": arc},
+        ],
+        "RawUpgrades": [{"ItemType": arc, "ItemCount": 3}],
+    }
+    service.apply_raw_payload(payload, "test")
+    ranked = {
+        int(r["level"]): int(r["item_count"])
+        for r in db.query(
+            "SELECT level, item_count FROM inventory_upgrade_levels WHERE source = 'Upgrades'"
+        )
+    }
+    assert ranked == {5: 1, 2: 1, 0: 1}
+    raw = db.query(
+        "SELECT level, item_count FROM inventory_upgrade_levels WHERE source = 'RawUpgrades'"
+    )
+    assert [(int(r["level"]), int(r["item_count"])) for r in raw] == [(0, 3)]

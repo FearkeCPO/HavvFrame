@@ -63,6 +63,8 @@ __all__ = [
     "aggregate_equipment",
     "iter_pending_rows",
     "aggregate_upgrades",
+    "upgrade_level",
+    "aggregate_upgrade_levels",
     "count_unmapped",
 ]
 
@@ -414,6 +416,62 @@ def aggregate_upgrades(raw: Mapping[str, Any]) -> dict[tuple[str, str], int]:
             if count <= 0:
                 continue
             key = (ref, "RawUpgrades")
+            out[key] = out.get(key, 0) + count
+    return out
+
+
+def upgrade_level(row: Mapping[str, Any]) -> int:
+    """Rank/level of an ``Upgrades`` instance from ``UpgradeFingerprint`` (0.3.14).
+
+    Observed shape: ``'{"lvl":5}'`` (a JSON string; an already-decoded dict is
+    accepted too).  Missing/unreadable fingerprint = 0 (unranked).  Arcanes use
+    lvl 0..5, mods 0..10 — used for the arcane rank badge and «По уровню прокачки».
+    """
+    fp = row.get("UpgradeFingerprint")
+    if isinstance(fp, str):
+        try:
+            fp = json.loads(fp)
+        except (TypeError, ValueError):
+            return 0
+    if not isinstance(fp, Mapping):
+        return 0
+    try:
+        lvl = int(fp.get("lvl"))
+    except (TypeError, ValueError):
+        return 0
+    return max(0, lvl)
+
+
+def aggregate_upgrade_levels(raw: Mapping[str, Any]) -> dict[tuple[str, str, int], int]:
+    """Aggregate upgrade instances per ``(game_ref, source, level)`` (0.3.14).
+
+    ``Upgrades`` rows are single instances with an ``UpgradeFingerprint`` level
+    (arcane/mod rank); ``RawUpgrades`` are stacks of unranked (level 0) copies.
+    Counts add up to :func:`aggregate_upgrades` per ``(game_ref, source)``.
+    """
+    out: dict[tuple[str, str, int], int] = {}
+    upgrades = raw.get("Upgrades")
+    if isinstance(upgrades, list):
+        for row in upgrades:
+            if not isinstance(row, Mapping):
+                continue
+            ref = _clean_ref(row.get("ItemType"))
+            if not ref:
+                continue
+            key = (ref, "Upgrades", upgrade_level(row))
+            out[key] = out.get(key, 0) + 1
+    raw_upgrades = raw.get("RawUpgrades")
+    if isinstance(raw_upgrades, list):
+        for row in raw_upgrades:
+            if not isinstance(row, Mapping):
+                continue
+            ref = _clean_ref(row.get("ItemType"))
+            if not ref:
+                continue
+            count = _as_int(row.get("ItemCount"), 1) if "ItemCount" in row else 1
+            if count <= 0:
+                continue
+            key = (ref, "RawUpgrades", 0)
             out[key] = out.get(key, 0) + count
     return out
 

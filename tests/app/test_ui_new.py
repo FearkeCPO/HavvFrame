@@ -564,3 +564,69 @@ def test_relics_direction_toggle_ui(new_window):
     page._sort_box.setCurrentIndex(page._sort_box.findData("default"))
     assert page._sort == "default"
     assert page._dir_btn.isHidden() is True
+
+
+# --------------------------------------------------------------------------- 0.3.14: arcanes sort/rank
+def _arcane_rows():
+    return [
+        {"id": "a1", "ru_name": "Мистический Удар", "count": 5, "ducats": None,
+         "ranks": {5: 1, 0: 4}, "rank": 5, "max_rank": 5},
+        {"id": "a2", "ru_name": "Мистический Темп", "count": 11, "ducats": None,
+         "ranks": {0: 11}, "rank": 0, "max_rank": 5},
+        {"id": "a3", "ru_name": "Вспышка Каскадии", "count": 4, "ducats": None,
+         "ranks": {4: 1, 0: 3}, "rank": 4, "max_rank": 5},
+        {"id": "a4", "ru_name": "Основное Ослабление", "count": 2, "ducats": None,
+         "ranks": {3: 2}, "rank": 3, "max_rank": 5},
+    ]
+
+
+def test_inventory_arcanes_sort_options_and_rank_badge(new_window):
+    w = new_window
+    page = w._inventory_page
+    assert page._tab == "prime"
+    prime_keys = [page._sort_box.itemData(i) for i in range(page._sort_box.count())]
+    assert prime_keys == ["count", "price", "ratio", "name"]
+
+    # the ducat sort belongs to «Прайм хлам»; arcanes have no ducats at all
+    page._sort_box.setCurrentIndex(page._sort_box.findData("ratio"))
+    assert page._sort == "ratio"
+    page.set_tab("arcanes")
+    keys = [page._sort_box.itemData(i) for i in range(page._sort_box.count())]
+    labels = [page._sort_box.itemText(i) for i in range(page._sort_box.count())]
+    assert keys == ["count", "price", "rank", "name"]
+    assert "По выгоде (дук./пл.)" not in labels
+    assert "По уровню прокачки" in labels
+    assert page._sort == "count"  # ratio is not valid for arcanes -> reset
+
+    page._all_rows = _arcane_rows()
+    page._rebuild()
+    assert [r["ru_name"] for r in page._rows] == [
+        "Мистический Темп", "Мистический Удар", "Вспышка Каскадии", "Основное Ослабление",
+    ]
+    # rank badge in the list rows
+    holder = page._scroll.widget()
+    from PySide6.QtWidgets import QLabel
+
+    texts = [lab.text() for lab in holder.findChildren(QLabel)]
+    assert "ур. 5 (+4)" in texts and "ур. 0" in texts and "ур. 4 (+3)" in texts
+    assert page._rank_text({"ranks": {5: 1, 0: 4}}) == "ур. 5 (+4)"
+    assert page._rank_text({"ranks": {0: 11}}) == "ур. 0"
+    assert page._rank_text({"ranks": {3: 2}}) == "ур. 3"
+    assert page._rank_text({}) == "" and page._rank_text({"ranks": {}}) == ""
+
+    # sort by rank: highest first, ties by copies
+    page._sort_box.setCurrentIndex(page._sort_box.findData("rank"))
+    assert page._sort == "rank"
+    assert [r["ru_name"] for r in page._rows] == [
+        "Мистический Удар", "Вспышка Каскадии", "Основное Ослабление", "Мистический Темп",
+    ]
+    # rank badge is shown on cards too
+    page._size_sel.set_value("large", emit=True)
+    texts = [lab.text() for lab in holder.findChildren(QLabel)]
+    assert "ур. 5 (+4)" in texts and "ур. 4 (+3)" in texts
+
+    # switching to another tab drops the arcane rank sort (not valid there)
+    page.set_tab("mods")
+    mods_keys = [page._sort_box.itemData(i) for i in range(page._sort_box.count())]
+    assert mods_keys == ["count", "price", "ratio", "name"]
+    assert page._sort == "count"

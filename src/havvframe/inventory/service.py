@@ -33,6 +33,7 @@ from ..core.models import InventorySnapshot, ItemMarks
 from .marks import aggregate_marks, compute_marks
 from .normalizer import (
     InventoryFormatError,
+    aggregate_upgrade_levels,
     aggregate_upgrades,
     count_unmapped,
     is_relic_ref,
@@ -175,6 +176,16 @@ class InventoryService:
                     [
                         (ref, src, int(count), now)
                         for (ref, src), count in aggregate_upgrades(raw).items()
+                    ],
+                )
+                # 0.3.14: per-level copy counts (UpgradeFingerprint lvl) — arcane rank
+                # badge + «По уровню прокачки».  Same snapshot replace as above.
+                self.db.executemany(
+                    "INSERT OR REPLACE INTO inventory_upgrade_levels "
+                    "(game_ref, source, level, item_count, updated_at) VALUES (?, ?, ?, ?, ?)",
+                    [
+                        (ref, src, int(level), int(count), now)
+                        for (ref, src, level), count in aggregate_upgrade_levels(raw).items()
                     ],
                 )
 

@@ -811,3 +811,34 @@ docs/dev/reward_hud_incident_2325.md, docs/dev/ocr_timing_forensics.md.
   вторым кадром нет; R4 (_last_ready) исправлен.
 - Живых регрессий не ждём: solo `PostMigration` остаётся `open` → watchdog; `ready` работает и без
   `open` (проверено тестом); 0-ok text/fallback по-прежнему скрываются.
+
+
+## 32. v0.3.14 (2026-12-20): «Мистификаторы» — уровень прокачки и сортировка по нему
+
+Запрос: «во вкладке мистификаторы сортировка по количеству дукатов просто не работает (и не может).
+убери эту сортировку только для мистификаторов. добавь новую (по уровню прокачки) и добавь отображение
+уровня прокачки мистификаторов».
+- **Данные**: у мистификаторов `ducats = NULL` (проверено по БД: 0 из 49 строк) — «По выгоде (дук./пл.)»
+  там действительно не могла работать (код молча подменял её на «По количеству»). Уровень прокачки —
+  `Upgrades[].UpgradeFingerprint = '{"lvl": N}'` в payload AlecaFrame (ранги 0..5; `RawUpgrades` —
+  стеки без прокачки, уровень 0; на живой БД: 49 мистификаторов, 19 с рангом > 0, 30 только unranked).
+- **Хранение**: `normalizer.aggregate_upgrade_levels(raw)` → `dict[(game_ref, source, level) -> count]`
+  (суммы по (ref, source) сходятся с `aggregate_upgrades`); новая таблица `inventory_upgrade_levels`
+  (`game_ref, source, level, item_count, updated_at`, PK (game_ref, source, level)) в
+  `RUNTIME_SCHEMA_STATEMENTS` + `INVENTORY_TABLES`; `service.apply_raw_payload` пишет её в том же
+  атомарном replace. При старте AlecaFrame-ватчер применяет существующий lastData → таблица заполняется
+  без ручных действий; старые БД без таблицы не падают (`inventory_rows` → ranks {}, rank 0).
+- **UI**: `ui/data.py::inventory_rows('arcanes')` → `ranks {уровень: копий}`, `rank` (max), `max_rank`
+  (каталог). `pages_inventory`: `_sort_options()` — для arcanes
+  `[count, price, rank, name]` (`По уровню прокачки`), без «По выгоде (дук./пл.)»; остальные вкладки
+  без изменений; `_sync_sort_box()` перестраивает combo при смене вкладки (невалидный выбор → count);
+  `_sorted_rows` rank: `(-rank, -count, ru_name)`; `_make_rank_badge` — QLabel#badge «ур. N»
+  (+ «(+K)» если есть копии ниже по рангу; недокачанные — приглушённые), тултип с разбивкой; бейдж
+  в `_make_row` и в meta-строке `_make_card`.
+- **Тесты**: +5: `test_aggregate_upgrade_levels_reads_fingerprint`; `test_upgrade_levels_store_fingerprint_ranks`
+  + проверки `inventory_upgrade_levels` в `test_apply_real_payload_persists_all_tables`;
+  `test_arcane_rows_carry_rank_and_max_rank`, `test_arcane_rank_tolerates_db_without_level_table`;
+  `test_inventory_arcanes_sort_options_and_rank_badge`. Итог: 601 passed, 1 skipped; чистый клон —
+  591 passed, 11 skipped.
+- **Скриншоты**: docs/screenshots/ui_inventory_arcanes.png, ui_inventory_arcanes_rank.png,
+  ui_inventory_arcanes_large.png (реальные данные: 49 мистификаторов, бейджи «ур. 5 (+4)», «ур. 0» и т.д.).

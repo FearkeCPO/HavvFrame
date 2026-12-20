@@ -36,6 +36,7 @@ Params = "Mapping[str, Any] | Sequence[Any]"
 # Tables owned by the runtime side (catalog tables come from the shipped asset).
 INVENTORY_TABLES: tuple[str, ...] = (
     "inventory_upgrades",
+    "inventory_upgrade_levels",
     "inventory_pending",
     "inventory_mastery",
     "inventory_equipment",
@@ -121,6 +122,16 @@ RUNTIME_SCHEMA_STATEMENTS: tuple[str, ...] = (
       item_count INTEGER NOT NULL DEFAULT 1,
       updated_at INTEGER,
       PRIMARY KEY (game_ref, source)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS inventory_upgrade_levels (
+      game_ref   TEXT NOT NULL,
+      source     TEXT NOT NULL,
+      level      INTEGER NOT NULL DEFAULT 0,
+      item_count INTEGER NOT NULL DEFAULT 1,
+      updated_at INTEGER,
+      PRIMARY KEY (game_ref, source, level)
     )
     """,
     """
