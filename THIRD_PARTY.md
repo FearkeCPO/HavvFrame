@@ -3,7 +3,7 @@
 HavvFrame itself is released under the [MIT License](LICENSE). It bundles, links against or is
 built with the third-party components below. Each component keeps its own license; nothing in the
 MIT license overrides those terms. Versions match `requirements.txt`, `requirements-dev.txt` and
-the lock-free venv used for the v0.2.1 build (Python 3.11.9 x64).
+the lock-free venv used for the v0.2.2 build (Python 3.11.9 x64).
 
 License identifiers are taken from each distribution's `METADATA` (`License-Expression` / `License`
 fields) in the build venv. Full license texts ship inside the packages / wheels and are available
@@ -14,7 +14,7 @@ from the upstream project pages.
 | Component | Version | License | What it is used for |
 |---|---|---|---|
 | **PySide6** (`PySide6-Essentials`, `PySide6-Addons`, `shiboken6`) | 6.12.1 | **LGPL-3.0-only** OR GPL-2.0-only OR GPL-3.0-only (Qt for Python; Qt 6 is LGPLv3) | Main window, tray icon, click-through HUD (`QtCore`, `QtGui`, `QtWidgets`) |
-| **mss** | 10.2.1 | MIT | Fast screen capture of the reward screen |
+| **mss** | 10.2.2 | MIT | Fast screen capture of the reward screen |
 | **Pillow** | 13.0.0 | MIT-CMU (HPND) | Screenshot crops, OCR pre-processing, demo/icon tooling |
 | **numpy** | 2.4.6 | BSD-3-Clause (bundled parts: 0BSD, MIT, Zlib, CC0-1.0) | Image/array processing, icon generation |
 | **RapidFuzz** | 4.0.1 | MIT | Fuzzy OCR-name matching (`WRatio` + trigram similarity) |

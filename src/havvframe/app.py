@@ -76,6 +76,42 @@ def ocr_attempt_rank(
 
 DEMO_IMAGE_NAME = "reward_user_0324.png"
 
+_CARD_STATUS_RANK = {"ok": 2, "ambiguous": 1, "unknown": 0}
+
+
+def card_quality(card: RewardCard) -> tuple[int, float, float]:
+    """Rank one recognised card: ok > ambiguous > unknown, then score/margin."""
+    status = str(getattr(card, "status", "") or "").lower()
+    return (
+        _CARD_STATUS_RANK.get(status, 0),
+        float(getattr(card, "score", 0.0) or 0.0),
+        float(getattr(card, "margin", 0.0) or 0.0),
+    )
+
+
+def merge_cards(
+    base: Optional[list[RewardCard]], new: list[RewardCard]
+) -> tuple[list[RewardCard], bool]:
+    """Per-card merge of two OCR attempts with the same card count.
+
+    Keeps the best-known result for every column: an already ``ok`` card is never
+    downgraded, an ``ambiguous``/``unknown`` slot is replaced only by a better
+    read.  Old card objects are kept when they win — they already carry the
+    quote/marks attached by ``_handle_ocr_done``, so a later re-scan does not
+    reset a known price.  Returns ``(merged, changed)``.
+    """
+    if not new:
+        return list(base or []), False
+    if base is None or len(base) != len(new):
+        return list(new), True
+    out = list(base)
+    changed = False
+    for i, new_card in enumerate(new):
+        if card_quality(new_card) > card_quality(base[i]):
+            out[i] = new_card
+            changed = True
+    return out, changed
+
 
 class HavvFrameApp(QObject):
     """Long-lived controller; lives on the Qt main thread."""
@@ -132,6 +168,12 @@ class HavvFrameApp(QObject):
         self.ocr_initial_delay = 0.6
         self.ocr_retry_delay = 0.5
         self.ocr_max_attempts = 3
+        #: After the quick attempts: while the screen is open and at least one card
+        #: is not confidently recognised ("?"), re-capture every ~1 s and merge the
+        #: result per card (a hover tooltip may have spoiled one attempt; a later
+        #: capture after the mouse moved picks the name up).  Tests set this to 0.
+        self.ocr_watch_attempts = 6
+        self.ocr_watch_interval = 1.0
         # EE.log file events older than this (vs the newest line in the same read)
         # are ignored: the log flushes in bursts, sometimes all at close time.
         self.stale_event_age = 2.5
@@ -490,9 +532,7 @@ class HavvFrameApp(QObject):
             log.info("OCR worker started (token=%d, pool=%d)", token, len(pool_items or []))
             try:
                 time.sleep(self.ocr_initial_delay)
-                best_cards: Optional[list[RewardCard]] = None
-                best_key: Optional[tuple[float, ...]] = None
-                best_layout: Optional[ScreenLayout] = None
+                runs: list[tuple[tuple[float, ...], list[RewardCard], Optional[ScreenLayout]]] = []
                 attempts = max(1, int(self.ocr_max_attempts))
                 for attempt in range(attempts):
                     if self._session != token:
@@ -531,17 +571,62 @@ class HavvFrameApp(QObject):
                         confidence,
                         total,
                     )
-                    if best_key is None or key > best_key:
-                        best_key = key
-                        best_cards = cards
-                        best_layout = layout
+                    runs.append((key, list(cards), layout))
                     if total == 0 or ok >= total:
                         break
                     if attempt < attempts - 1:
                         time.sleep(self.ocr_retry_delay)
-                if best_cards is not None and self._session == token:
-                    self._last_layout = best_layout
-                    self._ocr_done.emit(token, best_cards)
+                if not runs:
+                    return
+                best_idx = max(range(len(runs)), key=lambda i: runs[i][0])
+                _best_key, best_cards, best_layout = runs[best_idx]
+                # Per-card merge across the quick attempts: the best attempt picks
+                # the layout (card count), and every other attempt with the same
+                # card count may fill a slot that the best one left "?".
+                merged: list[RewardCard] = list(best_cards)
+                for i, (_key, cards, _layout) in enumerate(runs):
+                    if i == best_idx or len(cards) != len(merged):
+                        continue
+                    merged, _changed = merge_cards(merged, cards)
+                if self._session != token:
+                    return
+                self._last_layout = best_layout
+                self._ocr_done.emit(token, list(merged))
+                # Watch: while the screen is open and some card is still not
+                # confidently recognised, re-capture once a second and merge only
+                # improvements (known cards/prices are never downgraded).  Stops
+                # when all cards are ok, the screen closes, or the budget is spent.
+                watch = max(0, int(self.ocr_watch_attempts))
+                interval = max(0.05, float(self.ocr_watch_interval))
+                for w in range(watch):
+                    ok_now = sum(1 for c in merged if c.status == "ok")
+                    if ok_now >= len(merged):
+                        break
+                    time.sleep(interval)
+                    if self._session != token or self._shutdown or not self.state_machine.is_ready:
+                        break
+                    recognizer = self._get_recognizer()
+                    log.info(
+                        "OCR watch: capture + recognize (%d/%d, %d/%d ok)",
+                        w + 1,
+                        watch,
+                        ok_now,
+                        len(merged),
+                    )
+                    cards = recognizer.recognize(pool=pool_items, local_item=local)
+                    if len(cards) != len(merged):
+                        log.info(
+                            "OCR watch: card count %d != %d - attempt ignored",
+                            len(cards),
+                            len(merged),
+                        )
+                        continue
+                    merged, changed = merge_cards(merged, cards)
+                    ok_new = sum(1 for c in merged if c.status == "ok")
+                    log.info("OCR watch: %d/%d ok, changed=%s", ok_new, len(merged), bool(changed))
+                    if changed and self._session == token:
+                        self._last_layout = best_layout
+                        self._ocr_done.emit(token, list(merged))
             except Exception as exc:  # noqa: BLE001
                 log.exception("OCR failed: %s: %s", type(exc).__name__, exc)
                 self._ocr_failed.emit(token, f"{type(exc).__name__}: {exc}")

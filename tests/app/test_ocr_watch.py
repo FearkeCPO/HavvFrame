@@ -1,0 +1,189 @@
+"""Per-card OCR merge + re-scan watch loop (0.2.2).
+
+Idea (user, 2026-12-20): if the mouse hovers a reward card the game's tooltip
+covers the name; an OCR attempt taken at that moment reads garbage.  Instead of
+one shot, keep capturing every ~1 s while the screen is open and merge results
+per card: a later capture after the mouse moved fills only the missing slot,
+already-known cards (and their prices) are never downgraded.
+"""
+from __future__ import annotations
+
+from dataclasses import replace
+from types import SimpleNamespace
+from typing import Any
+
+from havvframe.app import merge_cards
+from havvframe.core.config import AppConfig
+from havvframe.core.models import PriceQuote, RewardCard
+from havvframe.vision.screen import ScreenLayout
+
+
+# --------------------------------------------------------------------------- unit: merge
+def _card(i: int, status: str, name: str = "", score: float = 0.0) -> RewardCard:
+    return RewardCard(index=i, status=status, ru_name=name, score=score)
+
+
+def test_merge_keeps_best_known_card_per_column():
+    base = [_card(0, "ok", "Бёрстон Прайм: Приёмник", 100.0), _card(1, "ambiguous", "Ортос", 80.0)]
+    new = [_card(0, "unknown", "", 0.0), _card(1, "ok", "Ортос Прайм: Рукоять", 100.0)]
+    merged, changed = merge_cards(base, new)
+    assert changed is True
+    assert [c.status for c in merged] == ["ok", "ok"]
+    assert merged[1].ru_name == "Ортос Прайм: Рукоять"
+    # the already-ok card object (with its quote/marks) is kept, not replaced
+    assert merged[0] is base[0]
+
+
+def test_merge_never_downgrades_and_keeps_old_on_tie():
+    base = [_card(0, "ok", "Бёрстон", 100.0), _card(1, "ok", "Ортос", 95.0)]
+    new = [_card(0, "unknown", "", 0.0), _card(1, "ok", "Ортос", 95.0)]
+    merged, changed = merge_cards(base, new)
+    assert changed is False
+    assert merged == base
+    assert merged[0] is base[0] and merged[1] is base[1]
+
+
+def test_merge_replaces_only_with_better_result():
+    base = [_card(0, "ok", "А", 94.0), _card(1, "ambiguous", "Б", 90.0)]
+    new = [_card(0, "ok", "А", 100.0), _card(1, "ambiguous", "Б", 91.0)]
+    merged, changed = merge_cards(base, new)
+    assert changed is True
+    assert merged[0].score == 100.0 and merged[1].score == 91.0
+    # a different card count is a layout change, not a merge
+    other, c2 = merge_cards(base, [_card(0, "ok")])
+    assert c2 is True and len(other) == 1
+
+
+# --------------------------------------------------------------------------- integration
+class _FakeOverlay:
+    def __init__(self) -> None:
+        self.calls: list[list[Any]] = []
+
+    def set_cards(self, cards, **kw: Any) -> None:
+        self.calls.append(list(cards))
+
+    def hide_overlay(self) -> None:
+        pass
+
+    def show_overlay(self) -> None:
+        pass
+
+    def clear(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def deleteLater(self) -> None:
+        pass
+
+
+class _SeqRecognizer:
+    """Returns the given per-call card lists (last one repeats)."""
+
+    def __init__(self, seq: list[list[RewardCard]], layout: ScreenLayout) -> None:
+        self.seq = [list(x) for x in seq]
+        self.layout = layout
+        self.last_layout = layout
+        self.last_detection = SimpleNamespace(ok=True, confidence=0.99)
+        self.calls = 0
+
+    def recognize(self, **kw: Any) -> list[RewardCard]:
+        i = min(self.calls, len(self.seq) - 1)
+        self.calls += 1
+        self.last_layout = self.layout
+        self.last_detection = SimpleNamespace(ok=True, confidence=0.99)
+        return [replace(c) for c in self.seq[i]]
+
+
+def _layout2() -> ScreenLayout:
+    return replace(ScreenLayout.for_size(2560, 1440, ui_scale=1.0, card_count=2), auto_detected=True)
+
+
+def _make(tmp_path, seq, *, watch=6, interval=0.05):
+    from havvframe.app import HavvFrameApp
+
+    app = HavvFrameApp(AppConfig(), create_overlay=False)
+    app._overlay = _FakeOverlay()
+    app.ocr_initial_delay = 0.0
+    app.ocr_retry_delay = 0.0
+    app.ocr_max_attempts = 1
+    app.ocr_watch_attempts = watch
+    app.ocr_watch_interval = interval
+    rec = _SeqRecognizer(seq, _layout2())
+    app._get_recognizer = lambda: rec  # type: ignore[method-assign]
+    return app, rec
+
+
+def _ready():
+    from havvframe.game.ee_log import EELogEvent
+
+    ev = EELogEvent("ready", "100.0 Script [Info]: ProjectionRewardChoice.lua: Got rewards")
+    object.__setattr__(ev, "batch_age", 0.05)
+    return ev
+
+
+def test_watch_fills_the_card_spoiled_by_a_tooltip(wait_until, temp_data_dir, qapp):
+    # attempt 1 (mouse hovered a card): card 1 unreadable -> "?" plate.
+    # watch capture (mouse moved): card 1 reads ok; card 0 already ok is kept.
+    ok0 = RewardCard(index=0, status="ok", ru_name="Бёрстон Прайм: Приёмник", score=100.0)
+    bad1 = RewardCard(index=1, status="ambiguous", ru_name="Ортос", score=80.0)
+    good1 = RewardCard(index=1, status="ok", ru_name="Ортос Прайм: Рукоять", score=100.0)
+    app, rec = _make(None, [[ok0, bad1], [RewardCard(index=0, status="unknown"), good1]], watch=5)
+    try:
+        app._handle_ee_event(_ready())
+        assert wait_until(lambda: len(app._cards) == 2 and app._cards[1].status == "ok", timeout=5.0)
+        assert [c.status for c in app._cards] == ["ok", "ok"]
+        assert app._cards[1].ru_name == "Ортос Прайм: Рукоять"
+        assert rec.calls == 2, "watch must stop once all cards are ok"
+        assert len(app._overlay.calls) >= 2
+    finally:
+        app.shutdown()
+
+
+def test_watch_keeps_known_quote_of_the_other_card(wait_until, temp_data_dir, qapp):
+    ok0 = RewardCard(index=0, status="ok", ru_name="Бёрстон Прайм: Приёмник", score=100.0)
+    bad1 = RewardCard(index=1, status="ambiguous", ru_name="Ортос", score=80.0)
+    good1 = RewardCard(index=1, status="ok", ru_name="Ортос Прайм: Рукоять", score=100.0)
+    app, rec = _make(None, [[ok0, bad1], [RewardCard(index=0, status="unknown"), good1]], watch=5)
+    quote = PriceQuote(item_id="x", available=True, platinum=2, fetched_at=1)
+    try:
+        app._handle_ee_event(_ready())
+        assert wait_until(lambda: len(app._cards) == 2, timeout=5.0)
+        app._cards[0].quote = quote
+        assert wait_until(lambda: app._cards[1].status == "ok", timeout=5.0)
+        assert app._cards[0].quote is quote, "a known price must survive the re-scan merge"
+    finally:
+        app.shutdown()
+
+
+def test_watch_not_started_when_all_cards_are_ok(wait_until, temp_data_dir, qapp):
+    seq = [[RewardCard(index=0, status="ok", ru_name="А", score=100.0),
+            RewardCard(index=1, status="ok", ru_name="Б", score=100.0)]]
+    app, rec = _make(None, seq, watch=5)
+    try:
+        app._handle_ee_event(_ready())
+        assert wait_until(lambda: len(app._cards) == 2, timeout=5.0)
+        assert rec.calls == 1
+    finally:
+        app.shutdown()
+
+
+def test_watch_stops_when_the_screen_closes(wait_until, temp_data_dir, qapp):
+    from havvframe.game.ee_log import EELogEvent
+
+    ok0 = RewardCard(index=0, status="ok", ru_name="А", score=100.0)
+    bad1 = RewardCard(index=1, status="ambiguous", ru_name="Б", score=80.0)
+    app, rec = _make(None, [[ok0, bad1]], watch=20, interval=0.05)  # would run for 1 s
+    try:
+        app._handle_ee_event(_ready())
+        assert wait_until(lambda: rec.calls >= 2, timeout=5.0)
+        app._handle_ee_event(
+            EELogEvent("close", "103.0 Script [Info]: ProjectionRewardChoice.lua: Relic reward screen shut down")
+        )
+        calls_after_close = rec.calls
+        import time as _t
+        _t.sleep(0.3)
+        assert rec.calls == calls_after_close, "watch must stop after close"
+    finally:
+        app.shutdown()

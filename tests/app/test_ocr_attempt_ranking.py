@@ -131,6 +131,7 @@ def make_app(qapp, temp_data_dir):
         app.ocr_initial_delay = 0.0
         app.ocr_retry_delay = 0.0
         app.ocr_max_attempts = 3
+        app.ocr_watch_attempts = 0  # watch loop has its own tests
         created.append(app)
         return app
 

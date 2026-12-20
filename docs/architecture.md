@@ -163,6 +163,12 @@ plate_height=132, card_count=None, ui_scale_info=None)`.
   (`HAVVFRAME_OCR_ENGINE=tesseract|windows` для форса), тот же API `recognize(image, variant)`.
   Для Tesseract `_recognize_card` пробует все варианты препроцессинга (не останавливается на
   первом `ok`) и берёт лучший; `selfcheck.check_ocr` учитывает фоллбэк (✓ с пояснением).
+- **Повторные сканирования + слияние (0.2.2):** `app.merge_cards()` / `card_quality()` — по-колоночное
+  слияние попыток (`ok > ambiguous > unknown`, затем score/margin; `ok` не понижается, старый объект
+  карточки с quote/пометками сохраняется; другой N — не слияние). После быстрых попыток (3 × 0.5 с)
+  worker продолжает **watch-цикл** (`ocr_watch_attempts=6`, `ocr_watch_interval=1.0`): пока state
+  READY и есть не-`ok` карточка — новый capture+recognize раз в секунду, `_ocr_done` эмитится
+  только при улучшении. Стоп: все ok / close / не READY / лимит.
 
 **Распознаватель** (`vision/reward_parser.py`): `RewardRecognizer.recognize(image=None, pool=None,
 local_item=None, *, ui_scale=None, card_count=None, capture=True) -> list[RewardCard]`; после
@@ -211,8 +217,8 @@ Warframe / `steamapps\common` / путь к `Warframe.x64.exe`; `WarframeAlready
 фикстурах); `tests/vision` — EE.log, DBWIN, state machine, OCR/матчинг, раскладки 1080p/4K/16:10/
 21:9/UI scale/1–4 карточки, capture, HUD; `tests/market` — Market-клиент (мок HTTP) + opt-in live;
 `tests/app` — конфиг, single-instance, selfcheck, UI smoke, лаунчер, layout propagation.
-Итог v0.2.0 (локально, с research-фикстурами и Tesseract): **525 passed, 1 skipped**; чистый
-клон без `research/` и `assets/tesseract`: **515 passed, 11 skipped** (live-тесты и Tesseract-
+Итог v0.2.2 (локально, с research-фикстурами и Tesseract): **532 passed, 1 skipped**; чистый
+клон без `research/` и `assets/tesseract`: **522 passed, 11 skipped** (live-тесты и Tesseract-
 тесты пропускаются; перепроверено перед релизом).
 CI: `.github/workflows/ci.yml`
 (core+market — обязательные; vision+app — advisory: ru-RU OCR не гарантирован на windows-latest).

@@ -60,6 +60,7 @@ def make_app(qapp, temp_data_dir):
         app.ocr_initial_delay = 0.0
         app.ocr_retry_delay = 0.0
         app.ocr_max_attempts = 1
+        app.ocr_watch_attempts = 0  # watch loop has its own tests
         # Never run the real screen capture / OCR from these unit tests.
         app._get_recognizer = lambda: FakeRecognizer([RewardCard(index=0, status="ok")])  # type: ignore[method-assign]
         created.append(app)
