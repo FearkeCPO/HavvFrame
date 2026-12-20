@@ -36,6 +36,7 @@ from .inventory.service import InventoryService
 from .market.client import MarketClient
 from .overlay.hud import HudOverlay
 from .vision.reward_parser import RewardRecognizer
+from .vision.screen import ScreenLayout
 
 log = logging.getLogger("havvframe.app")
 
@@ -102,6 +103,10 @@ class HavvFrameApp(QObject):
         if create_overlay:
             self._overlay = self._build_overlay()
         self._cards: list[RewardCard] = []
+        # Layout that matched the cards of the current screen (columns, UI scale,
+        # auto-detected card count) — passed to the overlay so HUD plates always
+        # sit under the columns the recognizer actually read (v0.1.2).
+        self._last_layout: Optional[ScreenLayout] = None
         self._session = 0
         self._demo_active = False
         self._demo_timer: Optional[QTimer] = None
@@ -405,11 +410,14 @@ class HavvFrameApp(QObject):
                 time.sleep(self.ocr_initial_delay)
                 best_cards: Optional[list[RewardCard]] = None
                 best_key: tuple[int, float] = (-1, -1.0)
+                best_layout: Optional[ScreenLayout] = None
                 attempts = max(1, int(self.ocr_max_attempts))
                 for attempt in range(attempts):
                     if self._session != token:
                         return  # screen closed / new screen / demo ended
-                    cards = self._get_recognizer().recognize(pool=pool_items, local_item=local)
+                    recognizer = self._get_recognizer()
+                    cards = recognizer.recognize(pool=pool_items, local_item=local)
+                    layout = getattr(recognizer, "last_layout", None)
                     # v0.1.1: the recognizer returns 1–4 cards (solo / 2 / 3 / 4 players).
                     total = len(cards)
                     ok = sum(1 for c in cards if c.status == "ok")
@@ -426,11 +434,13 @@ class HavvFrameApp(QObject):
                     if key > best_key:
                         best_key = key
                         best_cards = cards
+                        best_layout = layout
                     if total == 0 or ok >= total:
                         break
                     if attempt < attempts - 1:
                         time.sleep(self.ocr_retry_delay)
                 if best_cards is not None and self._session == token:
+                    self._last_layout = best_layout
                     self._ocr_done.emit(token, best_cards)
             except Exception as exc:  # noqa: BLE001
                 log.warning("OCR failed: %s: %s", type(exc).__name__, exc)
@@ -450,6 +460,7 @@ class HavvFrameApp(QObject):
     def _on_close(self) -> None:
         self._session += 1
         self._cards = []
+        self._last_layout = None
         if self._overlay is not None:
             self._overlay.clear()
 
@@ -479,9 +490,24 @@ class HavvFrameApp(QObject):
         """Push ``self._cards`` to the overlay while respecting focus/visibility."""
         if self._overlay is None or not self._cards:
             return
-        self._overlay.set_cards(self._cards)
+        self._push_overlay_cards()
         if not self._demo_active and not self.state_machine.visible:
             self._overlay.hide_overlay()
+
+    def _push_overlay_cards(self) -> None:
+        """Give cards + their matched layout to the overlay (fallback: cards only)."""
+        overlay = self._overlay
+        if overlay is None or not self._cards:
+            return
+        layout = self._last_layout
+        if layout is not None:
+            try:
+                overlay.set_cards(self._cards, layout=layout)
+                return
+            except TypeError as exc:  # older/simple overlay without ``layout=``
+                if "layout" not in str(exc):
+                    raise
+        overlay.set_cards(self._cards)
 
     def _handle_ocr_done(self, token: int, cards: object) -> None:
         if self._shutdown or token != self._session:
@@ -492,6 +518,20 @@ class HavvFrameApp(QObject):
         log.info(
             "OCR result: " + ", ".join(f"{c.index}={c.status}:{c.ru_name or '?'}" for c in out)
         )
+        layout = self._last_layout
+        if layout is not None:
+            try:
+                log.info(
+                    "layout: %dx%d ui_scale=%.2f cards=%d auto=%s supported=%s",
+                    layout.width,
+                    layout.height,
+                    float(layout.ui_scale),
+                    len(layout.columns),
+                    bool(layout.auto_detected),
+                    bool(layout.supported),
+                )
+            except Exception:  # noqa: BLE001
+                pass
         for card in out:
             self._enrich_card(card)
         self._cards = out
@@ -515,6 +555,7 @@ class HavvFrameApp(QObject):
             return
         if not self._demo_active and not self.state_machine.is_ready:
             return
+        self._last_layout = None
         self._cards = [RewardCard(index=i, status="unknown") for i in range(4)]
         self._sync_overlay()
         self.error.emit(f"Не удалось распознать награды: {message}")
@@ -624,7 +665,9 @@ class HavvFrameApp(QObject):
 
         def work() -> None:
             try:
-                cards = self._get_recognizer().recognize(image=img)
+                recognizer = self._get_recognizer()
+                cards = recognizer.recognize(image=img)
+                self._last_layout = getattr(recognizer, "last_layout", None)
                 self._ocr_done.emit(token, cards)
             except Exception as exc:  # noqa: BLE001
                 self._ocr_failed.emit(token, f"{type(exc).__name__}: {exc}")
@@ -647,6 +690,7 @@ class HavvFrameApp(QObject):
         self._demo_active = False
         self._session += 1
         self._cards = []
+        self._last_layout = None
         if self._overlay is not None:
             self._overlay.clear()
         self.status_changed.emit()
