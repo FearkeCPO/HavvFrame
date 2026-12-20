@@ -108,7 +108,7 @@ def test_apply_real_payload_persists_all_tables(svc, real_payload):
     assert counts["inventory_mastery"] == 168
     assert counts["inventory_pending"] == 15
     assert counts["inventory_upgrades"] == 956  # 363 Upgrades + 593 RawUpgrades ref rows
-    assert counts["inventory_meta"] == 7  # last_sync, fetched_at, source, credits, platinum, ducats, unmapped
+    assert counts["inventory_meta"] == 8  # last_sync, fetched_at, source, credits, platinum, ducats, player_level, unmapped
 
     meta = {r["key"]: r["value"] for r in db.query("SELECT key, value FROM inventory_meta")}
     assert set(meta) == set(META_KEYS)
@@ -122,6 +122,8 @@ def test_apply_real_payload_persists_all_tables(svc, real_payload):
         assert int(meta["platinum"]) == applied.platinum
     if applied.ducats is not None:
         assert int(meta["ducats"]) == applied.ducats
+    if applied.player_level is not None:
+        assert int(meta["player_level"]) == applied.player_level
 
     # sections column and pending timestamps round-trip through the DB
     bronze = "/Lotus/Types/Game/Projections/T2VoidProjectionStyanaxPrimeBBronze"
@@ -309,7 +311,7 @@ def test_invalid_or_empty_payload_does_not_wipe_existing_state(svc, real_payload
     assert service.summary() == before
     assert service.marks_for_item("__special_kuva").owned_count == 1250
     assert db.query_one("SELECT COUNT(*) AS n FROM inventory_stacks")["n"] == 1026
-    assert db.query_one("SELECT COUNT(*) AS n FROM inventory_meta")["n"] == 7
+    assert db.query_one("SELECT COUNT(*) AS n FROM inventory_meta")["n"] == 8
 
 
 def test_allow_empty_deliberately_stores_empty_snapshot(svc, real_payload):

@@ -220,14 +220,29 @@ Warframe / `steamapps\common` / путь к `Warframe.x64.exe`; `WarframeAlready
 - DBWIN — один слушатель: при другом debug-слушателе (WFInfo/DebugView) остаётся файловый
   `EE.log` с задержкой флаша (до 15 с). Запускать один экземпляр HavvFrame (single-instance есть).
 
-## 7. Тесты
+## 7. UI (0.3.0): пользовательское окно + админ-панель
+
+- `ui/main_window.py` — новое окно `MainWindow`: сайдбар (чип профиля, навигация, «Запустить
+  Warframe», Настройки/О программе), `QStackedWidget` со страницами, fade-переход 160 мс,
+  профиль-поповер (`ProfilePopup`), Ctrl+Shift+A → `open_admin_panel()`.
+- `ui/pages_inventory.py` — «Инвентарь»: вкладки Прайм хлам / Моды / Мистификаторы / Предметы,
+  поиск, сортировка по количеству/цене/названию; цены из `MarketClient.cached_quote()` + prefetch.
+- `ui/pages_relics.py` — «Реликвии»: Все/Мои, эры (Акси/Нео/Мезо/Лит/Реквием/Вангард), сортировки
+  По умолчанию/Золото/Серебро/Бронза/Среднее (цены наград из кэша Market).
+- `ui/pages_misc.py` — «Настройки» (перенесены настройки/сервисные кнопки), «О программе»
+  (версия, заглушка проверки обновлений), `ProfilePopup`.
+- `ui/theme.py` — палитра (тёмный + золото) и общий QSS; `ui/data.py` — чтение инвентаря/реликвий
+  из локальной БД, ник из EE.log, `player_level` из AlecaFrame.
+- `ui/admin_window.py` — прежнее окно `AdminWindow` (0.1.x–0.2.x) как админ-панель для разработки.
+
+## 8. Тесты
 
 `tests/core` — каталог/матчер/нормализатор/пометки/сервис/AlecaFrame (на обезличенных
 фикстурах); `tests/vision` — EE.log, DBWIN, state machine, OCR/матчинг, раскладки 1080p/4K/16:10/
 21:9/UI scale/1–4 карточки, capture, HUD; `tests/market` — Market-клиент (мок HTTP) + opt-in live;
 `tests/app` — конфиг, single-instance, selfcheck, UI smoke, лаунчер, layout propagation.
-Итог v0.2.4 (локально, с research-фикстурами и Tesseract): **539 passed, 1 skipped**; чистый
-клон без `research/` и `assets/tesseract`: **529 passed, 11 skipped** (live-тесты и Tesseract-
+Итог v0.3.0 (локально, с research-фикстурами и Tesseract): **546 passed, 1 skipped**; чистый
+клон без `research/` и `assets/tesseract`: **536 passed, 11 skipped** (live-тесты и Tesseract-
 тесты пропускаются; перепроверено перед релизом).
 CI: `.github/workflows/ci.yml`
 (core+market — обязательные; vision+app — advisory: ru-RU OCR не гарантирован на windows-latest).

@@ -52,6 +52,7 @@ META_KEYS: tuple[str, ...] = (
     "credits",
     "platinum",
     "ducats",
+    "player_level",
     "unmapped",
 )
 
@@ -185,7 +186,7 @@ class InventoryService:
                 ]
                 if snapshot.last_sync:
                     meta_rows.append(("last_sync", str(snapshot.last_sync)))
-                for key in ("credits", "platinum", "ducats"):
+                for key in ("credits", "platinum", "ducats", "player_level"):
                     value = getattr(snapshot, key)
                     if value is not None:
                         meta_rows.append((key, str(int(value))))
@@ -267,6 +268,7 @@ class InventoryService:
             credits=_to_int(meta.get("credits")),
             platinum=_to_int(meta.get("platinum")),
             ducats=_to_int(meta.get("ducats")),
+            player_level=_to_int(meta.get("player_level")),
             unmapped=0,
         )
         try:
@@ -337,6 +339,7 @@ class InventoryService:
                 "credits": snapshot.credits,
                 "platinum": snapshot.platinum,
                 "ducats": snapshot.ducats,
+                "player_level": snapshot.player_level,
                 "stacks": len(snapshot.stacks),
                 "equipment": sum(int(v) for v in snapshot.equipment.values()),
                 "mastery": len(snapshot.mastery),

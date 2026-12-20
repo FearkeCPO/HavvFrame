@@ -518,6 +518,7 @@ def normalize_payload(
         snapshot.ducats = int(snapshot.stacks.get(PRIME_BUCKS_REF, 0))
     else:
         snapshot.ducats = None
+    snapshot.player_level = _optional_int(raw.get("PlayerLevel"))
 
     if catalog is not None:
         snapshot.unmapped = count_unmapped(snapshot, catalog)

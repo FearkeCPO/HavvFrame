@@ -158,7 +158,7 @@ def test_browse_game_dir_sets_field_and_controller(window, fake_controller, monk
         def getExistingDirectory(*args, **kwargs):
             return str(picked)
 
-    monkeypatch.setattr("havvframe.ui.main_window.QFileDialog", _FakeFileDialog)
+    monkeypatch.setattr("havvframe.ui.admin_window.QFileDialog", _FakeFileDialog)
     window._btn_game_browse.click()
     qapp.processEvents()
     assert window._game_dir_edit.text() == str(picked)

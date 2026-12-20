@@ -176,10 +176,10 @@ def fake_controller():
 
 @pytest.fixture
 def window(qapp, fake_controller):
-    """A MainWindow wired to :class:`FakeController`; cleaned up without quitting Qt."""
-    from havvframe.ui.main_window import MainWindow
+    """An AdminWindow wired to :class:`FakeController`; cleaned up without quitting Qt."""
+    from havvframe.ui.admin_window import AdminWindow
 
-    win = MainWindow(fake_controller)
+    win = AdminWindow(fake_controller)
     yield win
     try:
         win._refresh_timer.stop()

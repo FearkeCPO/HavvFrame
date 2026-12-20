@@ -78,6 +78,7 @@ class InventorySnapshot:
     credits: Optional[int] = None
     platinum: Optional[int] = None
     ducats: Optional[int] = None
+    player_level: Optional[int] = None     # Account mastery rank (AlecaFrame PlayerLevel)
     unmapped: int = 0
 
     def is_empty(self) -> bool:
