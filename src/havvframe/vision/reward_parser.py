@@ -372,6 +372,39 @@ class RewardRecognizer:
                 pass  # matcher has a narrower signature; try without the pool
         return matcher.match(text)
 
+    def _match_best(self, text: str, pool: Optional[list[Any]]) -> tuple[Any, str]:
+        """Match against the relic pool, falling back to the full reward catalog.
+
+        The pool comes from EE.log ``ResourceLoader`` lines; in a 4-player squad it
+        can be incomplete (missed/late lines): live 2026-12-20 22:10 the pool only
+        had 2 of 4 relics, so «Чертёж: Бронко Прайм» became the best in-pool
+        lookalike «Парис Прайм (Чертеж)» (ambiguous, 76) and «Акариус Прайм:
+        Ствол» became «Лекс Прайм: Ствол» — wrong names on the HUD.
+
+        Rule: trust a confident pool match; if it is not confident (or a full-scope
+        match is an exact 100 for another item) use the full 618-item reward scope.
+        """
+        if pool is None:
+            return self._match_text(text, None), "full"
+        pool_res = self._match_text(text, pool)
+        p_item, _p_status, p_score, p_margin, _p_c = self._outcome(pool_res)
+        p_conf = self._confident(p_score, p_margin, p_item)
+        if p_conf and p_score >= 100.0:
+            return pool_res, "pool"
+        full_res = self._match_text(text, None)
+        f_item, _f_status, f_score, f_margin, _f_c = self._outcome(full_res)
+        f_conf = self._confident(f_score, f_margin, f_item)
+        full_exact = f_conf and f_score >= 100.0 and f_score > p_score
+        if f_conf and (not p_conf or full_exact):
+            return full_res, "pool+full"
+        if p_conf:
+            return pool_res, "pool"
+        if f_conf:
+            return full_res, "full"
+        if f_item is not None and f_score > p_score:
+            return full_res, "pool+full"
+        return pool_res, "pool"
+
     def _outcome(self, res: Any) -> tuple[Optional[dict[str, Any]], str, float, float, list[dict[str, Any]]]:
         raw_item = getattr(res, "item", None)
         if raw_item is None:
@@ -447,12 +480,14 @@ class RewardRecognizer:
             }
             if raw:
                 t_m = time.perf_counter()
+                scope = "full"
                 try:
-                    mres = self._match_text(raw, pool_items)
+                    mres, scope = self._match_best(raw, pool_items)
                 except Exception as exc:  # noqa: BLE001 - keep other variants usable
                     att["error"] = f"{type(exc).__name__}: {exc}"
                     mres = None
                 att["match_ms"] = round((time.perf_counter() - t_m) * 1000.0, 2)
+                att["match_scope"] = scope
                 if mres is not None:
                     item, mstatus, score, margin, cands = self._outcome(mres)
                     att.update(score=round(score, 2), margin=round(margin, 2), status=mstatus,

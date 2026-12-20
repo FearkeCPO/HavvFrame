@@ -206,6 +206,10 @@ class HavvFrameApp(QObject):
         # auto-detected card count) — passed to the overlay so HUD plates always
         # sit under the columns the recognizer actually read (v0.1.2).
         self._last_layout: Optional[ScreenLayout] = None
+        #: How the last layout was detected: "text" | "underline" (empty = unknown).
+        #: 0.3.9: 0 ok cards + a *text-fit* layout is not a reward screen (solo
+        #: End-of-Mission summary looked like 3 cards -> empty "?" plates).
+        self._last_detect_method: str = ""
         self._session = 0
         self._demo_active = False
         self._demo_timer: Optional[QTimer] = None
@@ -542,6 +546,7 @@ class HavvFrameApp(QObject):
         self._session += 1
         token = self._session
         self._cards = []
+        self._last_detect_method = ""
         pool_items: Optional[list[dict[str, Any]]] = None
         if pool:
             try:
@@ -558,7 +563,7 @@ class HavvFrameApp(QObject):
             log.info("OCR worker started (token=%d, pool=%d)", token, len(pool_items or []))
             try:
                 time.sleep(self.ocr_initial_delay)
-                runs: list[tuple[tuple[float, ...], list[RewardCard], Optional[ScreenLayout]]] = []
+                runs: list[tuple[tuple[float, ...], list[RewardCard], Optional[ScreenLayout], Any]] = []
                 attempts = max(1, int(self.ocr_max_attempts))
                 for attempt in range(attempts):
                     if self._session != token:
@@ -597,7 +602,7 @@ class HavvFrameApp(QObject):
                         confidence,
                         total,
                     )
-                    runs.append((key, list(cards), layout))
+                    runs.append((key, list(cards), layout, det))
                     if total == 0 or ok >= total:
                         break
                     if attempt < attempts - 1:
@@ -605,18 +610,20 @@ class HavvFrameApp(QObject):
                 if not runs:
                     return
                 best_idx = max(range(len(runs)), key=lambda i: runs[i][0])
-                _best_key, best_cards, best_layout = runs[best_idx]
+                _best_key, best_cards, best_layout, best_det = runs[best_idx]
+                best_method = str(getattr(best_det, "method", "") or "")
                 # Per-card merge across the quick attempts: the best attempt picks
                 # the layout (card count), and every other attempt with the same
                 # card count may fill a slot that the best one left "?".
                 merged: list[RewardCard] = list(best_cards)
-                for i, (_key, cards, _layout) in enumerate(runs):
+                for i, (_key, cards, _layout, _det) in enumerate(runs):
                     if i == best_idx or len(cards) != len(merged):
                         continue
                     merged, _changed = merge_cards(merged, cards)
                 if self._session != token:
                     return
                 self._last_layout = best_layout
+                self._last_detect_method = best_method
                 self._ocr_done.emit(token, list(merged))
                 # Watch: while the screen is open and some card is still not
                 # confidently recognised, re-capture once a second and merge only
@@ -652,6 +659,7 @@ class HavvFrameApp(QObject):
                     log.info("OCR watch: %d/%d ok, changed=%s", ok_new, len(merged), bool(changed))
                     if changed and self._session == token:
                         self._last_layout = best_layout
+                        self._last_detect_method = best_method
                         self._ocr_done.emit(token, list(merged))
             except Exception as exc:  # noqa: BLE001
                 log.exception("OCR failed: %s: %s", type(exc).__name__, exc)
@@ -721,6 +729,7 @@ class HavvFrameApp(QObject):
         self._session += 1
         self._cards = []
         self._last_layout = None
+        self._last_detect_method = ""
         if self._overlay is not None:
             self._overlay.clear()
 
@@ -784,35 +793,51 @@ class HavvFrameApp(QObject):
         if not self._demo_active and not self.state_machine.is_ready:
             return
         out = list(cards)  # type: ignore[arg-type]
+        method = str(getattr(self, "_last_detect_method", "") or "")
+        auto_layout = bool(getattr(self._last_layout, "auto_detected", False))
+        ok_count = sum(1 for c in out if c.status == "ok")
+        underline_layout = auto_layout and method == "underline"
         if self._watchdog_mode:
             self._watchdog_mode = False
-            ok_count = sum(1 for c in out if c.status == "ok")
-            auto_layout = bool(getattr(self._last_layout, "auto_detected", False))
-            if ok_count == 0 and not auto_layout:
+            # 0.3.9: only the reward *underline* geometry proves this is a reward
+            # screen when nothing is readable (Requiem mods have no labels).  A
+            # text-fit "layout" with 0 ok cards is usually another screen (live
+            # solo: the End-of-Mission summary looked like 3 cards -> empty plates).
+            if ok_count == 0 and not underline_layout:
                 log.info(
-                    "open watchdog OCR: 0/%d cards recognised and no detected layout - HUD stays hidden",
+                    "open watchdog OCR: 0/%d cards recognised and no reward underline - HUD stays hidden",
                     len(out),
                 )
                 self._cards = []
                 self._last_layout = None
+                self._last_detect_method = ""
                 if self._overlay is not None:
                     self._overlay.clear()
                 return
             if ok_count == 0:
-                # Layout was detected (underline / text fit) -> it IS a reward screen,
-                # but nothing is readable (Requiem mods have no labels) and the local
-                # reward line was lost (15:01, DBWIN): show N "?" plates, not nothing.
                 log.info(
-                    "open watchdog OCR: layout detected (%d cards) but 0 ok "
+                    "open watchdog OCR: reward underline (%d cards) but 0 ok "
                     "(mods without labels?) - showing ? plates",
                     len(out),
                 )
             else:
                 log.info("open watchdog OCR: %d/%d cards ok - showing HUD", ok_count, len(out))
-        ok_now = sum(1 for c in out if c.status == "ok")
+        elif ok_count == 0 and auto_layout and method != "underline":
+            # 0.3.9: same guard for the normal (`Got rewards`) path: a text-fit
+            # layout with nothing recognised is not a reward screen.
+            log.info(
+                "auto layout by text fit with 0 ok cards - not a reward screen; HUD stays hidden"
+            )
+            self._cards = []
+            self._last_layout = None
+            self._last_detect_method = ""
+            if self._overlay is not None:
+                self._overlay.clear()
+            return
+        ok_now = ok_count
         if (
             self._last_layout is not None
-            and not bool(getattr(self._last_layout, "auto_detected", False))
+            and not auto_layout
             and ok_now < 2
         ):
             # Fallback 4-column layout with no detected fit and (almost) nothing
@@ -825,6 +850,7 @@ class HavvFrameApp(QObject):
             )
             self._cards = []
             self._last_layout = None
+            self._last_detect_method = ""
             if self._overlay is not None:
                 self._overlay.clear()
             return
@@ -895,6 +921,7 @@ class HavvFrameApp(QObject):
                 self._overlay.clear()
             return
         self._last_layout = None
+        self._last_detect_method = ""
         self._cards = [RewardCard(index=i, status="unknown") for i in range(4)]
         self._sync_overlay()
         self.error.emit(f"Не удалось распознать награды: {message}")

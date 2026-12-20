@@ -238,6 +238,7 @@ def test_watchdog_detected_layout_with_zero_ok_shows_question_plates(make_app):
         auto_detected=True,
     )
     app._last_layout = layout
+    app._last_detect_method = "underline"  # the underline geometry proved it is a reward screen
     cards = [RewardCard(index=i, status="unknown") for i in range(3)]
 
     app._handle_ocr_done(app._session, cards)
@@ -247,6 +248,54 @@ def test_watchdog_detected_layout_with_zero_ok_shows_question_plates(make_app):
     shown, shown_layout = app._overlay.calls[-1]
     assert len(shown) == 3 and all(c.status == "unknown" for c in shown)
     assert shown_layout is layout
+
+
+def test_watchdog_text_fit_zero_ok_is_not_a_reward_screen(make_app):
+    """0.3.9 live solo: the End-of-Mission summary looked like 3 cards (text fit).
+
+    Solo relic opening has no reward-choice screen (the reward is auto-granted), so
+    the HUD must not pop 3 empty "?" plates on the summary screen.  A text-fit
+    layout with 0 recognised cards is not proof of a reward screen; only the
+    reward underline geometry is (Requiem mods case above).
+    """
+    app = make_app()
+    app._overlay = _FakeOverlay()
+    app._demo_active = True
+    app._watchdog_mode = True
+    layout = replace(
+        ScreenLayout.for_size(2560, 1440, ui_scale=1.0, card_count=3),
+        auto_detected=True,
+    )
+    app._last_layout = layout
+    app._last_detect_method = "text"
+    cards = [RewardCard(index=i, status="unknown") for i in range(3)]
+
+    app._handle_ocr_done(app._session, cards)
+
+    assert app._watchdog_mode is False
+    assert app._cards == []
+    assert app._last_layout is None
+    assert app._overlay.calls == []
+
+
+def test_auto_text_layout_zero_ok_hidden_without_watchdog(make_app):
+    """Same guard on the normal `Got rewards` path (if solo ever emits it)."""
+    app = make_app()
+    app._overlay = _FakeOverlay()
+    app._demo_active = True
+    layout = replace(
+        ScreenLayout.for_size(2560, 1440, ui_scale=1.0, card_count=3),
+        auto_detected=True,
+    )
+    app._last_layout = layout
+    app._last_detect_method = "text"
+    cards = [RewardCard(index=i, status="unknown") for i in range(3)]
+
+    app._handle_ocr_done(app._session, cards)
+
+    assert app._cards == []
+    assert app._last_layout is None
+    assert app._overlay.calls == []
 
 
 def test_special_reward_without_market_slug_gets_unavailable_quote(make_app):

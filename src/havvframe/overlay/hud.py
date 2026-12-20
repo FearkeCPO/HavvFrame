@@ -281,9 +281,16 @@ def _c(rgba: tuple[int, int, int, int]) -> "QColor":
 
 
 def card_heading(card: RewardCard) -> str:
-    """Name shown on the plate: matched RU name, else the raw OCR text, else '—'."""
-    if card.status in ("ok", "ambiguous") and card.ru_name:
+    """Name shown on the plate: matched RU name, else the raw OCR text, else '—'.
+
+    0.3.9: an *ambiguous* match is only a guess — prefix it with "≈" so a wrong
+    lookalike is not read as the answer (live 22:10: «≈ Парис Прайм (Чертеж)»
+    was actually «Чертёж: Бронко Прайм»).
+    """
+    if card.status == "ok" and card.ru_name:
         return card.ru_name
+    if card.status == "ambiguous" and card.ru_name:
+        return "≈ " + card.ru_name
     raw = (card.raw_text or "").strip()
     return raw if raw else "—"
 

@@ -402,3 +402,44 @@ def test_local_reward_log_confirms_ambiguous_ocr_card(fallback_recognizer):
     assert diag["local_confirmed"]["status"] == "ambiguous"
     assert diag["local_confirmed"]["score"] == 91.05
     assert cards[1].status == "ok" and not cards[1].is_local_player
+
+
+# --------------------------------------------------------------------------- 0.3.9: incomplete pool
+def test_incomplete_relic_pool_falls_back_to_full_catalog(core_components):
+    """Live 2026-12-20 22:10: the EE.log pool had 2 of 4 relics -> in-pool lookalikes.
+
+    «Чертёж: Бронко Прайм» became «Парис Прайм (Чертеж)» (ambiguous 76.39) and
+    «Акариус Прайм: Ствол» -> «Лекс Прайм: Ствол» (ambiguous 76.09): both wrong
+    names are in the *other* player's relic (Axi K14) that happened to be in the
+    pool.  When the pool match is not confident the recognizer must retry against
+    the full reward catalog and accept the confident result.
+    """
+    cat = core_components.catalog
+    pool = cat.reward_pool(["Axi K14"])
+    assert pool and "Парис Прайм (Чертеж)" in {it["ru_name"] for it in pool}
+
+    rec = RewardRecognizer(cat, core_components.matcher)
+    pool_res, scope = rec._match_best("Чертёж• Бронко Прайм", pool)
+    assert scope == "pool+full"
+    assert pool_res.item["ru_name"] == "Бронко Прайм (Чертеж)"
+    assert pool_res.score >= 92.0 and pool_res.margin >= 5.0
+
+    pool_res2, scope2 = rec._match_best("Акариус Прайме Ствол", pool)
+    assert scope2 == "pool+full"
+    assert pool_res2.item["ru_name"] == "Акариус Прайм: Ствол"
+
+    # A confident in-pool match stays in the pool scope (no needless full lookup).
+    pool_res3, scope3 = rec._match_best("Афентис Прайм Рукоять", pool)
+    assert scope3 == "pool" and pool_res3.item["ru_name"] == "Афентис Прайм: Рукоять"
+
+
+def test_wrong_relic_pool_still_recognizes_real_rewards(core_components):
+    """End-to-end: OCR on a real 4-card screen with a wrong (incomplete) pool."""
+    cat = core_components.catalog
+    rec = RewardRecognizer(cat, core_components.matcher)
+    pool = cat.reward_pool(["Axi K14"])  # none of R1's rewards are in this relic
+    cards = rec.recognize(image=FIXTURES_DIR / R1, pool=pool)
+    assert [c.status for c in cards] == ["ok"] * 4
+    assert [c.ru_name for c in cards] == FIXTURE_GT[R1]
+    scopes = [a.get("match_scope") for a in rec.last_run["cards"][0]["attempts"]]
+    assert scopes and scopes[0] in ("pool+full", "full")

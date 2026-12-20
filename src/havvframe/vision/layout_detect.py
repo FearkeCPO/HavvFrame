@@ -98,6 +98,9 @@ class CardDetection:
     scale_search: bool = False
     tried_scales: tuple[float, ...] = ()
     rejected: tuple[dict[str, object], ...] = field(default_factory=tuple)
+    #: How the layout was found: ``"text"`` (bright name-band fit) or
+    #: ``"underline"`` (the reward underline geometry — cards without a text label).
+    method: str = "text"
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -109,6 +112,7 @@ class CardDetection:
             "max_deviation": round(self.max_deviation, 4),
             "slot_masses": list(self.slot_masses),
             "reason": self.reason,
+            "method": self.method,
             "scale_search": self.scale_search,
             "tried_scales": list(self.tried_scales),
         }
@@ -326,6 +330,7 @@ def _detect_by_underline(
                 + (" (scale auto-detected)" if search_used else "")
             ),
             scale_search=search_used,
+            method="underline",
         )
     return None
 

@@ -154,6 +154,9 @@ def test_heading_and_badge():
     assert card_heading(make_cards()[0]) == GYRE_NAME
     assert card_heading(RewardCard(index=0, status="ok", ru_name="X")) == "X"
     assert card_heading(RewardCard(index=0, status="unknown", raw_text="Чертёж: ???")) == "Чертёж: ???"
+    # 0.3.9: an ambiguous match is only a guess -> marked with ≈
+    assert card_heading(RewardCard(index=0, status="ambiguous", ru_name="Парис Прайм (Чертеж)")) == "≈ Парис Прайм (Чертеж)"
+    assert card_heading(RewardCard(index=0, status="ambiguous")) == "—"
     assert card_heading(RewardCard(index=0, status="unknown")) == "—"
 
     cards = make_cards()
