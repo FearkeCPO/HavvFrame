@@ -1,0 +1,265 @@
+"""Windows OCR (WinRT ``Windows.Media.Ocr``, ru-RU) with the reward-card preprocessing.
+
+The verified recipe (docs/research/relic-ocr-overlay.md §3.3) is:
+
+1. crop the card's name band (four column crops, y 540–622 at 2560x1440);
+2. mask bright text: ``mask = (max(R, G, B) > 135) -> 255`` (dark card background drops out);
+3. upscale x2 with LANCZOS;
+4. feed the 8-bit PNG to the ru-RU Windows OCR engine and join its lines with spaces.
+
+On the three reference frames this gives 4/4 exact names in ~0.10–0.15 s per frame
+(the first call pays ~0.4 s engine start-up).  ``OcrResult`` keeps the raw lines so
+that the recognizer can retry a doubtful card with a different variant
+(``mask3`` / ``x3`` colour).
+"""
+from __future__ import annotations
+
+import asyncio
+import tempfile
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional, Union
+
+import numpy as np
+from PIL import Image
+
+__all__ = [
+    "OcrError",
+    "OcrResult",
+    "WindowsOcr",
+    "preprocess_card",
+    "join_ocr_lines",
+    "VARIANT_NAMES",
+    "DEFAULT_LANG",
+]
+
+DEFAULT_LANG = "ru-RU"
+DEFAULT_THRESHOLD = 135
+
+#: Preprocessing variants understood by :func:`preprocess_card`.
+VARIANT_NAMES = ("mask", "mask3", "x2", "x3", "color", "gray")
+
+
+class OcrError(RuntimeError):
+    """Windows OCR is unavailable or failed for this image."""
+
+
+@dataclass
+class OcrResult:
+    """Result of one OCR pass over one card crop."""
+
+    text: str = ""
+    lines: list[str] = field(default_factory=list)
+    elapsed_ms: float = 0.0
+    variant: str = "mask"
+    language: str = DEFAULT_LANG
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.text.strip()
+
+
+def join_ocr_lines(lines: list[str]) -> str:
+    """Join OCR lines into one string (two-line card names are read separately)."""
+    parts: list[str] = []
+    for line in lines:
+        s = " ".join(str(line).replace("\u00a0", " ").split())
+        if s:
+            parts.append(s)
+    return " ".join(parts).strip()
+
+
+def preprocess_card(
+    image: Image.Image,
+    variant: str = "mask",
+    *,
+    threshold: int = DEFAULT_THRESHOLD,
+    scale: Optional[int] = None,
+) -> Image.Image:
+    """Preprocess a reward-card crop for Windows OCR.
+
+    ``mask``  - brightness mask ``max(R,G,B) > threshold`` (L mode), x2 LANCZOS.
+    ``mask3`` - the same mask upscaled x3.
+    ``x2`` / ``x3`` - colour image upscaled (fallback variant).
+    ``color`` - the crop as-is; ``gray`` - autocontrast grayscale.
+    """
+    img = image.convert("RGB") if image.mode != "RGB" else image
+    if variant == "color":
+        return img
+    if variant == "gray":
+        from PIL import ImageOps
+
+        return ImageOps.autocontrast(img.convert("L"), cutoff=1)
+    if variant in ("mask", "mask3"):
+        arr = np.asarray(img, dtype=np.uint8)
+        mx = arr.max(axis=2)
+        m = Image.fromarray(((mx > int(threshold)).astype(np.uint8)) * 255, "L")
+        factor = scale if scale is not None else (2 if variant == "mask" else 3)
+        if factor != 1:
+            m = m.resize((m.width * factor, m.height * factor), Image.LANCZOS)
+        return m
+    if variant in ("x2", "x3"):
+        factor = scale if scale is not None else (2 if variant == "x2" else 3)
+        return img.resize((img.width * factor, img.height * factor), Image.LANCZOS)
+    raise ValueError(f"unknown OCR preprocessing variant: {variant!r}")
+
+
+class WindowsOcr:
+    """Synchronous wrapper around the WinRT ru-RU OCR engine.
+
+    The WinRT engine is created lazily and cached on the instance.  Each call saves
+    the preprocessed crop to a private temp PNG (WinRT's ``StorageFile`` needs a
+    path), decodes it and runs ``OcrEngine.recognize_async`` via ``asyncio.run``.
+
+    This class is safe to call from a worker thread (each call creates its own
+    event loop); do not call it from inside an already running asyncio loop.
+    """
+
+    def __init__(
+        self,
+        lang: str = DEFAULT_LANG,
+        *,
+        threshold: int = DEFAULT_THRESHOLD,
+        temp_dir: Optional[Union[str, Path]] = None,
+    ) -> None:
+        self.lang = lang
+        self.threshold = threshold
+        self._temp_dir = Path(temp_dir) if temp_dir else Path(tempfile.mkdtemp(prefix="havvframe_ocr_"))
+        self._temp_dir.mkdir(parents=True, exist_ok=True)
+        self._temp_path = self._temp_dir / f"ocr_{id(self):x}.png"
+        self._engine = None
+        self._lock = threading.Lock()
+        self._counter = 0
+        self.last_error: Optional[str] = None
+
+    # ------------------------------------------------------------------ probing
+    @staticmethod
+    def available_languages() -> list[str]:
+        try:
+            from winrt.windows.media.ocr import OcrEngine
+
+            return [getattr(l, "language_tag", str(l)) for l in OcrEngine.available_recognizer_languages]
+        except Exception:  # noqa: BLE001 - WinRT not installed / not Windows
+            return []
+
+    @classmethod
+    def is_available(cls, lang: str = DEFAULT_LANG) -> bool:
+        langs = cls.available_languages()
+        base = lang.split("-")[0].lower()
+        return any(t.lower() == lang.lower() or t.lower().split("-")[0] == base for t in langs)
+
+    def _get_engine(self):
+        if self._engine is not None:
+            return self._engine
+        try:
+            from winrt.windows.globalization import Language
+            from winrt.windows.media.ocr import OcrEngine
+        except Exception as exc:  # noqa: BLE001
+            raise OcrError(f"WinRT OCR is not available: {type(exc).__name__}: {exc}") from exc
+        engine = None
+        # Try the exact locale first, then its base language ("ru").
+        candidates = [self.lang]
+        base = self.lang.split("-")[0]
+        if base.lower() != self.lang.lower():
+            candidates.append(base)
+        for tag in candidates:
+            try:
+                engine = OcrEngine.try_create_from_language(Language(tag))
+            except Exception:  # noqa: BLE001
+                engine = None
+            if engine is not None:
+                break
+        if engine is None:
+            try:
+                engine = OcrEngine.try_create_from_user_profile_languages()
+            except Exception:  # noqa: BLE001
+                engine = None
+        if engine is None:
+            raise OcrError(
+                f"Windows OCR engine is unavailable for {self.lang!r}; "
+                f"installed: {self.available_languages()}"
+            )
+        self._engine = engine
+        return engine
+
+    # ------------------------------------------------------------------ OCR
+    def recognize(
+        self,
+        image: Union[Image.Image, str, Path],
+        variant: str = "mask",
+        *,
+        threshold: Optional[int] = None,
+    ) -> OcrResult:
+        """Preprocess ``image`` (PIL image or path) and recognize it with WinRT."""
+        t0 = time.perf_counter()
+        if isinstance(image, (str, Path)):
+            img = Image.open(image)
+            img.load()
+        else:
+            img = image
+        proc = preprocess_card(
+            img,
+            variant,
+            threshold=self.threshold if threshold is None else int(threshold),
+        )
+        engine = self._get_engine()
+        with self._lock:
+            self._counter += 1
+            path = self._temp_path
+            # Overwrite one private file; WinRT reads it synchronously before returning.
+            proc.save(path, format="PNG")
+            lines = self._run(engine, path)
+        text = join_ocr_lines(lines)
+        return OcrResult(
+            text=text,
+            lines=lines,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            variant=variant,
+            language=self.lang,
+        )
+
+    def recognize_text(self, image: Union[Image.Image, str, Path], variant: str = "mask") -> str:
+        return self.recognize(image, variant).text
+
+    def _run(self, engine, path: Path) -> list[str]:
+        async def _go() -> list[str]:
+            from winrt.windows.graphics.imaging import BitmapDecoder
+            from winrt.windows.storage import FileAccessMode, StorageFile
+
+            file = await StorageFile.get_file_from_path_async(str(path))
+            stream = await file.open_async(FileAccessMode.READ)
+            decoder = await BitmapDecoder.create_async(stream)
+            bitmap = await decoder.get_software_bitmap_async()
+            result = await engine.recognize_async(bitmap)
+            out: list[str] = []
+            for line in result.lines:
+                txt = str(getattr(line, "text", "") or "")
+                if txt.strip():
+                    out.append(txt)
+            return out
+
+        try:
+            return asyncio.run(_go())
+        except OcrError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            raise OcrError(f"Windows OCR failed: {type(exc).__name__}: {exc}") from exc
+
+    def close(self) -> None:
+        try:
+            self._temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            self._engine = None
+        except Exception:  # noqa: BLE001
+            pass
+
+    def __enter__(self) -> "WindowsOcr":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()

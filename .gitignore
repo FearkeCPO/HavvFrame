@@ -1,0 +1,77 @@
+# ============================================================================
+# HavvFrame .gitignore
+#
+# PUBLIC repo = source + tests + sanitised fixtures + public docs/screenshots.
+# Everything private/local (raw inventory, unblurred screenshots, research,
+# dev reports, live logs, build outputs, venvs, secrets) stays out of git.
+# See docs/PUBLISHING.md for the full "what goes in / what stays out" table.
+# ============================================================================
+
+# --- Python / tooling -------------------------------------------------------
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+*.log
+logs/
+
+# --- Build output / release artefacts --------------------------------------
+build/
+build_*/
+dist/
+*.spec.bak
+installer/Output/
+*.exe
+*.msi
+*.zip
+*.7z
+
+# --- Private / local-only data (NEVER commit) ------------------------------
+# research/ holds the raw inventory, unblurred source screenshots, live logs,
+# MITM archive and PII scan lists. Its sanitised outputs are assets/fixtures/.
+research/
+# live captures, helper snapshots and other scratch data
+live/
+tests/_tmp/
+# Raw fixtures backup (originals of the sanitised assets/fixtures/*)
+research/archive/fixtures_raw/
+# Dev reports, internal screenshots, research notes and acceptance logs.
+# Public images live in docs/screenshots/; public docs are SAFETY/architecture/
+# ACCEPTANCE/PUBLISHING (docs/ACCEPTANCE.md is sanitised and tracked).
+docs/dev/
+docs/research/
+docs/NEXT.md
+
+# --- Secrets / machine-local files -----------------------------------------
+*.local.*
+*.local
+.env
+.env.*
+secrets/
+*.pem
+*.key
+*.pfx
+*.p12
+*.cer
+*.crt
+*.kdbx
+Thumbs.db
+desktop.ini
+.DS_Store
+.idea/
+.vscode/
+
+# --- Explicitly tracked (do not ignore) ------------------------------------
+# Sanitised test fixtures (built by scripts/sanitize_fixtures.py from the raw
+# archive) and the public README screenshots.
+!assets/fixtures/
+!assets/fixtures/**
+!docs/screenshots/
+!docs/screenshots/**

@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Required gate: deterministic tests that do not need the Windows OCR language pack,
+  # the private research/ folder, or a live game. Fixture + PII audit runs here too.
+  core-tests:
+    name: core + market tests (Windows, Python 3.11)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          architecture: x64
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      - name: Fixture & PII audit
+        shell: pwsh
+        run: |
+          python scripts/sanitize_fixtures.py --check
+          python scripts/check_release.py
+
+      - name: pytest (core + market)
+        shell: pwsh
+        run: python -m pytest tests/core tests/market -q
+
+  # Advisory: Windows OCR ru-RU, Qt offscreen HUD and app tests. Hosted runners do not
+  # guarantee the Russian OCR language pack (and research/ live logs are private, so
+  # those tests are skipped by design). Run the full suite locally for a release.
+  ui-tests:
+    name: vision + app tests (advisory, needs ru-RU Windows OCR)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          architecture: x64
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      - name: Try to install Russian OCR language (best effort)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          try { Install-Language -Language ru-RU -ErrorAction Stop } catch { Write-Warning "Install-Language: $($_.Exception.Message)" }
+          try { Add-WindowsCapability -Online -Name Language.OCR~~~ru-RU~0.0.1.0 -ErrorAction Stop } catch { Write-Warning "Add-WindowsCapability: $($_.Exception.Message)" }
+          try { Get-WindowsCapability -Online -Name Language.OCR* | Select-Object Name, State | Format-Table -AutoSize | Out-String | Write-Host } catch { Write-Warning $_ }
+
+      - name: pytest (vision + app)
+        shell: pwsh
+        run: python -m pytest tests/vision tests/app -q

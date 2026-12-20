@@ -1,0 +1,5 @@
+# Development / build / test dependencies.
+-r requirements.txt
+pytest
+pyinstaller
+psutil

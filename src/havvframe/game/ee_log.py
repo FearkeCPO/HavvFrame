@@ -1,0 +1,378 @@
+"""Tail Warframe's ``EE.log`` and turn relic-reward markers into events.
+
+The markers were verified against a live session (see
+``docs/research/relic-ocr-overlay.md`` §2.2–2.6 and appendix A):
+
+* ``open``  - ``OpenVoidProjectionRewardScreen*`` or ``Relic rewards initialized``
+* ``ready`` - ``ProjectionRewardChoice.lua: Got rewards`` (the OCR trigger)
+* ``close`` - ``Relic reward screen shut down`` / ``CloseVoidProjectionRewardScreen``
+  / ``EndOfMatch.lua: Initialize`` (fallback)
+* ``reset`` - ``MatchingService::EndSession`` (force back to idle)
+* ``relic_uid``    - ``ResourceLoader .../Projections/T2VoidProjection...``
+* ``local_reward`` - ``VoidProjections: local player gets reward <path>``
+* ``focus_lost`` / ``focus_gained`` - ``WM_ACTIVATEAPP 0`` / ``WM_ACTIVATEAPP 1``
+
+Deliberately ignored: ``ResourceLoader .../ProjectionRewardChoice.swf`` (preloaded
+long before the screen), every ``Relic timer closed`` / ``Countdown timer expired``
+line (they also occur before ``Got rewards`` on the host and at close time).
+
+The watcher is a polling tail (default every 100 ms) that starts at EOF, tolerates
+the optional ``!`` prefix (lines written while the game was unfocused), partial
+lines, log truncation and log rotation/recreation.  All marker logic lives in the
+pure function :func:`parse_ee_line` so it is trivial to test.
+"""
+from __future__ import annotations
+
+import os
+import re
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Iterable, Optional, Union
+
+__all__ = [
+    "EELogEvent",
+    "EELogWatcher",
+    "parse_ee_line",
+    "read_events",
+    "EVENT_KINDS",
+]
+
+EVENT_KINDS = (
+    "open",
+    "ready",
+    "close",
+    "end_of_match",
+    "reset",
+    "relic_uid",
+    "local_reward",
+    "focus_lost",
+    "focus_gained",
+)
+
+# Optional "!" right before the timestamp: lines logged while Warframe was unfocused.
+_TS_RE = re.compile(r"^!?(\d+(?:\.\d+)?)\s+\S+\s+\[\w+\]:\s+(.*)$")
+
+_MARK_OPEN = ("OpenVoidProjectionRewardScreen", "Relic rewards initialized")
+_MARK_READY = ("Got rewards",)
+_MARK_CLOSE = (
+    "Relic reward screen shut down",
+    "CloseVoidProjectionRewardScreen",
+)
+# "EndOfMatch.lua: Initialize" is emitted *after* the reward screen closes in normal
+# fissures, but during endless/Requiem fissures the game also fires it spuriously
+# mid-mission (observed 2026-12-20: Dakata Requiem, Orokin Defense wave spam).  It is
+# therefore a separate kind: the state machine treats it as a close fallback only
+# when a reward screen is actually READY, never while merely OPEN/IDLE.
+_MARK_EOM = ("EndOfMatch.lua: Initialize",)
+_MARK_RESET = ("MatchingService::EndSession",)
+
+_LOCAL_RE = re.compile(r"VoidProjections:\s+local player gets reward\s+(\S+)")
+# ResourceLoader / Resloader / "Resource load completed" all mention the path; only
+# the first ("ResourceLoader ... Found N items to load") is the load start, so we
+# emit relic_uid once per load instead of three times.
+_PROJECTION_RE = re.compile(r"/Lotus/Types/Game/Projections/([A-Za-z0-9_]+)")
+_ACTIVATE_RE = re.compile(r"\bWM_ACTIVATEAPP\s+(\d+)\b")
+
+
+@dataclass(frozen=True)
+class EELogEvent:
+    """One parsed marker from EE.log.
+
+    ``kind`` is one of :data:`EVENT_KINDS`.  ``text`` is the original log line
+    (without the trailing newline), ``uid`` is the extracted path for
+    ``relic_uid`` / ``local_reward`` and empty otherwise.
+    """
+
+    kind: str
+    text: str = ""
+    uid: str = ""
+
+
+def parse_ee_line(line: str) -> Optional[EELogEvent]:
+    """Return the event for one raw log line, or ``None`` if it is not a marker."""
+    raw = line.rstrip("\r\n")
+    if not raw:
+        return None
+    m = _TS_RE.match(raw)
+    body = m.group(2) if m else raw
+
+    # --- local player reward (needs the path) --------------------------------
+    lm = _LOCAL_RE.search(body)
+    if lm:
+        return EELogEvent("local_reward", raw, lm.group(1))
+
+    # --- relic preload (pool candidates) -------------------------------------
+    if "ResourceLoader" in body:
+        pm = _PROJECTION_RE.search(body)
+        if pm:
+            return EELogEvent("relic_uid", raw, pm.group(0))
+
+    # --- alt-tab / focus ------------------------------------------------------
+    am = _ACTIVATE_RE.search(body)
+    if am:
+        return EELogEvent("focus_gained" if am.group(1) != "0" else "focus_lost", raw)
+
+    # --- close / reset (checked before open: "CloseVoid..." contains "Void...") --
+    for needle in _MARK_CLOSE:
+        if needle in body:
+            return EELogEvent("close", raw)
+    for needle in _MARK_RESET:
+        if needle in body:
+            return EELogEvent("reset", raw)
+    for needle in _MARK_EOM:
+        if needle in body:
+            return EELogEvent("end_of_match", raw)
+
+    # --- open / ready ---------------------------------------------------------
+    for needle in _MARK_OPEN:
+        if needle in body:
+            return EELogEvent("open", raw)
+    for needle in _MARK_READY:
+        if needle in body:
+            return EELogEvent("ready", raw)
+    return None
+
+
+def _read_events_from_lines(lines: Iterable[str]) -> list[EELogEvent]:
+    out: list[EELogEvent] = []
+    for line in lines:
+        ev = parse_ee_line(line)
+        if ev is not None:
+            out.append(ev)
+    return out
+
+
+def read_events(path: Union[str, Path], *, start_at_end: bool = False) -> list[EELogEvent]:
+    """Synchronously parse markers from a log file (no polling / no thread)."""
+    p = Path(path)
+    watcher = EELogWatcher(p, lambda _ev: None, start_at_end=start_at_end)
+    events: list[EELogEvent] = []
+    while True:
+        batch = watcher.poll_once()
+        if not batch:
+            break
+        events.extend(batch)
+    return events
+
+
+class EELogWatcher:
+    """Polling tail of EE.log with EOF, partial-line, truncation and rotation support.
+
+    Usage::
+
+        watcher = EELogWatcher(path, on_event)   # starts at EOF by default
+        watcher.start()                          # background daemon thread
+        ...
+        watcher.stop()
+
+    For tests and single-threaded callers, :meth:`poll_once` can be called directly;
+    it returns the events emitted during this poll (and also passes them to
+    ``on_event``).
+    """
+
+    def __init__(
+        self,
+        path: Union[str, Path],
+        on_event: Callable[[EELogEvent], None],
+        start_at_end: bool = True,
+        *,
+        poll_interval: float = 0.1,
+        encoding: str = "utf-8",
+        errors: str = "replace",
+        max_chunk_bytes: int = 4 * 1024 * 1024,
+        max_line_bytes: int = 1024 * 1024,
+    ) -> None:
+        self.path = Path(path)
+        self.on_event = on_event
+        self.start_at_end = start_at_end
+        self.poll_interval = poll_interval
+        self.encoding = encoding
+        self.errors = errors
+        self.max_chunk_bytes = max_chunk_bytes
+        self.max_line_bytes = max_line_bytes
+
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._initialized = False
+        self._offset = 0
+        self._identity: Optional[tuple[int, int]] = None
+        self._partial = b""
+        self._skip_partial = False
+        self._had_file = False
+        self._missing = False
+        self.last_error: Optional[str] = None
+
+    # ------------------------------------------------------------------ state
+    @property
+    def offset(self) -> int:
+        return self._offset
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def _stat(self) -> Optional[os.stat_result]:
+        try:
+            return os.stat(self.path)
+        except OSError:
+            return None
+
+    @staticmethod
+    def _ident(st: os.stat_result) -> tuple[int, int]:
+        return (int(getattr(st, "st_dev", 0) or 0), int(getattr(st, "st_ino", 0) or 0))
+
+    def _ensure_initialized(self) -> None:
+        if self._initialized:
+            return
+        self._initialized = True
+        st = self._stat()
+        if st is None:
+            # Log does not exist yet: when it appears later, read it from the start.
+            self._offset = 0
+            self._identity = None
+            self._had_file = False
+            return
+        self._identity = self._ident(st)
+        self._had_file = True
+        if self.start_at_end:
+            self._offset = st.st_size
+            # If the file ends mid-line, skip the remainder of that pre-existing line.
+            self._skip_partial = self._ends_mid_line(st.st_size)
+        else:
+            self._offset = 0
+
+    def _ends_mid_line(self, size: int) -> bool:
+        if size <= 0:
+            return False
+        try:
+            with open(self.path, "rb") as fh:
+                fh.seek(size - 1)
+                return fh.read(1) != b"\n"
+        except OSError:
+            return False
+
+    # ------------------------------------------------------------------ poll
+    def poll_once(self) -> list[EELogEvent]:
+        """Read new bytes, emit events, return them (thread-safe)."""
+        with self._lock:
+            self._ensure_initialized()
+            events: list[EELogEvent] = []
+            st = self._stat()
+            if st is None:
+                if self._had_file and not self._missing:
+                    # The log vanished (game exit / cleanup). Keep the offset state
+                    # but remember; when it comes back we restart from the top.
+                    self._missing = True
+                return events
+
+            ident = self._ident(st)
+            rotated = False
+            if self._had_file and (
+                self._missing or ident != self._identity or st.st_size < self._offset
+            ):
+                rotated = True
+            if rotated:
+                # New session / truncated file: restart from byte 0 and tell the
+                # state machine to drop whatever screen it was tracking.
+                self._offset = 0
+                self._partial = b""
+                self._skip_partial = False
+                self._identity = ident
+                self._missing = False
+                events.append(EELogEvent("reset", "EE.log rotated or truncated"))
+                self._emit(events[-1])
+                if st.st_size == 0:
+                    return events
+            elif not self._had_file:
+                # Log appeared after the watcher was created: read the new session.
+                self._had_file = True
+                self._identity = ident
+
+            data = self._read_new(st.st_size)
+            if data:
+                events.extend(self._feed(data))
+            return events
+
+    def _read_new(self, size: int) -> bytes:
+        if size <= self._offset:
+            return b""
+        try:
+            with open(self.path, "rb") as fh:
+                fh.seek(self._offset)
+                data = fh.read(min(self.max_chunk_bytes, size - self._offset))
+        except OSError as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            return b""
+        if not data:
+            return b""
+        self._offset += len(data)
+        if self._skip_partial:
+            nl = data.find(b"\n")
+            if nl < 0:
+                return b""
+            data = data[nl + 1:]
+            self._skip_partial = False
+        return data
+
+    def _feed(self, data: bytes) -> list[EELogEvent]:
+        buf = self._partial + data
+        parts = buf.split(b"\n")
+        complete = parts[:-1]
+        tail = parts[-1]
+        if len(tail) > self.max_line_bytes:
+            # Pathological line without newline: flush it rather than grow forever.
+            complete.append(tail)
+            tail = b""
+        self._partial = tail
+        out: list[EELogEvent] = []
+        for raw in complete:
+            text = raw.decode(self.encoding, self.errors).lstrip("\ufeff").rstrip("\r")
+            ev = parse_ee_line(text)
+            if ev is not None:
+                out.append(ev)
+        for ev in out:
+            self._emit(ev)
+        return out
+
+    def _emit(self, ev: EELogEvent) -> None:
+        try:
+            self.on_event(ev)
+        except Exception as exc:  # noqa: BLE001 - a bad callback must not kill the tail
+            self.last_error = f"on_event failed: {type(exc).__name__}: {exc}"
+
+    # ------------------------------------------------------------------ thread
+    def start(self) -> "EELogWatcher":
+        """Start the background polling thread (idempotent)."""
+        if self.is_running:
+            return self
+        self._stop.clear()
+        # Position the cursor synchronously so start() is deterministic.
+        with self._lock:
+            self._ensure_initialized()
+        self._thread = threading.Thread(target=self._run, name="EELogWatcher", daemon=True)
+        self._thread.start()
+        return self
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.poll_once()
+            except Exception as exc:  # noqa: BLE001 - keep watching no matter what
+                self.last_error = f"poll failed: {type(exc).__name__}: {exc}"
+            self._stop.wait(self.poll_interval)
+
+    def stop(self, timeout: float = 2.0) -> None:
+        self._stop.set()
+        t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
+        self._thread = None
+
+    def __enter__(self) -> "EELogWatcher":
+        return self.start()
+
+    def __exit__(self, *exc: object) -> None:
+        self.stop()

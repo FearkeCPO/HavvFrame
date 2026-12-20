@@ -1,0 +1,895 @@
+"""HavvFrame application controller.
+
+Wires the safe-by-design pieces together:
+
+* ``AlecaFrameWatcher`` (local cache, passive read) -> ``InventoryService`` -> marks;
+* ``EELogWatcher`` -> ``RewardStateMachine`` -> ``RewardRecognizer`` (screen + OCR) ->
+  ``MarketClient`` (public API, cheapest online price) -> ``HudOverlay``.
+
+It never intercepts network traffic, never touches game memory and never modifies
+game files (see ``docs/SAFETY.md``).
+"""
+from __future__ import annotations
+
+import logging
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+from PySide6.QtCore import QObject, QTimer, Signal
+
+from . import __version__, launcher
+from .core import paths, selfcheck
+from .core.catalog import Catalog
+from .core.config import AppConfig, clamp_hud_offset, load_config, save_config
+from .core.db import Database
+from .core.matching import RewardMatcher
+from .core.models import InventorySnapshot, RewardCard
+from .game.ee_log import EELogEvent, EELogWatcher
+from .game.debug_output import DebugOutputWatcher, event_timestamp
+from .game.state_machine import READY, RewardStateMachine
+from .inventory.alecaframe import AlecaFrameWatcher, read_alecaframe
+from .inventory.service import InventoryService
+from .market.client import MarketClient
+from .overlay.hud import HudOverlay
+from .vision.reward_parser import RewardRecognizer
+
+log = logging.getLogger("havvframe.app")
+
+DEMO_IMAGE_NAME = "reward_user_0324.png"
+
+
+class HavvFrameApp(QObject):
+    """Long-lived controller; lives on the Qt main thread."""
+
+    status_changed = Signal()
+    notice = Signal(str)
+    error = Signal(str)
+    inventory_changed = Signal(object)
+    #: Emitted on the Qt main thread when a background readiness check finishes.
+    selfcheck_done = Signal(object)
+
+    # Internal signals used to hop from worker threads to the Qt main thread.
+    _ee_event = Signal(object)
+    _dbg_event = Signal(object)
+    _aleca_payload = Signal(object)
+    _aleca_error = Signal(object)
+    _import_payload = Signal(object)
+    _ocr_done = Signal(int, object)
+    _ocr_failed = Signal(int, str)
+    _quote_ready = Signal(int, int, object)
+    _quote_failed = Signal(int, int, str)
+    _selfcheck_done = Signal(int, object)
+
+    def __init__(
+        self,
+        config: Optional[AppConfig] = None,
+        *,
+        create_overlay: bool = True,
+        parent: Optional[QObject] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.config = config if config is not None else load_config()
+        self._shutdown = False
+
+        self.db = Database()
+        self.catalog = Catalog(self.db)
+        self.matcher = RewardMatcher(self.catalog)
+        self.inventory = InventoryService(self.db, self.catalog)
+        self.snapshot: InventorySnapshot = self.inventory.load_snapshot()
+        self.market = MarketClient(
+            self.db,
+            self.catalog,
+            crossplay=bool(self.config.crossplay),
+            ttl=float(self.config.market_ttl_seconds or 45),
+            timeout=8.0,
+            max_retries=1,
+        )
+
+        self._recognizer: Optional[RewardRecognizer] = None
+        self._recognizer_lock = threading.Lock()
+        # The reward cards animate in for a fraction of a second after "Got rewards";
+        # OCR taken immediately can read garbage (observed live 2026-12-20: cards 2/4
+        # matched to the wrong item because the labels were still animating).
+        self.ocr_initial_delay = 0.6
+        self.ocr_retry_delay = 0.5
+        self.ocr_max_attempts = 3
+        self._overlay: Optional[HudOverlay] = None
+        self._overlay_offset_kwargs = False
+        if create_overlay:
+            self._overlay = self._build_overlay()
+        self._cards: list[RewardCard] = []
+        self._session = 0
+        self._demo_active = False
+        self._demo_timer: Optional[QTimer] = None
+        self._selfcheck_token = 0
+
+        self._ee_watcher: Optional[EELogWatcher] = None
+        self._dbwin: Optional[DebugOutputWatcher] = None
+        self._dbwin_last_ts: float = 0.0
+        self._aleca_watcher: Optional[AlecaFrameWatcher] = None
+        self._ee_log_file = (
+            Path(self.config.ee_log_path) if self.config.ee_log_path else paths.ee_log_path()
+        )
+        self._aleca_file = paths.alecaframe_data_path()
+
+        self._tick_timer = QTimer(self)
+        self._tick_timer.setInterval(200)
+        self._tick_timer.timeout.connect(self._on_tick)
+
+        self.state_machine = RewardStateMachine(
+            on_ready=self._on_screen_ready,
+            on_show=self._on_show,
+            on_hide=self._on_hide,
+            on_close=self._on_close,
+        )
+
+        self._ee_event.connect(self._handle_ee_event)
+        self._dbg_event.connect(self._handle_dbg_event)
+        self._aleca_payload.connect(self._handle_aleca_payload)
+        self._aleca_error.connect(self._handle_aleca_error)
+        self._import_payload.connect(self._handle_import_payload)
+        self._ocr_done.connect(self._handle_ocr_done)
+        self._ocr_failed.connect(self._handle_ocr_failed)
+        self._quote_ready.connect(self._handle_quote_ready)
+        self._quote_failed.connect(self._handle_quote_failed)
+        self._selfcheck_done.connect(self._handle_selfcheck_done)
+
+    # ------------------------------------------------------------------ lifecycle
+    def start(self) -> None:
+        """Start watchers and timers (call after the QApplication exists)."""
+        self._tick_timer.start()
+        if self.config.overlay_enabled:
+            self._start_ee_watcher()
+        if self.config.inventory_source in ("auto", "alecaframe"):
+            self._start_aleca_watcher()
+        self.status_changed.emit()
+
+    def shutdown(self) -> None:
+        if self._shutdown:
+            return
+        self._shutdown = True
+        self._selfcheck_token += 1
+        self._tick_timer.stop()
+        if self._demo_timer is not None:
+            self._demo_timer.stop()
+            self._demo_timer = None
+        self.stop_ee_watcher()
+        watcher = self._aleca_watcher
+        self._aleca_watcher = None
+        if watcher is not None:
+            try:
+                watcher.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self.market.close()
+        except Exception:  # noqa: BLE001
+            pass
+        if self._overlay is not None:
+            try:
+                self._overlay.close()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self.db.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _start_ee_watcher(self) -> None:
+        if self._ee_watcher is not None:
+            return
+        self._ee_watcher = EELogWatcher(
+            self._ee_log_file, self._on_ee_event_thread, start_at_end=True
+        )
+        self._ee_watcher.start()
+        log.info("EE.log watcher started (%s)", self._ee_log_file)
+        # DBWIN (OutputDebugString) delivers the same lines without the EE.log
+        # flush delay (observed 0.3-15 s).  Best-effort; the file watcher remains
+        # the fallback and covers events before DBWIN started.
+        if self._dbwin is None:
+            try:
+                dbwin = DebugOutputWatcher(self._on_dbg_event_thread)
+                if dbwin.start():
+                    self._dbwin = dbwin
+                    log.info("DBWIN listener started (zero-delay EE.log lines)")
+                else:
+                    log.info("DBWIN listener unavailable (%s); using EE.log file only", dbwin.last_error)
+            except Exception:  # noqa: BLE001
+                log.warning("DBWIN listener failed to start", exc_info=True)
+
+    # ------------------------------------------------------------------ overlay
+    def _build_overlay(self) -> HudOverlay:
+        """Create the HUD, forwarding the configured offset when supported.
+
+        ``offset_x``/``offset_y`` (reference px 2560×1440) are provided by the
+        v0.1.1 compatibility layer.  If this build's ``HudOverlay`` does not
+        accept them yet, fall back to the default placement instead of crashing.
+        """
+        kwargs: dict[str, Any] = {"catalog": self.catalog, "foreground_watch": True}
+        off_x = clamp_hud_offset(self.config.hud_offset_x)
+        off_y = clamp_hud_offset(self.config.hud_offset_y)
+        try:
+            overlay = HudOverlay(offset_x=off_x, offset_y=off_y, **kwargs)
+            self._overlay_offset_kwargs = True
+            return overlay
+        except TypeError as exc:
+            text = str(exc)
+            if "offset_x" not in text and "offset_y" not in text:
+                raise
+            log.info("HudOverlay does not accept offsets yet; using default placement")
+            self._overlay_offset_kwargs = False
+            return HudOverlay(**kwargs)
+
+    def _apply_hud_offset(self) -> None:
+        """Push the current HUD offset to the live overlay without a restart."""
+        overlay = self._overlay
+        if overlay is None:
+            return
+        off_x = int(self.config.hud_offset_x)
+        off_y = int(self.config.hud_offset_y)
+        # Preferred: a public setter from the overlay API.
+        for name in ("set_offset", "set_hud_offset", "set_offsets"):
+            setter = getattr(overlay, name, None)
+            if callable(setter):
+                try:
+                    setter(off_x, off_y)
+                    return
+                except Exception:  # noqa: BLE001
+                    log.debug("overlay.%s failed", name, exc_info=True)
+        # Next best: plain public/private attributes.
+        changed = False
+        for attr, value in (
+            ("_offset_x", off_x),
+            ("_offset_y", off_y),
+            ("offset_x", off_x),
+            ("offset_y", off_y),
+        ):
+            if hasattr(overlay, attr):
+                try:
+                    setattr(overlay, attr, value)
+                    changed = True
+                except Exception:  # noqa: BLE001
+                    pass
+        if changed:
+            try:
+                overlay.update()
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        if self._overlay_offset_kwargs:
+            # Constructor-only support: rebuild the overlay with new offsets.
+            self._recreate_overlay()
+
+    def _recreate_overlay(self) -> None:
+        old = self._overlay
+        if old is None:
+            return
+        try:
+            was_visible = bool(old.is_visible)
+        except Exception:  # noqa: BLE001
+            was_visible = False
+        try:
+            new = self._build_overlay()
+        except Exception:  # noqa: BLE001
+            log.warning("could not rebuild the HUD overlay for the new offset", exc_info=True)
+            return
+        self._overlay = new
+        if self._cards:
+            try:
+                new.set_cards(self._cards)
+                if not was_visible:
+                    new.hide_overlay()
+            except Exception:  # noqa: BLE001
+                log.debug("could not restore HUD cards on the new overlay", exc_info=True)
+        try:
+            old.close()
+            old.deleteLater()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def stop_ee_watcher(self) -> None:
+        watcher = self._ee_watcher
+        self._ee_watcher = None
+        dbwin = self._dbwin
+        self._dbwin = None
+        self._dbwin_last_ts = 0.0
+        if dbwin is not None:
+            try:
+                dbwin.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        if watcher is not None:
+            try:
+                watcher.stop()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _start_aleca_watcher(self) -> None:
+        if self._aleca_watcher is not None:
+            return
+        self._aleca_watcher = AlecaFrameWatcher(
+            self._aleca_file,
+            self._on_aleca_payload_thread,
+            poll_interval=1.0,
+            on_error=self._on_aleca_error_thread,
+        )
+        self._aleca_watcher.start()
+        log.info("AlecaFrame watcher started (%s)", self._aleca_file)
+
+    # ------------------------------------------------------------------ thread hops
+    def _on_ee_event_thread(self, ev: EELogEvent) -> None:
+        self._ee_event.emit(ev)
+
+    def _on_dbg_event_thread(self, ev: EELogEvent) -> None:
+        self._dbg_event.emit(ev)
+
+    def _on_aleca_payload_thread(self, payload: dict) -> None:
+        self._aleca_payload.emit(payload)
+
+    def _on_aleca_error_thread(self, exc: Exception) -> None:
+        self._aleca_error.emit(exc)
+
+    def _get_recognizer(self) -> RewardRecognizer:
+        with self._recognizer_lock:
+            if self._recognizer is None:
+                self._recognizer = RewardRecognizer(self.catalog, self.matcher)
+            return self._recognizer
+
+    # ------------------------------------------------------------------ EE.log / screen
+    def _handle_ee_event(self, ev: EELogEvent) -> None:
+        if self._shutdown or ev is None:
+            return
+        # If DBWIN already delivered this line (or anything newer), the delayed
+        # EE.log file copy is a duplicate - skip it to avoid ghost screens.
+        ts = event_timestamp(ev.text)
+        if ts is not None and ts <= self._dbwin_last_ts:
+            return
+        if self._demo_active and ev.kind in ("open", "ready", "close", "reset"):
+            self._end_demo()
+        self.state_machine.handle_event(ev)
+        if ev.kind in ("relic_uid", "open"):
+            self._prefetch_current_pool()
+        self.status_changed.emit()
+
+    def _handle_dbg_event(self, ev: EELogEvent) -> None:
+        if self._shutdown or ev is None:
+            return
+        ts = event_timestamp(ev.text)
+        if ts is not None and ts <= self._dbwin_last_ts:
+            return  # duplicate / older than what DBWIN already delivered
+        self._handle_ee_event(ev)
+        if ts is not None and ts > self._dbwin_last_ts:
+            self._dbwin_last_ts = ts
+
+    def _prefetch_current_pool(self) -> None:
+        uids = list(self.state_machine.relic_uids)
+        if not uids:
+            return
+        try:
+            pool = self.catalog.reward_pool(uids)
+        except Exception:  # noqa: BLE001
+            return
+        if pool:
+            try:
+                self.market.prefetch(pool)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _on_screen_ready(self, pool: list[str], local: Optional[str]) -> None:
+        """State machine callback: the reward screen is fully populated."""
+        if self._shutdown or self._overlay is None:
+            return
+        if self._demo_active:
+            self._end_demo()
+        self._session += 1
+        token = self._session
+        self._cards = []
+        pool_items: Optional[list[dict[str, Any]]] = None
+        if pool:
+            try:
+                pool_items = self.catalog.reward_pool(pool)
+            except Exception:  # noqa: BLE001
+                pool_items = None
+        if pool_items:
+            try:
+                self.market.prefetch(pool_items)
+            except Exception:  # noqa: BLE001
+                pass
+
+        def work() -> None:
+            try:
+                time.sleep(self.ocr_initial_delay)
+                best_cards: Optional[list[RewardCard]] = None
+                best_key: tuple[int, float] = (-1, -1.0)
+                attempts = max(1, int(self.ocr_max_attempts))
+                for attempt in range(attempts):
+                    if self._session != token:
+                        return  # screen closed / new screen / demo ended
+                    cards = self._get_recognizer().recognize(pool=pool_items, local_item=local)
+                    # v0.1.1: the recognizer returns 1–4 cards (solo / 2 / 3 / 4 players).
+                    total = len(cards)
+                    ok = sum(1 for c in cards if c.status == "ok")
+                    score = sum(float(c.score or 0.0) for c in cards)
+                    key = (ok, score)
+                    log.info(
+                        "OCR attempt %d/%d: %d/%d ok, score=%.1f",
+                        attempt + 1,
+                        attempts,
+                        ok,
+                        total,
+                        score,
+                    )
+                    if key > best_key:
+                        best_key = key
+                        best_cards = cards
+                    if total == 0 or ok >= total:
+                        break
+                    if attempt < attempts - 1:
+                        time.sleep(self.ocr_retry_delay)
+                if best_cards is not None and self._session == token:
+                    self._ocr_done.emit(token, best_cards)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("OCR failed: %s: %s", type(exc).__name__, exc)
+                self._ocr_failed.emit(token, f"{type(exc).__name__}: {exc}")
+
+        threading.Thread(target=work, name="havvframe-ocr", daemon=True).start()
+        log.info("reward screen ready: pool=%d local=%s", len(pool_items or []), bool(local))
+
+    def _on_show(self) -> None:
+        if self._overlay is not None and self._cards:
+            self._overlay.show_overlay()
+
+    def _on_hide(self) -> None:
+        if self._overlay is not None:
+            self._overlay.hide_overlay()
+
+    def _on_close(self) -> None:
+        self._session += 1
+        self._cards = []
+        if self._overlay is not None:
+            self._overlay.clear()
+
+    def _on_tick(self) -> None:
+        if self._shutdown:
+            return
+        try:
+            self.state_machine.tick()
+        except Exception:  # noqa: BLE001
+            log.exception("state machine tick failed")
+
+    def _enrich_card(self, card: RewardCard) -> None:
+        if card.item_id:
+            try:
+                card.marks = self.inventory.marks_for_item(card.item_id)
+            except Exception:  # noqa: BLE001
+                log.debug("marks failed for card %s", card.index)
+            if card.quote is None:
+                try:
+                    quote = self.market.cached_quote(card.item_id)
+                except Exception:  # noqa: BLE001
+                    quote = None
+                if quote is not None:
+                    card.quote = quote
+
+    def _sync_overlay(self) -> None:
+        """Push ``self._cards`` to the overlay while respecting focus/visibility."""
+        if self._overlay is None or not self._cards:
+            return
+        self._overlay.set_cards(self._cards)
+        if not self._demo_active and not self.state_machine.visible:
+            self._overlay.hide_overlay()
+
+    def _handle_ocr_done(self, token: int, cards: object) -> None:
+        if self._shutdown or token != self._session:
+            return
+        if not self._demo_active and not self.state_machine.is_ready:
+            return
+        out = list(cards)  # type: ignore[arg-type]
+        log.info(
+            "OCR result: " + ", ".join(f"{c.index}={c.status}:{c.ru_name or '?'}" for c in out)
+        )
+        for card in out:
+            self._enrich_card(card)
+        self._cards = out
+        self._sync_overlay()
+        for card in out:
+            if not (card.item_id and card.slug):
+                continue
+            cached = self.market.cached_quote(card.item_id)
+            if cached is not None and not cached.stale:
+                continue
+            threading.Thread(
+                target=self._fetch_quote,
+                args=(token, int(card.index), str(card.item_id)),
+                name=f"havvframe-quote-{card.index}",
+                daemon=True,
+            ).start()
+        self.status_changed.emit()
+
+    def _handle_ocr_failed(self, token: int, message: str) -> None:
+        if self._shutdown or token != self._session:
+            return
+        if not self._demo_active and not self.state_machine.is_ready:
+            return
+        self._cards = [RewardCard(index=i, status="unknown") for i in range(4)]
+        self._sync_overlay()
+        self.error.emit(f"Не удалось распознать награды: {message}")
+
+    def _fetch_quote(self, token: int, index: int, item_id: str) -> None:
+        try:
+            quote = self.market.get_quote({"id": item_id})
+            self._quote_ready.emit(token, int(index), quote)
+        except Exception as exc:  # noqa: BLE001
+            self._quote_failed.emit(token, int(index), f"{type(exc).__name__}: {exc}")
+
+    def _handle_quote_ready(self, token: int, index: int, quote: object) -> None:
+        if self._shutdown or token != self._session:
+            return
+        if not self._demo_active and not self.state_machine.is_ready:
+            return
+        for card in self._cards:
+            if int(card.index) == int(index):
+                card.quote = quote  # type: ignore[assignment]
+                break
+        self._sync_overlay()
+
+    def _handle_quote_failed(self, token: int, index: int, message: str) -> None:
+        if self._shutdown or token != self._session:
+            return
+        log.info("quote failed for card %s: %s", index, message)
+
+    # ------------------------------------------------------------------ inventory
+    def _handle_aleca_payload(self, payload: object) -> None:
+        self._apply_inventory(payload, "alecaframe")
+
+    def _handle_import_payload(self, payload: object) -> None:
+        self._apply_inventory(payload, "import")
+
+    def _handle_aleca_error(self, exc: object) -> None:
+        if self._shutdown:
+            return
+        log.info("AlecaFrame cache not updated (%s)", type(exc).__name__)
+        self.status_changed.emit()
+
+    def _apply_inventory(self, payload: Any, source: str) -> None:
+        if self._shutdown:
+            return
+        try:
+            snapshot = self.inventory.apply_raw_payload(payload, source)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("inventory payload rejected (%s): %s", type(exc).__name__, exc)
+            self.error.emit(f"Инвентарь не обновлён: {exc}")
+            return
+        self.snapshot = snapshot
+        self._refresh_cards_marks()
+        self.inventory_changed.emit(snapshot)
+        self.status_changed.emit()
+        self.notice.emit("Инвентарь обновлён")
+
+    def _refresh_cards_marks(self) -> None:
+        if not self._cards:
+            return
+        for card in self._cards:
+            if card.item_id:
+                try:
+                    card.marks = self.inventory.marks_for_item(card.item_id)
+                except Exception:  # noqa: BLE001
+                    pass
+        if self._demo_active or self.state_machine.is_ready:
+            self._sync_overlay()
+
+    def refresh_inventory(self) -> None:
+        """Force a re-read of the AlecaFrame cache (user button)."""
+
+        def work() -> None:
+            try:
+                payload = read_alecaframe(self._aleca_file)
+                self._aleca_payload.emit(payload)
+            except Exception as exc:  # noqa: BLE001
+                self._aleca_error.emit(exc)
+                self.error.emit(
+                    "Не удалось прочитать кэш AlecaFrame — проверь, что AlecaFrame установлен и запущен"
+                )
+
+        threading.Thread(target=work, name="havvframe-inventory-refresh", daemon=True).start()
+
+    def import_inventory_file(self, path: str | Path) -> None:
+        """Manual JSON import (raw inventory JSON or AlecaFrame envelope)."""
+        try:
+            raw = Path(path).read_bytes()
+        except OSError as exc:
+            self.error.emit(f"Не удалось прочитать файл: {exc}")
+            return
+        self._import_payload.emit(raw)
+
+    # ------------------------------------------------------------------ demo
+    def run_demo(self, seconds: float = 15.0, image: Optional[str | Path] = None) -> None:
+        """Show the HUD for a fixture screenshot (no game, no EE.log)."""
+        if self._overlay is None:
+            self.error.emit("Оверлей недоступен")
+            return
+        img = Path(image) if image is not None else paths.fixtures_dir() / DEMO_IMAGE_NAME
+        if not img.is_file():
+            self.error.emit(f"Демо-картинка не найдена: {img}")
+            return
+        self._end_demo()
+        self._session += 1
+        token = self._session
+        self._demo_active = True
+        self._cards = []
+
+        def work() -> None:
+            try:
+                cards = self._get_recognizer().recognize(image=img)
+                self._ocr_done.emit(token, cards)
+            except Exception as exc:  # noqa: BLE001
+                self._ocr_failed.emit(token, f"{type(exc).__name__}: {exc}")
+
+        threading.Thread(target=work, name="havvframe-demo-ocr", daemon=True).start()
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(self._end_demo)
+        timer.start(int(max(1.0, float(seconds)) * 1000))
+        self._demo_timer = timer
+        self.notice.emit("Демо HUD: распознаю скриншот и запрашиваю цены…")
+        self.status_changed.emit()
+
+    def _end_demo(self) -> None:
+        if self._demo_timer is not None:
+            self._demo_timer.stop()
+            self._demo_timer = None
+        if not self._demo_active:
+            return
+        self._demo_active = False
+        self._session += 1
+        self._cards = []
+        if self._overlay is not None:
+            self._overlay.clear()
+        self.status_changed.emit()
+
+    # ------------------------------------------------------------------ settings / actions
+    def set_crossplay(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if self.config.crossplay == enabled:
+            return
+        self.config.crossplay = enabled
+        self.market.set_crossplay(enabled)
+        self._persist_config()
+        self.notice.emit("Crossplay: " + ("вкл" if enabled else "выкл"))
+        self.status_changed.emit()
+
+    def set_overlay_enabled(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if self.config.overlay_enabled == enabled:
+            return
+        self.config.overlay_enabled = enabled
+        self._persist_config()
+        if enabled:
+            self._start_ee_watcher()
+        else:
+            self.stop_ee_watcher()
+            self.state_machine.reset()
+            if self._overlay is not None:
+                self._overlay.clear()
+        self.notice.emit("Оверлей реликвий: " + ("вкл" if enabled else "выкл"))
+        self.status_changed.emit()
+
+    def _persist_config(self) -> None:
+        try:
+            save_config(self.config)
+        except Exception:  # noqa: BLE001
+            log.warning("could not save config")
+
+    # ------------------------------------------------------------------ v0.1.1 settings
+    def set_game_dir(self, path: str) -> None:
+        """Persist the Warframe install folder (``""`` = auto-detect)."""
+        clean = str(path or "").strip()
+        if clean == self.config.game_dir:
+            return
+        self.config.game_dir = clean
+        self._persist_config()
+        if clean:
+            self.notice.emit("Папка Warframe сохранена")
+        else:
+            self.notice.emit("Папка Warframe: автоопределение")
+        self.status_changed.emit()
+
+    def autodetect_game_dir(self) -> Optional[str]:
+        """Auto-detect Warframe and store it as the configured folder.
+
+        Returns the detected folder, or ``None`` when the game was not found.
+        """
+        try:
+            info = launcher.find_warframe(self.config.game_dir or None)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("game auto-detect failed: %s", type(exc).__name__)
+            info = {}
+        if info.get("found") and info.get("game_dir"):
+            found = str(info["game_dir"])
+            self.set_game_dir(found)
+            self.notice.emit("Warframe найдена автоматически")
+            return found
+        self.error.emit(
+            "Warframe не найдена автоматически — укажи папку с Warframe.x64.exe вручную"
+        )
+        return None
+
+    def set_hud_offset(self, x: Optional[int] = None, y: Optional[int] = None) -> None:
+        """Change the HUD plate offset (reference px 2560×1440) and persist it."""
+        new_x = clamp_hud_offset(
+            self.config.hud_offset_x if x is None else x, self.config.hud_offset_x
+        )
+        new_y = clamp_hud_offset(
+            self.config.hud_offset_y if y is None else y, self.config.hud_offset_y
+        )
+        if new_x == self.config.hud_offset_x and new_y == self.config.hud_offset_y:
+            return
+        self.config.hud_offset_x = new_x
+        self.config.hud_offset_y = new_y
+        self._persist_config()
+        self._apply_hud_offset()
+        self.notice.emit(f"HUD-сдвиг: X={new_x}, Y={new_y} (эталонные px 2560×1440)")
+        self.status_changed.emit()
+
+    def open_logs_dir(self) -> bool:
+        """Open ``%LOCALAPPDATA%\\HavvFrame\\logs`` in the file manager."""
+        try:
+            directory = paths.logs_dir()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("logs dir unavailable (%s)", type(exc).__name__)
+            self.error.emit("Не удалось открыть папку логов: она недоступна")
+            return False
+        try:
+            if sys.platform == "win32" and hasattr(os, "startfile"):
+                os.startfile(str(directory))  # type: ignore[attr-defined]
+            else:
+                from PySide6.QtCore import QUrl
+                from PySide6.QtGui import QDesktopServices
+
+                if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory))):
+                    raise OSError("openUrl failed")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not open logs dir (%s)", type(exc).__name__)
+            self.error.emit(
+                "Не удалось открыть папку логов — открой её вручную: "
+                "%LOCALAPPDATA%\\HavvFrame\\logs"
+            )
+            return False
+        self.notice.emit("Открыта папка логов")
+        return True
+
+    # ------------------------------------------------------------------ selfcheck
+    def _primary_screen_size(self) -> Optional[tuple[int, int]]:
+        """Primary screen size in physical pixels (Qt main thread only).
+
+        ``QScreen.geometry()`` is in device-independent pixels when Windows
+        display scaling is not 100%; the reward geometry (and ``mss`` captures)
+        is in physical pixels, so multiply by the device pixel ratio.
+        """
+        try:
+            from PySide6.QtGui import QGuiApplication
+
+            screen = QGuiApplication.primaryScreen()
+            if screen is not None:
+                geo = screen.geometry()
+                try:
+                    dpr = float(screen.devicePixelRatio() or 1.0)
+                except Exception:  # noqa: BLE001
+                    dpr = 1.0
+                width = int(round(geo.width() * dpr))
+                height = int(round(geo.height() * dpr))
+                if width > 0 and height > 0:
+                    return (width, height)
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+    def run_selfcheck(self) -> None:
+        """Start the readiness self-check in a worker thread (non-blocking)."""
+        if self._shutdown:
+            return
+        self._selfcheck_token += 1
+        token = self._selfcheck_token
+        screen_size = self._primary_screen_size()
+
+        def work() -> None:
+            try:
+                checks = selfcheck.run_selfcheck(self, screen_size=screen_size)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("selfcheck failed: %s", type(exc).__name__)
+                checks = [selfcheck.error_result(exc)]
+            if not self._shutdown:
+                self._selfcheck_done.emit(token, checks)
+
+        threading.Thread(target=work, name="havvframe-selfcheck", daemon=True).start()
+
+    def _handle_selfcheck_done(self, token: int, checks: object) -> None:
+        if self._shutdown or token != self._selfcheck_token:
+            return
+        self.selfcheck_done.emit(list(checks or []))  # type: ignore[arg-type]
+
+    # ------------------------------------------------------------------ launch
+    def launch_game(self) -> None:
+        """Start Warframe as a plain process (no proxy env, no CA override)."""
+        def work() -> None:
+            try:
+                launcher.launch_warframe(
+                    mode=self.config.launch_mode or "direct",
+                    game_dir=self.config.game_dir or None,
+                    allow_running=False,
+                )
+                self.notice.emit("Warframe запускается…")
+            except launcher.WarframeAlreadyRunningError:
+                self.notice.emit("Warframe уже запущена")
+            except launcher.SteamNotRunningError:
+                self.error.emit(
+                    "Steam не запущен — запусти Steam и повтори, либо запусти Warframe "
+                    "вручную через Steam"
+                )
+            except launcher.WarframeNotFoundError:
+                self.error.emit(
+                    "Warframe не найдена. Укажи папку с Warframe.x64.exe в настройках "
+                    "(кнопка «Обзор…») или запусти игру через Steam"
+                )
+            except launcher.LauncherError as exc:
+                log.warning("launch failed: %s", type(exc).__name__)
+                self.error.emit(
+                    "Не удалось запустить Warframe. Подробности — в папке логов."
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.warning("launch failed: %s", type(exc).__name__)
+                self.error.emit(f"Не удалось запустить Warframe: {type(exc).__name__}")
+
+        threading.Thread(target=work, name="havvframe-launch", daemon=True).start()
+
+    # ------------------------------------------------------------------ status
+    def status(self) -> dict[str, Any]:
+        """JSON-friendly snapshot for the UI (no PII, no paths with user name)."""
+        try:
+            inv = self.inventory.summary()
+        except Exception:  # noqa: BLE001
+            inv = {"loaded": False}
+        aleca = (
+            self._aleca_watcher.status()
+            if self._aleca_watcher is not None
+            else {"running": False, "exists": self._aleca_file.exists()}
+        )
+        ee_exists = False
+        try:
+            ee_exists = self._ee_log_file.is_file()
+        except OSError:
+            pass
+        ee = {
+            "running": bool(self._ee_watcher is not None and self._ee_watcher.is_running),
+            "exists": ee_exists,
+            "last_error": getattr(self._ee_watcher, "last_error", None) if self._ee_watcher else None,
+            "dbwin": bool(self._dbwin is not None and self._dbwin.is_running),
+        }
+        return {
+            "inventory": inv,
+            "aleca": aleca,
+            "ee_log": ee,
+            "overlay": {
+                "enabled": bool(self.config.overlay_enabled),
+                "available": self._overlay is not None,
+                "visible": bool(self._overlay is not None and self._overlay.is_visible),
+                "state": self.state_machine.state,
+                "focused": self.state_machine.focused,
+                "relic_pool": len(self.state_machine.relic_uids),
+            },
+            "market": {
+                "crossplay": bool(self.config.crossplay),
+                "ttl": int(self.config.market_ttl_seconds or 45),
+            },
+            "hud_offset": {
+                "x": int(self.config.hud_offset_x),
+                "y": int(self.config.hud_offset_y),
+            },
+            "game_dir_configured": bool(self.config.game_dir),
+            "demo_active": bool(self._demo_active),
+            "version": __version__,
+        }

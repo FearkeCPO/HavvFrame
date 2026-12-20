@@ -1,0 +1,194 @@
+"""Shared fixtures for ``tests/app`` (v0.1.1: settings, self-check, UI, single instance).
+
+Qt is forced to the **offscreen** platform before any PySide6 import so these
+tests never open a real window on the user's desktop.  The QApplication is
+session-scoped and intentionally *not* shut down: ``tests/vision/test_hud.py``
+runs later in the full suite and reuses the existing instance.
+"""
+from __future__ import annotations
+
+import os
+
+# Must happen before PySide6 is imported anywhere in this test run.
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+# Deterministic screen layout: do not pick up a real EE.cfg UI scale (125% etc.).
+os.environ.setdefault("HAVVFRAME_UI_SCALE", "1.0")
+
+import time  # noqa: E402
+from typing import Any, Callable, Optional  # noqa: E402
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(scope="session")
+def qapp():
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication(["pytest-havvframe-app"])
+    yield app
+    # Leave the instance alive for later Qt test modules (tests/vision).
+
+
+@pytest.fixture
+def wait_until(qapp):
+    """Poll ``predicate`` while pumping the Qt event loop; returns its truth value."""
+
+    def _wait(predicate: Callable[[], Any], timeout: float = 4.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            qapp.processEvents()
+            if predicate():
+                return True
+            time.sleep(0.01)
+        qapp.processEvents()
+        return bool(predicate())
+
+    return _wait
+
+
+@pytest.fixture
+def temp_data_dir(monkeypatch, tmp_path):
+    """Isolate ``%LOCALAPPDATA%\\HavvFrame`` (DB/config/logs) inside ``tmp_path``."""
+    data_dir = tmp_path / "havvframe-data"
+    data_dir.mkdir()
+    monkeypatch.setenv("HAVVFRAME_DATA_DIR", str(data_dir))
+    return data_dir
+
+
+class FakeController:
+    """Minimal stand-in for :class:`havvframe.app.HavvFrameApp` for UI tests.
+
+    Uses real Qt signals so the window/dialog wiring is exercised exactly as in
+    production (queued/direct connections, retry, etc.) without starting any
+    watcher threads or touching the real database.
+    """
+
+    def __init__(self, config: Any = None) -> None:
+        from PySide6.QtCore import QObject, Signal
+
+        from havvframe.core.config import AppConfig
+
+        class _Signals(QObject):
+            status_changed = Signal()
+            notice = Signal(str)
+            error = Signal(str)
+            selfcheck_done = Signal(object)
+
+        self._qobject = _Signals()
+        self._signals = self._qobject
+        self.config = config if config is not None else AppConfig()
+        self.calls: list[tuple[Any, ...]] = []
+        self.selfcheck_checks: list[dict[str, Any]] = []
+        self.autodetect_result: Optional[str] = None
+        self.selfcheck_calls = 0
+
+    # -- signals forwarded to the window/dialog --------------------------------
+    @property
+    def status_changed(self):
+        return self._signals.status_changed
+
+    @property
+    def notice(self):
+        return self._signals.notice
+
+    @property
+    def error(self):
+        return self._signals.error
+
+    @property
+    def selfcheck_done(self):
+        return self._signals.selfcheck_done
+
+    # -- controller API used by MainWindow -----------------------------------
+    def status(self) -> dict[str, Any]:
+        return {
+            "inventory": {"loaded": False},
+            "aleca": {"running": False, "exists": False, "delivered": 0},
+            "ee_log": {"running": False, "exists": False, "dbwin": False},
+            "overlay": {"enabled": bool(self.config.overlay_enabled), "available": True,
+                        "visible": False, "state": "idle", "focused": True, "relic_pool": 0},
+            "market": {"crossplay": bool(self.config.crossplay), "ttl": 45},
+            "hud_offset": {"x": int(self.config.hud_offset_x), "y": int(self.config.hud_offset_y)},
+            "demo_active": False,
+            "version": "test",
+        }
+
+    def set_crossplay(self, enabled: bool) -> None:
+        self.config.crossplay = bool(enabled)
+        self.calls.append(("set_crossplay", bool(enabled)))
+
+    def set_overlay_enabled(self, enabled: bool) -> None:
+        self.config.overlay_enabled = bool(enabled)
+        self.calls.append(("set_overlay_enabled", bool(enabled)))
+
+    def set_game_dir(self, path: str) -> None:
+        self.config.game_dir = str(path or "").strip()
+        self.calls.append(("set_game_dir", self.config.game_dir))
+
+    def autodetect_game_dir(self) -> Optional[str]:
+        self.calls.append(("autodetect_game_dir",))
+        if self.autodetect_result:
+            self.config.game_dir = self.autodetect_result
+            return self.autodetect_result
+        return None
+
+    def set_hud_offset(self, x: Optional[int] = None, y: Optional[int] = None) -> None:
+        if x is not None:
+            self.config.hud_offset_x = int(x)
+        if y is not None:
+            self.config.hud_offset_y = int(y)
+        self.calls.append(("set_hud_offset", self.config.hud_offset_x, self.config.hud_offset_y))
+
+    def run_selfcheck(self) -> None:
+        self.selfcheck_calls += 1
+        self.calls.append(("run_selfcheck",))
+        # Emit synchronously (the real controller emits from a worker thread).
+        self.selfcheck_done.emit(list(self.selfcheck_checks))
+
+    def open_logs_dir(self) -> bool:
+        self.calls.append(("open_logs_dir",))
+        return True
+
+    def launch_game(self) -> None:
+        self.calls.append(("launch_game",))
+
+    def run_demo(self, *args: Any, **kwargs: Any) -> None:
+        self.calls.append(("run_demo",))
+
+    def refresh_inventory(self) -> None:
+        self.calls.append(("refresh_inventory",))
+
+    def import_inventory_file(self, path: Any) -> None:
+        self.calls.append(("import_inventory_file", str(path)))
+
+    # -- helpers ------------------------------------------------------------
+    def emit_notice(self, text: str) -> None:
+        self.notice.emit(text)
+
+    def emit_error(self, text: str) -> None:
+        self.error.emit(text)
+
+
+@pytest.fixture
+def fake_controller():
+    return FakeController()
+
+
+@pytest.fixture
+def window(qapp, fake_controller):
+    """A MainWindow wired to :class:`FakeController`; cleaned up without quitting Qt."""
+    from havvframe.ui.main_window import MainWindow
+
+    win = MainWindow(fake_controller)
+    yield win
+    try:
+        win._refresh_timer.stop()
+        if win._selfcheck_dialog is not None:
+            win._selfcheck_dialog.close()
+        if win._about_dialog is not None:
+            win._about_dialog.close()
+        win.hide()
+        win.deleteLater()
+        qapp.processEvents()
+    except Exception:  # noqa: BLE001
+        pass

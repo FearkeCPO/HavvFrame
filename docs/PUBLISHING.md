@@ -1,0 +1,300 @@
+# Публикация HavvFrame на GitHub
+
+Практическая инструкция: что коммитить, что никогда не коммитить, как собрать релиз, как
+создать репозиторий/тег/релиз и как проверить, что приватные данные не утекли. Пуш и создание
+репозитория выполняет владелец (у агентов доступа к GitHub нет).
+
+> **Коротко:** в git идут исходники, тесты, каталог, обезличенные фикстуры, публичные документы и
+> три обезличенных скриншота. Всё остальное (`research/`, `live/`, `dist/`, `build*/`, `.venv/`,
+> `docs/dev/`, `docs/research/`, `docs/NEXT.md`, `tests/_tmp/`, логи, секреты) закрыто
+> `.gitignore` и проверяется скриптами `scripts/sanitize_fixtures.py --check` и
+> `scripts/check_release.py`.
+
+## 1. Что публикуется, а что нет
+
+| В git (публично) | НЕ в git (только локально) |
+|---|---|
+| `src/`, `packaging/`, `tools/`, `tests/` (core, vision, market, app) | `research/` — разведка, живые логи, **сырой инвентарь**, **оригиналы скриншотов с никами**, `research/archive/fixtures_raw/`, `research/archive/pii_terms.local.txt` |
+| `assets/havvframe_catalog.sqlite`, `assets/havvframe.ico` | `docs/dev/` — отчёты разработки, dev-скриншоты, self-test JSON |
+| `assets/fixtures/` — **обезличенные** инвентарь, 3 кадра наград, `ocr_live_ref_cells.json` | `docs/research/` — отчёты разведки |
+| `README.md`, `LICENSE`, `CHANGELOG.md`, `CREDITS.md`, `THIRD_PARTY.md` | `docs/NEXT.md` — внутренний бэклог (в нём упоминаются ники) |
+| `docs/SAFETY.md`, `docs/architecture.md`, `docs/ACCEPTANCE.md`, `docs/PUBLISHING.md` | `live/` — живые кадры/логи прогонов |
+| `docs/screenshots/hud_demo.png`, `hud_live.png`, `main_window.png` | `tests/_tmp/`, `build/`, `build_new/`, `dist/`, `installer/Output/`, `.venv/` |
+| `scripts/`, `installer/HavvFrame.iss`, `.github/workflows/ci.yml`, `build.ps1`, `HavvFrame.spec`, `requirements*.txt`, `pyproject.toml`, `run_havvframe.cmd` | `*.local.*`, `.env*`, ключи/сертификаты, `*.log`, `*.exe`, `*.zip` |
+
+Почему так:
+
+- **`research/` и `docs/dev/`** — там сырой инвентарь пользователя, оригиналы скриншотов с никами
+  игроков, session-id/ники в `EE.log`, внутренние пути и ссылки на приватные артефакты.
+- **`docs/ACCEPTANCE.md`** — оставлен в публичном репо, но очищен: локальные пути (`<диск>:\...`,
+  `live/...`, `tests/_tmp/...`) заменены текстом, ссылки на скриншоты ведут в `docs/screenshots/`.
+  Это исторический отчёт о приёмке v0.1.0; актуальные изменения — в `CHANGELOG.md`.
+- **`assets/fixtures/reward_*.png|jpg`** — обезличенные версии (нижняя полоса с никами, левый
+  оверлей отряда и вкладки чата заблюрены); зона OCR y 540–622 не тронута, поэтому OCR-тесты
+  остаются 4/4.
+- **`assets/fixtures/inventory_real_snapshot.json`** — пересобран по allowlist: сохранены все
+  `ItemType`/`ItemCount`, `XP`, `PendingRecipes`, `Upgrades`, `RawUpgrades`, валюты и счётчики
+  (72/7/73/914, Мезо 22 и т.д.); все `$oid` — детерминированные фейки; `GuildId`, `EmailItems`,
+  loadout-пресеты, кастомные имена предметов, история, настройки и прочие личные поля удалены.
+- **`assets/fixtures/ocr_live_ref_cells.json`** — только тексты 6 OCR-ячеек (названия наград, без
+  PII), чтобы `tests/core/test_matching.py` не зависел от `research/`.
+
+## 2. Публичные скриншоты
+
+| Файл | Откуда | Что обезличено |
+|---|---|---|
+| `docs/screenshots/hud_demo.png` | `docs/dev/hud_demo_final.png` | ники 2/3/4-й колонок над плашками, левый оверлей отряда, вкладки чата; HUD-плашки и подпись не тронуты |
+| `docs/screenshots/hud_live.png` | `docs/dev/hud_live_0420_postfix.png` | в живом кадре ники не видны (перекрыты HUD; левый оверлей и чат отсутствуют) — только перекодировано в настоящий PNG |
+| `docs/screenshots/main_window.png` | кроп окна HavvFrame из `docs/dev/ui_main_window.png` | весь рабочий стол/чат/панель задач отрезаны; в окне только статус, кнопки и агрегированные счётчики (72/7/73/914) |
+
+`docs/dev/ui_main_window.png` — полный скриншот рабочего стола (с чатом и другими окнами) —
+**никогда не публиковать целиком**; для README используется только `docs/screenshots/main_window.png`.
+
+## 3. Обезличивание фикстур: как пересобрать и проверить
+
+Скрипт: `scripts/sanitize_fixtures.py` (идемпотентный, детерминированный).
+
+```powershell
+# пересобрать всё из приватных оригиналов research\archive\fixtures_raw\
+.venv\Scripts\python.exe scripts\sanitize_fixtures.py
+# только проверить, ничего не записывая
+.venv\Scripts\python.exe scripts\sanitize_fixtures.py --check
+# после пересборки — тесты, которые опираются на фикстуры
+.venv\Scripts\python.exe -m pytest tests/core tests/vision -q
+```
+
+- Оригиналы: `research/archive/fixtures_raw/` (`inventory_real_snapshot.json`,
+  `reward_user_0324.png`, `reward_live_R1.jpg`, `reward_live_R2.jpg`) + `SHA256SUMS.txt`.
+  Папка в `.gitignore`, в git не попадает. Если оригиналов нет (свежий клон) — `--check` всё равно
+  проверит публичные файлы; полная пересборка требует приватный архив.
+- Фейковые `$oid`: `f1` + первые 22 hex `sha256("havvframe-fixture-v1:" + старый_oid)`, 24 hex-символа.
+  Уже фейковые id при повторном запуске не меняются.
+- Блюр: пикселизация блоками 12 px + гауссово размытие; координаты — в константах
+  `REWARD_BLUR_BOXES` / `HUD_DEMO_BLUR_BOXES` в скрипте (рассчитаны для 2560×1440).
+- **Чего скрипт не делает:** не проверяет картинки на «читаемость» ников (это глазами — откройте
+  `docs/screenshots/hud_demo.png` и `assets/fixtures/reward_*.{png,jpg}`), и не трогает
+  `assets/havvframe_catalog.sqlite` (это публичные названия предметов/цены, не PII).
+- Приватный список ников/меток для проверки утечек: `research/archive/pii_terms.local.txt`
+  (не в git). `scripts/check_release.py` читает его, если файл есть, и ищет термины в публичных
+текстах. В CI этого файла нет — там работают общие шаблоны (email, `%USERPROFILE%`-пути и т.п.).
+
+## 4. Первый push в GitHub (делает владелец)
+
+Репозиторий создаётся **пустым** (без README/.gitignore/LICENSE), например `HavvFrame` (public).
+Имя аккаунта/организации подставьте своё.
+
+```powershell
+cd HavvFrame
+git init
+git branch -M main
+git add -A
+git status --short                 # просмотреть список файлов глазами
+# --- чек-лист PII ниже ---
+git commit -m "HavvFrame 0.1.1"
+git remote add origin https://github.com/<USER>/HavvFrame.git
+git push -u origin main
+```
+
+Если git ещё не настроен: `git config user.name "..."`, `git config user.email "..."`.
+
+После пуша в GitHub: Settings → General → Description: «Warframe relic reward HUD: min Market
+price, ducats, inventory marks. EE.log + Windows OCR + AlecaFrame cache.»; Topics: `warframe`,
+`overlay`, `ocr`, `pyside6`; License должен определиться как MIT из `LICENSE`.
+
+## 5. Чек-лист «не залить PII» (перед каждым push/релизом)
+
+```powershell
+# 1) автоматические проверки (обе должны напечатать [OK], exit code 0)
+.venv\Scripts\python.exe scripts\sanitize_fixtures.py --check
+.venv\Scripts\python.exe scripts\check_release.py
+
+# 2) в индексе нет приватных/сборочных путей (вывод должен быть пустым)
+git ls-files | findstr /i /r "^research/ ^live/ ^dist/ ^build/ ^\.venv/ ^docs/dev/ ^docs/research/ ^tests/_tmp/ \.exe$ \.zip$ \.msi$ \.log$ \.local\."
+
+# 3) что именно попало в git из чувствительных папок
+git ls-files docs/screenshots assets/fixtures docs
+#    ожидаем: docs/screenshots/{hud_demo,hud_live,main_window}.png;
+#    assets/fixtures/{inventory_real_snapshot.json, reward_*.png|jpg, ocr_live_ref_cells.json};
+#    docs/{ACCEPTANCE,SAFETY,architecture,PUBLISHING}.md
+
+# 4) нет ли в публичных текстах ников/локальных путей (термины — в приватном списке)
+Get-ChildItem -Recurse -File -Include *.md,*.py,*.ps1,*.iss,*.yml,*.json,*.txt |
+  Where-Object { $_.FullName -notmatch '\\(research|docs\\dev|docs\\research|live|tests\\_tmp|\.venv|dist|build|__pycache__)\\' } |
+  Select-String -Pattern (Get-Content research\archive\pii_terms.local.txt | Where-Object { $_ -and $_ -notmatch '^#' })
+#    ожидаем: пусто (или только этот приватный список/исходные research-файлы, которые в git не идут)
+```
+
+Визуально перед push откройте `docs/screenshots/hud_demo.png`, `docs/screenshots/hud_live.png` и
+три `assets/fixtures/reward_*` — ников и читаемых имён игроков быть не должно. `docs/screenshots/main_window.png`
+не должен содержать ничего, кроме окна HavvFrame.
+
+Дополнительно:
+
+- `research/archive/fixtures_raw/` и `research/archive/pii_terms.local.txt` — **никогда** не
+  `git add -f`.
+- Не коммитить `dist/` (там exe/zip/setup), `build*/`, `.venv/`, `tests/_tmp/`, `live/`.
+- Не добавлять в публичные docs реальные ники, e-mail, `%USERPROFILE%`-пути, абсолютные пути с буквой диска, session-id
+  из `EE.log`.
+- Если добавляете новый скриншот — кладите только обезличенную версию в `docs/screenshots/` и
+  добавляйте координаты блюра в `scripts/sanitize_fixtures.py`.
+
+## 6. Тег и GitHub Release
+
+Версия в `CHANGELOG.md` — `[0.1.1] — 2026-12-20`; `src/havvframe/__init__.py` и `pyproject.toml`
+должны быть `0.1.1` (это делает `scripts/release.ps1 -Version 0.1.1`).
+
+```powershell
+git add -A
+git commit -m "Release 0.1.1"
+git tag -a v0.1.1 -m "HavvFrame 0.1.1"
+git push origin main
+git push origin v0.1.1
+```
+
+На GitHub: **Releases → Draft a new release** → tag `v0.1.1`, title `HavvFrame 0.1.1`, описание —
+секция `[0.1.1]` из `CHANGELOG.md`. Прикрепить ассеты из `dist/`:
+
+| Ассет | Что это |
+|---|---|
+| `HavvFrame-0.1.1-portable.zip` | портативная сборка: `HavvFrame.exe` + `_internal/` + публичные docs/скриншоты |
+| `HavvFrame-0.1.1-setup.exe` | установщик Inno Setup (per-user, ярлыки, деинсталляция) — если собран |
+| `SHA256SUMS.txt` | SHA-256 zip и setup (проверка: `Get-FileHash <файл> -Algorithm SHA256`) |
+
+GitHub сам добавит Source code (zip/tar.gz) — отдельный `-src.zip` не нужен. `dist/` в git не
+коммитится.
+
+## 7. Сборка релиза
+
+Требования: Windows 10/11 x64, Python 3.11 x64, интернет (pip), Inno Setup 6 — опционально.
+
+> В примерах используется Windows PowerShell 5.1 (`powershell -NoProfile -ExecutionPolicy
+> Bypass -File ...`): скрипты требуют только `#Requires -Version 5.1`. Если установлен
+> PowerShell 7, можно писать `pwsh -File ...` — результат тот же.
+
+```powershell
+cd HavvFrame
+C:\Python311\python.exe -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+# опционально, для установщика:
+winget install --id JRSoftware.InnoSetup --exact --silent
+```
+
+Основная команда (делает всё: версия → аудит PII → pytest → PyInstaller → чистый staging →
+zip → installer → SHA256):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.1.1
+```
+
+Что делает `scripts/release.ps1`:
+
+1. `-Version X.Y.Z` (по умолчанию — текущая `havvframe.__version__`): обновляет
+   `src/havvframe/__init__.py` и `pyproject.toml`; `-NoBump` — не менять файлы.
+2. `sanitize_fixtures.py --check` и `check_release.py` (PII/фикстуры/индекс).
+3. Полный `pytest` (если не `-SkipTests`).
+4. `pyinstaller --noconfirm --clean HavvFrame.spec` → `dist\HavvFrame\` (если не `-SkipBuild`).
+5. **Чистый staging** `build\release_stage\HavvFrame`: копия onedir-сборки, но `docs/` полностью
+   пересобирается из публичных документов (`SAFETY.md`, `ACCEPTANCE.md`, `PUBLISHING.md`,
+   `docs/screenshots/*`), а `docs/dev`, `research`, `live`, `tests` удаляются, даже если старый
+   `build.ps1` их туда положил. Staging проверяется `check_release.py --scan-dir`.
+6. `dist\HavvFrame-0.1.1-portable.zip` (если не `-SkipZip`).
+7. `dist\HavvFrame-0.1.1-setup.exe` через ISCC (если найден и не `-SkipInstaller`; ищет
+   `ISCC.exe` в `%LOCALAPPDATA%\Programs\Inno Setup 6`, `Program Files`, `PATH` или `$env:ISCC_PATH`).
+8. `dist\SHA256SUMS.txt` и итоговая сводка.
+
+Полезные режимы:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -ChecksOnly                              # только аудит PII/фикстур
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -SkipTests -SkipBuild -SkipInstaller    # пересобрать staging+zip из готового dist
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.1.1 -SkipBuild -SkipInstaller # пересобрать zip/setup из уже собранного exe
+```
+
+Замечания:
+
+- `release.ps1` не коммитит, не ставит тег и не пушит. Если рабочая копия git «грязная», скрипт
+  остановится (обойти локально: `-AllowDirty`).
+- Полный `pytest` локально: `research/` на месте, поэтому live-тесты `EE.log` выполняются, а
+  opt-in live-тест Market — skipped (1 skipped). На чистом клоне без `research/` тесты с живым
+  логом пропускаются (`_vision_fixtures.py` делает `pytest.skip`), а `test_ocr_cells...` теперь
+  читает `assets/fixtures/ocr_live_ref_cells.json` — падений из-за отсутствия `research/` нет.
+- Старый `build.ps1` оставлен для быстрой сборки; каноническая релизная сборка — `release.ps1`
+  (он не доверяет содержимому `dist\HavvFrame\docs` и всегда пересобирает его из публичных docs).
+- `dist\HavvFrame\` и `dist\*.zip` в git не попадают.
+
+### Проверка, что `requirements-dev.txt` ставится в чистый venv
+
+```powershell
+C:\Python311\python.exe -m venv build\pipcheck
+build\pipcheck\Scripts\python.exe -m pip install --dry-run -r requirements-dev.txt
+# реальная установка (по желанию): build\pipcheck\Scripts\python.exe -m pip install -r requirements-dev.txt
+```
+
+`--dry-run` проверяет разрешение всех версий без изменения окружения. В этом окружении dry-run
+выполнен успешно: exit 0, «Would install …» 43 пакета (PySide6 6.12.1, pyinstaller 6.22.3,
+pytest 9.2.0, winrt-* 4.2.1/4!10.0.28000.3231 и т.д.).
+
+## 8. Установщик
+
+Основной установщик — Inno Setup 6: `installer/HavvFrame.iss` → `dist/HavvFrame-<version>-setup.exe`.
+
+- **Per-user**, без UAC: `%LOCALAPPDATA%\Programs\HavvFrame` (`PrivilegesRequired=lowest`,
+  `DisableDirPage=yes`).
+- Ярлыки: меню «Пуск» (`HavvFrame`, а также `Uninstall HavvFrame`) и рабочий стол (задача
+  `desktopicon`, отмечена по умолчанию).
+- Деинсталляция: «Параметры → Приложения» / `unins000.exe`; удаляет файлы программы и ярлыки.
+  Пользовательские данные `%LOCALAPPDATA%\HavvFrame` (БД, логи, `config.json`) **не** удаляются.
+- В конце установки предлагает запустить `HavvFrame.exe` (`skipifsilent` — тихая установка без
+  запуска).
+- `MinVersion=10.0`, `ArchitecturesAllowed=x64compatible` — Windows 10/11 x64.
+- EXE не подписан: Windows SmartScreen покажет «Неизвестный издатель» → «Подробнее → Выполнить
+  всё равно». Это ожидаемо; для подписи нужен сертификат Code Signing.
+- Установщик собирается из **чистого staging** (только публичные docs/скриншоты); исходные
+  `docs/dev/*` с никами в него не попадают.
+- Ручная сборка (если нужно без `release.ps1`): сначала подготовить staging (см. шаг 5 выше), затем
+  ```powershell
+  & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" `
+    /DMyAppVersion=0.1.1 /DMyAppVersionNumeric=0.1.1.0 `
+    /DStageDir="$PWD\build\release_stage\HavvFrame" installer\HavvFrame.iss
+  ```
+  `-DStageDir` должен быть абсолютным путём; по умолчанию `.iss` берёт `..\dist\HavvFrame`.
+
+### Запасной вариант: `scripts/install.ps1` (без Inno)
+
+Если ISCC недоступен или установщик не собрался, можно установить из portable zip тем же
+per-user способом (ярлыки + запись в «Приложениях»):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1                                  # последний dist\HavvFrame-*-portable.zip
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -ZipPath dist\HavvFrame-0.1.1-portable.zip -NoLaunch
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -Uninstall                       # снять установку (данные в %LOCALAPPDATA%\HavvFrame остаются)
+```
+
+Скрипт копирует себя в `%LOCALAPPDATA%\Programs\HavvFrame\uninstall.ps1`, создаёт ярлыки в меню
+«Пуск» и на рабочем столе, пишет per-user запись `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\HavvFrame`.
+Администратор не нужен. Если HavvFrame запущен — попросит выйти через трей (или `-Force`).
+
+## 9. CI (`.github/workflows/ci.yml`)
+
+- `core-tests` (обязательный): `windows-latest`, Python 3.11 x64, `pip install -r requirements-dev.txt`,
+  `sanitize_fixtures.py --check`, `check_release.py`, `pytest tests/core tests/market -q`.
+  Не требует `research/`, живого OCR или сети (live Market-тест skipped).
+- `ui-tests` (advisory, `continue-on-error: true`): `pytest tests/vision tests/app -q`; перед этим
+  best-effort установка русского OCR (`Install-Language ru-RU` / `Language.OCR~~~ru-RU`).
+  На GitHub-hosted раннерах русский OCR не гарантирован; без него OCR-тесты падают. Поэтому job
+  не блокирует CI. Полный набор тестов перед релизом прогоняется локально (см. `release.ps1`).
+- Тесты, которым нужен приватный `research/vision/live/ee-live.log`, на CI пропускаются
+  (`pytest.skip`), это ожидаемо.
+- CI не собирает exe/установщик. Сборка — локально `scripts/release.ps1`.
+- Локальный полный прогон на момент подготовки релиза: **477 passed, 1 skipped** (skipped —
+  opt-in live Market); `tests/core`, `tests/vision`, `tests/market`, `tests/app` — все зелёные.
+
+## 10. Что осталось сделать вручную (владельцу)
+
+1. Проверить `README.md` (ссылки на `docs/screenshots/*` и публичные docs).
+2. Прогнать `scripts\release.ps1 -Version 0.1.1` на финальном коде (после всех правок), проверить
+   `dist\HavvFrame-0.1.1-portable.zip`, `dist\HavvFrame-0.1.1-setup.exe`, `dist\SHA256SUMS.txt`.
+3. `git init` → `git add -A` → чек-лист PII → commit → push; тег `v0.1.1`; GitHub Release с
+   ассетами.
+4. По желанию: проверить установщик на чистом ПК/друге (SmartScreen, ярлыки, деинсталляция),
+   прогнать `pytest` из свежего клона.

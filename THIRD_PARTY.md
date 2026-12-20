@@ -1,0 +1,101 @@
+# Third-party software & licenses
+
+HavvFrame itself is released under the [MIT License](LICENSE). It bundles, links against or is
+built with the third-party components below. Each component keeps its own license; nothing in the
+MIT license overrides those terms. Versions match `requirements.txt`, `requirements-dev.txt` and
+the lock-free venv used for the v0.1.1 build (Python 3.11.9 x64).
+
+License identifiers are taken from each distribution's `METADATA` (`License-Expression` / `License`
+fields) in the build venv. Full license texts ship inside the packages / wheels and are available
+from the upstream project pages.
+
+## Runtime dependencies (shipped inside `HavvFrame/`)
+
+| Component | Version | License | What it is used for |
+|---|---|---|---|
+| **PySide6** (`PySide6-Essentials`, `PySide6-Addons`, `shiboken6`) | 6.12.1 | **LGPL-3.0-only** OR GPL-2.0-only OR GPL-3.0-only (Qt for Python; Qt 6 is LGPLv3) | Main window, tray icon, click-through HUD (`QtCore`, `QtGui`, `QtWidgets`) |
+| **mss** | 10.2.0 | MIT | Fast screen capture of the reward screen |
+| **Pillow** | 13.0.0 | MIT-CMU (HPND) | Screenshot crops, OCR pre-processing, demo/icon tooling |
+| **numpy** | 2.4.6 | BSD-3-Clause (bundled parts: 0BSD, MIT, Zlib, CC0-1.0) | Image/array processing, icon generation |
+| **RapidFuzz** | 4.0.1 | MIT | Fuzzy OCR-name matching (`WRatio` + trigram similarity) |
+| **requests** | 2.34.2 | Apache-2.0 | Warframe.Market HTTP client |
+| **pycryptodome** | 4.8.0 | BSD-2-Clause AND Unlicense AND MIT | AES-128-CBC decryption of AlecaFrame `lastData.dat` |
+| **winrt-runtime** + `winrt-Windows.*` (Foundation, Foundation.Collections, Globalization, Graphics, Graphics.Imaging, Media.Ocr, Storage, Storage.Streams) | 4.2.1 / 4!10.0.28000.3231 | MIT | Windows OCR (`ru-RU`), bitmaps, storage streams |
+| **Python** (embedded by PyInstaller) | 3.11.9 | PSF-2.0 | Runtime |
+
+### PySide6 / Qt (LGPLv3) notice
+
+HavvFrame uses unmodified PySide6 wheels and dynamically links the Qt libraries shipped with them.
+PySide6/Qt are available under the LGPLv3 (alternatively GPLv3 or a commercial Qt license); this
+project relies on the LGPLv3 option. The PySide6 and Qt license texts, copyright notices and source
+are available from:
+
+- https://www.qt.io/licensing/ (Qt licensing overview, LGPLv3 obligations)
+- https://doc.qt.io/qt-6/licensing.html (Qt 6 licensing)
+- https://pypi.org/project/PySide6/ (sources/wheels, `LICENSES/` inside the wheel)
+- https://code.qt.io/cgit/pyside/pyside-setup.git/ (PySide6 source)
+
+The libraries are shipped unmodified inside the PyInstaller onedir bundle. You may replace the
+PySide6/Qt DLLs in `HavvFrame/_internal/` with compatible builds of your own. The HavvFrame
+application source is available in this repository (MIT); the LGPLv3 does not require HavvFrame's
+own code to be relicensed.
+
+### Transitive runtime dependencies (pulled in by the packages above)
+
+| Component | License | Pulled in by |
+|---|---|---|
+| urllib3 | MIT | requests |
+| idna | BSD-3-Clause | requests |
+| certifi | MPL-2.0 | requests |
+| charset-normalizer | MIT | requests |
+| shiboken6 | LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only | PySide6 |
+| PySide6-Essentials / PySide6-Addons | LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only | PySide6 |
+
+## Build & test dependencies (not part of the user's runtime install)
+
+These are needed to run the tests and/or build the EXE/installer. They are **not** shipped to end
+users (except whatever PyInstaller embeds into the bundle as runtime support).
+
+| Component | Version | License | Role |
+|---|---|---|---|
+| **PyInstaller** | 6.22.3 | GPL-2.0-or-later **with a special exception** allowing use of PyInstaller to build and distribute non-free programs (including commercial ones) | Builds the onedir portable bundle |
+| pyinstaller-hooks-contrib | 2026.11 | Apache-2.0 / GPL-2.0 | PyInstaller hooks |
+| altgraph | 0.17.5 | MIT | PyInstaller dependency |
+| pefile | 2024.8.26 | MIT | PyInstaller dependency |
+| pywin32-ctypes | 0.2.3 | BSD-3-Clause | PyInstaller dependency |
+| pytest | 9.2.0 | MIT | Test runner |
+| psutil | 7.2.2 | BSD-3-Clause | Dev/test helper dependency (excluded from the bundle) |
+| iniconfig, pluggy, packaging, Pygments, colorama | MIT / MIT / Apache-2.0 OR BSD-2-Clause / BSD-2-Clause / BSD-3-Clause | pytest & build tooling |
+| setuptools | 65.5.0 | MIT | Python packaging |
+| **Inno Setup** (optional, only for `installer/HavvFrame.iss`) | 6.x | Inno Setup License (freeware; see https://jrsoftware.org/isinfo.php) | Compiles `HavvFrame-*-setup.exe`; not bundled with the app itself |
+
+**PyInstaller exception.** PyInstaller is GPLv2-or-later with a bootloader exception: the
+bootloader (and the bundled executable) may be distributed as part of a program under any license,
+including this MIT-licensed application; the exception text is in PyInstaller's `COPYING.txt`.
+HavvFrame does not relicense PyInstaller or claim ownership of it.
+
+## Explicitly NOT used / NOT shipped
+
+- **mitmproxy / mitmproxy_rs / mitmproxy_windows** — not a dependency; an early MITM/HTTPS-proxy
+  experiment was rolled back and archived, and `HavvFrame.spec` excludes `havvframe.proxy` and
+  `mitmproxy*`. The build contains no proxy/CA code.
+- **pydivert, WinDivert, Proxifier, custom CA, system-proxy manipulation** — never part of the
+  product. (They might appear in a developer's `.venv` from the archived research only; they are
+  excluded from the bundle and from `requirements*.txt`.)
+- **pywin32 / ctypes memory APIs / DLL injection / input automation** — not used.
+- No DE account password, companion-API login, session token, or telemetry is used.
+
+## Data & trademarks
+
+Warframe item names, relic drop tables and market data belong to their respective owners and are
+used as factual community data — see [CREDITS.md](CREDITS.md). Warframe is a trademark of Digital
+Extremes; HavvFrame is not affiliated with or endorsed by Digital Extremes, Overwolf/AlecaFrame or
+Warframe.Market.
+
+## Rebuilding the dependency list
+
+```powershell
+.venv\Scripts\python.exe scripts\license_report.py     # prints installed versions + license expressions
+```
+
+The report is generated from the local `.venv` metadata; update this file when dependencies change.

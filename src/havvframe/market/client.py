@@ -1,0 +1,1111 @@
+"""Warframe.Market v2 client: the cheapest *currently available* online sell order.
+
+Design (see docs/research/market-data.md §1, §7, §8 and docs/architecture.md §5.3):
+
+* one endpoint only: ``GET https://api.warframe.market/v2/orders/item/{slug}/top``
+  with ``Language: ru``, ``Platform: pc``, ``Crossplay: false|true`` and gzip;
+* ``data.sell[0]`` is the cheapest online sell order (Market already ranks by
+  ``platinum / perTrade``); ``sell == []`` means "no online sellers" and is
+  negative-cached;
+* in-memory cache + ``price_cache`` table (key ``(item_id, platform, crossplay)``),
+  stale fallback on errors, single-flight per key, token/spacing rate limiter
+  (<= 3 requests/second by default) and a background ``prefetch`` queue.
+
+The client never logs inventory data, URLs with credentials or seller names.
+Only the item slug is sent to the public Market API; no authentication is used.
+"""
+from __future__ import annotations
+
+import inspect
+import json
+import logging
+import queue
+import sqlite3
+import threading
+import time
+from collections.abc import Iterable, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from typing import Any, Callable, Optional
+from urllib.parse import quote as urlquote
+
+import requests
+
+from ..core.models import PriceQuote
+
+log = logging.getLogger(__name__)
+
+API_BASE = "https://api.warframe.market"
+USER_AGENT = "HavvFrame/0.1 (Warframe relic reward HUD; +https://github.com/havvframe)"
+PLATFORM = "pc"
+TOP_PATH = "/v2/orders/item/{slug}/top"
+DEFAULT_TTL = 45
+DEFAULT_RATE_LIMIT_RPS = 3.0
+
+#: HTTP statuses worth retrying (rate limit / transient upstream errors).
+RETRYABLE_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
+
+#: Columns of the runtime ``price_cache`` table, in canonical order.
+_CACHE_COLUMNS: tuple[str, ...] = (
+    "item_id",
+    "platform",
+    "crossplay",
+    "min_price",
+    "per_trade",
+    "min_price_unit",
+    "quantity",
+    "seller",
+    "seller_status",
+    "seller_platform",
+    "order_updated_at",
+    "fetched_at",
+    "source",
+    "stale",
+    "error",
+    "raw_json",
+)
+
+_CREATE_CACHE_SQL = """
+CREATE TABLE IF NOT EXISTS price_cache (
+  item_id          TEXT NOT NULL,
+  platform         TEXT NOT NULL DEFAULT 'pc',
+  crossplay        INTEGER NOT NULL DEFAULT 0,
+  min_price        INTEGER,
+  per_trade        INTEGER,
+  min_price_unit   REAL,
+  quantity         INTEGER,
+  seller           TEXT,
+  seller_status    TEXT,
+  seller_platform  TEXT,
+  order_updated_at TEXT,
+  fetched_at       INTEGER NOT NULL,
+  source           TEXT NOT NULL DEFAULT 'top',
+  stale            INTEGER NOT NULL DEFAULT 0,
+  error            TEXT,
+  raw_json         TEXT,
+  PRIMARY KEY (item_id, platform, crossplay),
+  FOREIGN KEY (item_id) REFERENCES items(id) ON DELETE CASCADE
+)
+"""
+
+_CREATE_CACHE_NEW_SQL = _CREATE_CACHE_SQL.replace(
+    "CREATE TABLE IF NOT EXISTS price_cache (", "CREATE TABLE IF NOT EXISTS price_cache__new ("
+)
+
+_CREATE_CACHE_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_price_cache_fetched ON price_cache(fetched_at)"
+)
+
+_CACHE_INDEX_COLS: tuple[str, ...] = ("item_id", "platform", "crossplay")
+
+_UPSERT_CACHE_SQL = """
+INSERT INTO price_cache (
+  item_id, platform, crossplay, min_price, per_trade, min_price_unit, quantity,
+  seller, seller_status, seller_platform, order_updated_at, fetched_at,
+  source, stale, error, raw_json
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(item_id, platform, crossplay) DO UPDATE SET
+  min_price = excluded.min_price,
+  per_trade = excluded.per_trade,
+  min_price_unit = excluded.min_price_unit,
+  quantity = excluded.quantity,
+  seller = excluded.seller,
+  seller_status = excluded.seller_status,
+  seller_platform = excluded.seller_platform,
+  order_updated_at = excluded.order_updated_at,
+  fetched_at = excluded.fetched_at,
+  source = excluded.source,
+  stale = excluded.stale,
+  error = excluded.error,
+  raw_json = excluded.raw_json
+"""
+
+_SELECT_CACHE_SQL = """
+SELECT min_price, per_trade, min_price_unit, quantity, seller_status,
+       fetched_at, stale, error, source, raw_json
+FROM price_cache
+WHERE item_id = ? AND platform = ? AND crossplay = ?
+"""
+
+_INSERT_HISTORY_SQL = """
+INSERT INTO price_history (item_id, fetched_at, min_price, per_trade, min_price_unit,
+                           seller_status, source)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+"""
+
+
+# ---------------------------------------------------------------------------
+# Errors
+# ---------------------------------------------------------------------------
+class MarketError(Exception):
+    """Base class for Market client errors."""
+
+
+class MarketHttpError(MarketError):
+    """Non-200 HTTP response from the Market API."""
+
+    def __init__(self, status: int, message: Optional[str] = None) -> None:
+        self.status = int(status)
+        super().__init__(message or f"HTTP {status}")
+
+
+class MarketResponseError(MarketError):
+    """The API returned 200 but the payload was not usable."""
+
+
+# ---------------------------------------------------------------------------
+# Rate limiter
+# ---------------------------------------------------------------------------
+class RateLimiter:
+    """Thread-safe spacing limiter: at most ``rate_limit_rps`` acquisitions/sec.
+
+    Each caller reserves the next time slot; sleeping happens outside the lock.
+    ``clock``/``sleep`` are injectable to make tests deterministic.
+    """
+
+    def __init__(
+        self,
+        rate_limit_rps: float = DEFAULT_RATE_LIMIT_RPS,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        if rate_limit_rps <= 0:
+            raise ValueError("rate_limit_rps must be > 0")
+        self.rate_limit_rps = float(rate_limit_rps)
+        self._interval = 1.0 / float(rate_limit_rps)
+        self._clock = clock
+        self._sleep = sleep
+        self._lock = threading.Lock()
+        self._next_slot = 0.0
+
+    def acquire(self) -> float:
+        """Block until the caller may issue a request; return the waited seconds."""
+        with self._lock:
+            now = self._clock()
+            slot = max(now, self._next_slot)
+            self._next_slot = slot + self._interval
+        wait = slot - now
+        if wait > 0:
+            self._sleep(wait)
+        return wait
+
+
+# ---------------------------------------------------------------------------
+# Database adapter (works with dev-core ``Database`` or a raw sqlite3 connection)
+# ---------------------------------------------------------------------------
+def _positional_arity(fn: Callable[..., Any]) -> tuple[int, bool]:
+    """Return ``(number_of_positional_params, accepts_varargs)`` for a callable."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):  # builtins / C callables
+        return (2, False)
+    positional = 0
+    varargs = False
+    for p in sig.parameters.values():
+        if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD):
+            positional += 1
+        elif p.kind is p.VAR_POSITIONAL:
+            varargs = True
+    return positional, varargs
+
+
+class _DbStore:
+    """Small thread-safe persistence helper for ``price_cache``/``price_history``.
+
+    Accepts either a raw :class:`sqlite3.Connection` or a Database-like object
+    exposing ``query(sql, params)`` / ``execute(sql, params)`` (the dev-core
+    ``Database``). If the database is missing or a SQL statement fails, the
+    client keeps working from memory (persistence is best-effort).
+    """
+
+    def __init__(self, db: Any) -> None:
+        self._raw: Optional[sqlite3.Connection] = db if isinstance(db, sqlite3.Connection) else None
+        self._db: Any = None if self._raw is not None else db
+        self._lock = threading.RLock()
+        self._schema_ready = False
+        self._schema_failed = False
+        self._in_raw_tx = False
+        self._query_fn: Optional[Callable[..., Any]] = None
+        self._execute_fn: Optional[Callable[..., Any]] = None
+        if self._db is not None:
+            q = getattr(self._db, "query", None)
+            e = getattr(self._db, "execute", None)
+            if callable(q):
+                self._query_fn = q
+            if callable(e):
+                self._execute_fn = e
+
+    # -- low level ---------------------------------------------------------
+    @property
+    def enabled(self) -> bool:
+        if self._raw is not None:
+            return True
+        return self._query_fn is not None and self._execute_fn is not None and not self._schema_failed
+
+    def _call(self, fn: Callable[..., Any], sql: str, params: Sequence[Any]) -> Any:
+        positional, varargs = _positional_arity(fn)
+        if positional >= 2:
+            return fn(sql, tuple(params))
+        if varargs or not positional:
+            return fn(sql, *params)
+        # One positional parameter: either the whole param tuple or a single value.
+        if len(params) == 1:
+            return fn(sql, params[0])
+        return fn(sql, tuple(params))
+
+    def _execute(self, sql: str, params: Sequence[Any] = ()) -> None:
+        if self._raw is not None:
+            self._raw.execute(sql, tuple(params))
+            if not self._in_raw_tx:
+                self._raw.commit()
+            return
+        if self._execute_fn is None:
+            raise sqlite3.OperationalError("database is not writable")
+        self._call(self._execute_fn, sql, params)
+
+    def _query(self, sql: str, params: Sequence[Any] = ()) -> list[Any]:
+        if self._raw is not None:
+            cur = self._raw.execute(sql, tuple(params))
+            return list(cur.fetchall())
+        if self._query_fn is None:
+            raise sqlite3.OperationalError("database is not queryable")
+        return list(self._call(self._query_fn, sql, params) or [])
+
+    @contextmanager
+    def _transaction(self) -> Any:
+        """Use the Database's transaction helper when available (atomic migration)."""
+        if self._raw is not None:
+            conn = self._raw
+            outer = conn.in_transaction
+            if not outer:
+                conn.execute("BEGIN IMMEDIATE")
+            self._in_raw_tx = True
+            try:
+                yield
+            except BaseException:
+                if not outer:
+                    conn.rollback()
+                raise
+            else:
+                if not outer:
+                    conn.commit()
+            finally:
+                self._in_raw_tx = False
+            return
+        tx = getattr(self._db, "transaction", None)
+        if callable(tx):
+            with tx():
+                yield
+        else:
+            yield
+
+    # -- schema ------------------------------------------------------------
+    def ensure_schema(self) -> bool:
+        """Create/migrate ``price_cache`` to the composite (item_id, platform, crossplay) key.
+
+        The shipped catalog schema has ``PRIMARY KEY (item_id)``. To key the cache by
+        platform/crossplay without losing data we rebuild the table once, copying
+        existing rows. Returns True when the table is ready.
+        """
+        if not self.enabled:
+            return False
+        with self._lock:
+            if self._schema_ready:
+                return True
+            if self._schema_failed:
+                return False
+            try:
+                self._migrate()
+                self._schema_ready = True
+                return True
+            except Exception as exc:  # persistence must never break pricing
+                self._schema_failed = True
+                log.warning("price_cache schema setup failed (memory-only cache): %s", type(exc).__name__)
+                return False
+
+    def _migrate(self) -> None:
+        rows = self._query("PRAGMA table_info(price_cache)")
+        if not rows:
+            self._execute(_CREATE_CACHE_SQL)
+            try:
+                self._execute(_CREATE_CACHE_INDEX_SQL)
+            except Exception:
+                pass
+            return
+        # PRAGMA table_info columns: cid, name, type, notnull, dflt_value, pk (1-based PK order)
+        names: list[str] = [_col(r, 1, "name") for r in rows]
+        pk_pairs: list[tuple[int, str]] = []
+        for r in rows:
+            pk_pos = int(_col(r, 5, "pk") or 0)
+            if pk_pos > 0:
+                pk_pairs.append((pk_pos, _col(r, 1, "name")))
+        pk_pairs.sort()
+        pk_cols = [name for _, name in pk_pairs]
+        if pk_cols == list(_CACHE_INDEX_COLS):
+            return
+        select_exprs: list[str] = []
+        for col in _CACHE_COLUMNS:
+            if col in names:
+                select_exprs.append(f'"{col}"')
+            elif col == "platform":
+                select_exprs.append("'pc'")
+            elif col == "crossplay":
+                select_exprs.append("0")
+            else:
+                select_exprs.append("NULL")
+        cols_sql = ", ".join(f'"{c}"' for c in _CACHE_COLUMNS)
+        select_sql = ", ".join(select_exprs)
+        has_items = bool(
+            self._query("SELECT name FROM sqlite_master WHERE type='table' AND name='items'")
+        )
+        create_sql = _CREATE_CACHE_NEW_SQL
+        if not has_items:
+            # A foreign-key reference to a missing ``items`` table would reject inserts.
+            create_sql = create_sql.replace(
+                ",\n  FOREIGN KEY (item_id) REFERENCES items(id) ON DELETE CASCADE", ""
+            )
+        with self._transaction():
+            self._execute("DROP TABLE IF EXISTS price_cache__new")
+            self._execute(create_sql)
+            self._execute(
+                f"INSERT OR REPLACE INTO price_cache__new ({cols_sql}) SELECT {select_sql} FROM price_cache"
+            )
+            self._execute("DROP TABLE price_cache")
+            self._execute("ALTER TABLE price_cache__new RENAME TO price_cache")
+        try:
+            self._execute(_CREATE_CACHE_INDEX_SQL)
+        except Exception:
+            pass
+        log.info("price_cache migrated to composite key (item_id, platform, crossplay)")
+
+    # -- rows --------------------------------------------------------------
+    def load(self, key: tuple[str, str, int]) -> Optional[PriceQuote]:
+        if not self.ensure_schema():
+            return None
+        try:
+            rows = self._query(_SELECT_CACHE_SQL, key)
+        except Exception as exc:
+            log.debug("price_cache read failed: %s", type(exc).__name__)
+            return None
+        if not rows:
+            return None
+        return _quote_from_row(key[0], rows[0])
+
+    def save(self, quote: PriceQuote, *, key: tuple[str, str, int], raw: Mapping[str, Any]) -> None:
+        if not self.ensure_schema():
+            return
+        order = raw.get("order") if isinstance(raw.get("order"), Mapping) else {}
+        try:
+            raw_json = json.dumps(raw, ensure_ascii=False, separators=(",", ":"))
+        except (TypeError, ValueError):
+            raw_json = None
+        available = bool(quote.available)
+        params = (
+            quote.item_id,
+            key[1],
+            key[2],
+            int(quote.platinum) if available and quote.platinum is not None else None,
+            int(quote.per_trade) if available else None,
+            float(quote.unit_price) if available and quote.unit_price is not None else None,
+            int(quote.quantity) if available and quote.quantity is not None else None,
+            order.get("seller") if available else None,
+            quote.seller_status if available else None,
+            order.get("seller_platform") if available else None,
+            order.get("order_updated_at") if available else None,
+            int(quote.fetched_at) if quote.fetched_at is not None else int(time.time()),
+            "top",
+            1 if quote.stale else 0,
+            quote.error,
+            raw_json,
+        )
+        try:
+            self._execute(_UPSERT_CACHE_SQL, params)
+        except Exception as exc:
+            log.debug("price_cache write failed: %s", type(exc).__name__)
+            return
+        if available:
+            try:
+                self._execute(
+                    _INSERT_HISTORY_SQL,
+                    (
+                        quote.item_id,
+                        int(quote.fetched_at) if quote.fetched_at is not None else int(time.time()),
+                        int(quote.platinum) if quote.platinum is not None else None,
+                        int(quote.per_trade),
+                        float(quote.unit_price) if quote.unit_price is not None else None,
+                        quote.seller_status,
+                        "top",
+                    ),
+                )
+            except Exception as exc:
+                log.debug("price_history write failed: %s", type(exc).__name__)
+
+
+def _quote_from_row(item_id: str, row: Any) -> PriceQuote:
+    """Build a PriceQuote from a ``price_cache`` row (dict, sqlite3.Row or tuple)."""
+    names = (
+        "min_price",
+        "per_trade",
+        "min_price_unit",
+        "quantity",
+        "seller_status",
+        "fetched_at",
+        "stale",
+        "error",
+        "source",
+        "raw_json",
+    )
+    if isinstance(row, Mapping):
+        vals = [row.get(n) for n in names]
+    else:
+        vals = list(tuple(row)[:10])
+        if len(vals) < 10:
+            vals.extend([None] * (10 - len(vals)))
+    (
+        min_price,
+        per_trade,
+        min_price_unit,
+        quantity,
+        seller_status,
+        fetched_at,
+        stale,
+        error,
+        _source,
+        _raw_json,
+    ) = vals
+    available = min_price is not None
+    return PriceQuote(
+        item_id=item_id,
+        available=available,
+        platinum=int(min_price) if available else None,
+        per_trade=int(per_trade) if per_trade else 1,
+        unit_price=float(min_price_unit) if available and min_price_unit is not None else None,
+        seller_status=seller_status if available else None,
+        quantity=int(quantity) if available and quantity is not None else None,
+        fetched_at=int(fetched_at) if fetched_at is not None else None,
+        stale=bool(stale),
+        error=error,
+    )
+
+
+# ---------------------------------------------------------------------------
+# In-flight bookkeeping
+# ---------------------------------------------------------------------------
+@dataclass
+class _Entry:
+    quote: PriceQuote
+    expires_at: float
+
+
+class _Flight:
+    __slots__ = ("event", "quote", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.quote: Optional[PriceQuote] = None
+        self.error: Optional[BaseException] = None
+
+
+def _format_error(exc: BaseException) -> str:
+    if isinstance(exc, MarketHttpError):
+        return f"HTTP {exc.status}"
+    if isinstance(exc, MarketResponseError):
+        return f"bad response: {exc}"
+    if isinstance(exc, requests.RequestException):
+        return f"network error: {type(exc).__name__}"
+    if isinstance(exc, MarketError):
+        return str(exc) or type(exc).__name__
+    return f"{type(exc).__name__}: {exc}"[:200]
+
+
+# ---------------------------------------------------------------------------
+# MarketClient
+# ---------------------------------------------------------------------------
+class MarketClient:
+    """Cheapest online sell-order quotes from Warframe.Market v2.
+
+    Parameters
+    ----------
+    db:
+        Either a dev-core ``Database`` (duck-typed: ``query(sql, params)`` /
+        ``execute(sql, params)``) or a raw :class:`sqlite3.Connection`, or None
+        for a memory-only cache. The ``price_cache`` table is created/migrated
+        lazily to the composite key ``(item_id, platform, crossplay)``. The
+        shipped asset database itself is never modified (only the runtime copy).
+    catalog:
+        Object with ``get_item(item_id)`` and/or ``get_item_by_slug(slug)``
+        (dev-core ``Catalog``). Only used to fill in an omitted slug/id.
+    crossplay:
+        ``False`` = same selection as the anonymous warframe.market site (PC only);
+        ``True`` = include console/mobile sellers.
+    ttl:
+        Quote freshness in seconds (default 45; research recommends 30-60).
+    rate_limit_rps:
+        Outgoing request limit (default 3.0 req/s as documented by Market).
+
+    Thread-safety: all public methods may be called from any thread. HTTP calls
+    are serialized; cache state is guarded by a lock; at most one fetch per
+    cache key is in flight (single-flight).
+    """
+
+    def __init__(
+        self,
+        db: Any,
+        catalog: Any,
+        crossplay: bool = False,
+        ttl: float = DEFAULT_TTL,
+        rate_limit_rps: float = DEFAULT_RATE_LIMIT_RPS,
+        *,
+        platform: str = PLATFORM,
+        user_agent: str = USER_AGENT,
+        base_url: str = API_BASE,
+        timeout: float = 15.0,
+        max_retries: int = 2,
+        backoff_base: float = 0.5,
+        max_backoff: float = 8.0,
+        failure_ttl: float = 30.0,
+        session: Any = None,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
+        prefetch_workers: int = 1,
+    ) -> None:
+        if ttl <= 0:
+            raise ValueError("ttl must be > 0")
+        if max_retries < 0:
+            raise ValueError("max_retries must be >= 0")
+        self.crossplay = bool(crossplay)
+        self.ttl = float(ttl)
+        self.rate_limit_rps = float(rate_limit_rps)
+        self.platform = str(platform or PLATFORM).lower()
+        self.user_agent = user_agent
+        self.base_url = base_url.rstrip("/")
+        self.timeout = float(timeout)
+        self.max_retries = int(max_retries)
+        self.backoff_base = float(backoff_base)
+        self.max_backoff = float(max_backoff)
+        self.failure_ttl = float(failure_ttl)
+        self._catalog = catalog
+        self._sleep = sleep
+        self._clock = clock
+        self._wall = wall_clock
+        self._limiter = RateLimiter(rate_limit_rps, clock=clock, sleep=sleep)
+        self._session = session if session is not None else requests.Session()
+        self._own_session = session is None
+        self._http_lock = threading.Lock()
+        self._store = _DbStore(db)
+
+        self._state_lock = threading.RLock()
+        self._mem: dict[tuple[str, str, int], _Entry] = {}
+        self._flights: dict[tuple[str, str, int], _Flight] = {}
+        self._failures: dict[tuple[str, str, int], tuple[float, str]] = {}
+
+        self._queue: "queue.Queue[Optional[tuple[tuple[str, str, int], str, str, bool]]]" = queue.Queue()
+        self._queued: set[tuple[str, str, int]] = set()
+        self._worker: Optional[threading.Thread] = None
+        self._worker_lock = threading.Lock()
+        self._prefetch_workers = max(1, int(prefetch_workers))
+        self._closed = False
+
+    # -- public properties -------------------------------------------------
+    @property
+    def platform_key(self) -> str:
+        return self.platform
+
+    def __enter__(self) -> "MarketClient":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Stop the prefetch worker and close the HTTP session (idempotent)."""
+        with self._worker_lock:
+            if self._closed:
+                return
+            self._closed = True
+            worker = self._worker
+            self._worker = None
+        if worker is not None:
+            self._queue.put(None)
+            worker.join(timeout=2.0)
+        if self._own_session:
+            try:
+                self._session.close()
+            except Exception:
+                pass
+
+    def set_crossplay(self, crossplay: bool) -> None:
+        """Switch the Crossplay header; caches are keyed per crossplay flag."""
+        self.crossplay = bool(crossplay)
+
+    def clear_cache(self) -> None:
+        """Drop the in-memory cache (the persisted price_cache is kept)."""
+        with self._state_lock:
+            self._mem.clear()
+            self._failures.clear()
+
+    # -- item resolution ---------------------------------------------------
+    def _catalog_lookup(self, *, item_id: Optional[str] = None, slug: Optional[str] = None) -> dict[str, Any]:
+        cat = self._catalog
+        if cat is None:
+            return {}
+        if item_id:
+            for name in ("get_item", "get_item_by_id"):
+                fn = getattr(cat, name, None)
+                if callable(fn):
+                    try:
+                        row = fn(item_id)
+                    except Exception:
+                        row = None
+                    if row:
+                        return _as_dict(row)
+        if slug:
+            fn = getattr(cat, "get_item_by_slug", None)
+            if callable(fn):
+                try:
+                    row = fn(slug)
+                except Exception:
+                    row = None
+                if row:
+                    return _as_dict(row)
+        return {}
+
+    def _resolve_item(self, item: Any) -> tuple[Optional[str], Optional[str]]:
+        """Return ``(item_id, slug)`` from a catalog dict, an id or a slug."""
+        item_id: Optional[str] = None
+        slug: Optional[str] = None
+        if isinstance(item, Mapping):
+            raw_id = item.get("id") or item.get("item_id")
+            raw_slug = item.get("slug")
+            item_id = str(raw_id) if raw_id else None
+            slug = str(raw_slug) if raw_slug else None
+            if item_id and not slug:
+                row = self._catalog_lookup(item_id=item_id)
+                slug = row.get("slug") or None
+            elif slug and not item_id:
+                row = self._catalog_lookup(slug=slug)
+                item_id = (row.get("id") or row.get("item_id")) or None
+        elif isinstance(item, str):
+            row = self._catalog_lookup(item_id=item)
+            if row:
+                item_id = str(row.get("id") or row.get("item_id") or item)
+                slug = str(row.get("slug")) if row.get("slug") else None
+            else:
+                row = self._catalog_lookup(slug=item)
+                if row:
+                    item_id = str(row.get("id") or row.get("item_id")) if (row.get("id") or row.get("item_id")) else None
+                    slug = str(row.get("slug") or item)
+                else:
+                    item_id = item
+                    slug = None
+        else:
+            # Tolerant fallback for sqlite3.Row and similar mappings.
+            try:
+                d = dict(item)
+                return self._resolve_item(d)
+            except Exception:
+                return (None, None)
+        return (item_id or None, slug or None)
+
+    # -- quoting -----------------------------------------------------------
+    def get_quote(self, item: Any, force: bool = False) -> PriceQuote:
+        """Return the cheapest online sell-order quote for ``item``.
+
+        ``item`` is a catalog dict (``id``/``slug``), an item id or a slug.
+        Fresh cache hits return immediately; ``force=True`` bypasses freshness
+        (but still coalesces with an in-flight request for the same key).
+        Errors never raise: they produce a stale cached quote when possible, or
+        an unavailable quote with ``error`` set.
+        """
+        item_id, slug = self._resolve_item(item)
+        if not item_id:
+            return PriceQuote(
+                item_id="",
+                available=False,
+                fetched_at=int(time.time()),
+                error="invalid item: no item_id",
+            )
+        if not slug:
+            return PriceQuote(
+                item_id=item_id,
+                available=False,
+                fetched_at=int(time.time()),
+                error="no market slug",
+            )
+
+        key = (item_id, self.platform, 1 if self.crossplay else 0)
+        now_wall = self._wall()
+
+        with self._state_lock:
+            entry = self._mem.get(key)
+            if entry is not None and entry.expires_at > now_wall and not force:
+                return replace(entry.quote)
+            if not force:
+                failure = self._failures.get(key)
+                if failure is not None and failure[0] > now_wall:
+                    stale = self._stale_from_memory_locked(key, failure[1])
+                    if stale is not None:
+                        return replace(stale)
+                    # No memory entry: fall back to the persisted last-good quote
+                    # (or a plain error quote) without hitting the API again.
+                    return self._stale_or_error(key, item_id, failure[1])
+            flight = self._flights.get(key)
+            leader = flight is None
+            if leader:
+                flight = _Flight()
+                self._flights[key] = flight
+
+        if not leader:
+            # Another thread is already fetching this key: wait for its result.
+            flight.event.wait(timeout=self.timeout + self.max_backoff * (self.max_retries + 1) + 5.0)
+            if flight.quote is not None:
+                return replace(flight.quote)
+            return self._stale_or_error(key, item_id, _format_error(flight.error) if flight.error else "request failed")
+
+        quote: Optional[PriceQuote] = None
+        try:
+            quote, raw = self._fetch(slug, item_id)
+        except Exception as exc:  # noqa: BLE001 - public API must not raise
+            err = _format_error(exc)
+            log.info("quote failed for %s: %s", slug, err)
+            with self._state_lock:
+                self._failures[key] = (self._wall() + self.failure_ttl, err)
+            quote = self._stale_or_error(key, item_id, err)
+        else:
+            with self._state_lock:
+                self._failures.pop(key, None)
+                self._mem[key] = _Entry(quote=quote, expires_at=self._wall() + self.ttl)
+            try:
+                self._store.save(quote, key=key, raw=raw)
+            except Exception as exc:  # pragma: no cover - defensive
+                log.debug("price_cache save failed: %s", type(exc).__name__)
+        finally:
+            with self._state_lock:
+                flight.quote = quote
+                flight.error = None
+                self._flights.pop(key, None)
+                flight.event.set()
+        return replace(quote)
+
+    def cached_quote(
+        self, item_id: str, *, crossplay: Optional[bool] = None, include_stale: bool = True
+    ) -> Optional[PriceQuote]:
+        """Return the last known quote for ``item_id`` without any network call.
+
+        Expired entries are returned with ``stale=True`` (unless
+        ``include_stale=False``). Returns None when nothing is cached.
+        """
+        key = (
+            str(item_id),
+            self.platform,
+            1 if (self.crossplay if crossplay is None else bool(crossplay)) else 0,
+        )
+        now_wall = self._wall()
+        with self._state_lock:
+            entry = self._mem.get(key)
+        if entry is None:
+            persisted = self._store.load(key)
+            if persisted is None:
+                return None
+            expires_at = (persisted.fetched_at or 0) + self.ttl
+            entry = _Entry(quote=persisted, expires_at=expires_at)
+            with self._state_lock:
+                self._mem.setdefault(key, entry)
+        fresh = entry.expires_at > now_wall
+        if not fresh and not include_stale:
+            return None
+        out = replace(entry.quote)
+        if not fresh:
+            out.stale = True
+        return out
+
+    # -- prefetch ----------------------------------------------------------
+    def prefetch(self, items: Iterable[Any], force: bool = False) -> int:
+        """Queue background refreshes for ``items``; returns how many were queued.
+
+        Items already fresh in cache, already queued, or currently being
+        fetched are skipped. The worker uses the same rate limiter as
+        :meth:`get_quote`, so total request throughput stays <= rate_limit_rps.
+        """
+        if self._closed:
+            return 0
+        queued = 0
+        now_wall = self._wall()
+        for item in items or ():
+            item_id, slug = self._resolve_item(item)
+            if not item_id or not slug:
+                continue
+            key = (item_id, self.platform, 1 if self.crossplay else 0)
+            with self._state_lock:
+                entry = self._mem.get(key)
+                if not force and entry is not None and entry.expires_at > now_wall:
+                    continue
+                if key in self._queued or key in self._flights:
+                    continue
+                self._queued.add(key)
+            self._queue.put((key, slug, item_id, force))
+            queued += 1
+        if queued:
+            self._ensure_worker()
+        return queued
+
+    def wait_prefetch(self, timeout: Optional[float] = None) -> bool:
+        """Block until the prefetch queue is drained. Returns False on timeout."""
+        if self._worker is None:
+            return True
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._queue.all_tasks_done:
+            while self._queue.unfinished_tasks:
+                if deadline is None:
+                    self._queue.all_tasks_done.wait()
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    self._queue.all_tasks_done.wait(remaining)
+        return True
+
+    def _ensure_worker(self) -> None:
+        with self._worker_lock:
+            if self._closed or self._worker is not None:
+                return
+            worker = threading.Thread(
+                target=self._prefetch_loop,
+                name="havvframe-market-prefetch",
+                daemon=True,
+            )
+            self._worker = worker
+            worker.start()
+
+    def _prefetch_loop(self) -> None:
+        while True:
+            task = self._queue.get()
+            try:
+                if task is None:
+                    return
+                key, slug, item_id, force = task
+                with self._state_lock:
+                    self._queued.discard(key)
+                try:
+                    self.get_quote({"id": item_id, "slug": slug}, force=force)
+                except Exception as exc:  # pragma: no cover - defensive
+                    log.debug("prefetch failed for %s: %s", slug, _format_error(exc))
+            finally:
+                self._queue.task_done()
+
+    # -- stale / error fallbacks ------------------------------------------
+    def _stale_from_memory_locked(
+        self, key: tuple[str, str, int], error: Optional[str] = None
+    ) -> Optional[PriceQuote]:
+        entry = self._mem.get(key)
+        if entry is None:
+            return None
+        return replace(entry.quote, stale=True, error=error)
+
+    def _stale_or_error(self, key: tuple[str, str, int], item_id: str, error: str) -> PriceQuote:
+        """Last good quote (memory, then DB) marked stale, else unavailable+error."""
+        with self._state_lock:
+            entry = self._mem.get(key)
+            if entry is not None:
+                return replace(entry.quote, stale=True, error=error)
+        persisted = self._store.load(key)
+        if persisted is not None:
+            stale = replace(persisted, stale=True, error=error)
+            with self._state_lock:
+                self._mem.setdefault(key, _Entry(quote=stale, expires_at=0.0))
+            return stale
+        return PriceQuote(
+            item_id=item_id,
+            available=False,
+            fetched_at=None,
+            stale=False,
+            error=error,
+        )
+
+    # -- HTTP --------------------------------------------------------------
+    def _headers(self) -> dict[str, str]:
+        return {
+            "User-Agent": self.user_agent,
+            "Accept": "application/json",
+            "Accept-Encoding": "gzip",
+            "Language": "ru",
+            "Platform": self.platform,
+            "Crossplay": "true" if self.crossplay else "false",
+        }
+
+    def _fetch(self, slug: str, item_id: str) -> tuple[PriceQuote, dict[str, Any]]:
+        url = f"{self.base_url}{TOP_PATH.format(slug=urlquote(slug, safe=''))}"
+        headers = self._headers()
+        attempts = self.max_retries + 1
+        last_error: Optional[BaseException] = None
+        for attempt in range(attempts):
+            self._limiter.acquire()
+            retry_after: Optional[float] = None
+            try:
+                with self._http_lock:
+                    response = self._session.get(url, headers=headers, timeout=self.timeout)
+                status = int(getattr(response, "status_code", 0) or 0)
+            except requests.RequestException as exc:
+                last_error = exc
+            except Exception as exc:  # e.g. fake session / transport bug
+                last_error = exc
+            else:
+                if status == 200:
+                    try:
+                        payload = response.json()
+                    except Exception as exc:  # invalid JSON
+                        last_error = MarketResponseError("invalid JSON")
+                        _ = exc
+                    else:
+                        try:
+                            return self._parse_top(payload, item_id)
+                        except MarketResponseError as exc:
+                            # Truncated/mangled responses are transient too: retry with backoff.
+                            last_error = exc
+                elif status in RETRYABLE_STATUSES:
+                    last_error = MarketHttpError(status)
+                    retry_after = _parse_retry_after(getattr(response, "headers", None))
+                else:
+                    raise MarketHttpError(status)
+            if attempt < attempts - 1:
+                delay = self.backoff_base * (2 ** attempt)
+                if retry_after is not None:
+                    delay = retry_after
+                delay = max(0.0, min(delay, self.max_backoff))
+                log.debug("market retry %d/%d for %s after %s", attempt + 1, attempts - 1, slug, _format_error(last_error) if last_error else "error")
+                if delay > 0:
+                    self._sleep(delay)
+        if last_error is None:  # pragma: no cover - loop always sets it
+            last_error = MarketError("request failed")
+        raise last_error
+
+    def _parse_top(self, payload: Any, item_id: str) -> tuple[PriceQuote, dict[str, Any]]:
+        if not isinstance(payload, Mapping):
+            raise MarketResponseError("payload is not an object")
+        api_error = payload.get("error")
+        if api_error:
+            raise MarketResponseError("API error")
+        data = payload.get("data")
+        if not isinstance(data, Mapping):
+            raise MarketResponseError("missing data")
+        if "sell" not in data:
+            raise MarketResponseError("missing sell list")
+        sell = data.get("sell") or []
+        if not isinstance(sell, Sequence) or isinstance(sell, (str, bytes)):
+            raise MarketResponseError("malformed sell list")
+        buy = data.get("buy")
+        if not isinstance(buy, Sequence) or isinstance(buy, (str, bytes)):
+            buy = []
+        now = int(self._wall())
+        raw: dict[str, Any] = {
+            "platform": self.platform,
+            "crossplay": self.crossplay,
+            "fetched_at": now,
+            "sell": [_slim_order(o) for o in sell[:5] if isinstance(o, Mapping)],
+            "buy": [_slim_order(o) for o in buy[:5] if isinstance(o, Mapping)],
+            "order": {},
+        }
+        if not sell:
+            # No online sellers: a valid, negative-cacheable answer (not an error).
+            return (
+                PriceQuote(
+                    item_id=item_id,
+                    available=False,
+                    per_trade=1,
+                    fetched_at=now,
+                    stale=False,
+                    error=None,
+                ),
+                raw,
+            )
+        order = sell[0]
+        if not isinstance(order, Mapping):
+            raise MarketResponseError("malformed sell order")
+        try:
+            platinum = int(order["platinum"])
+            per_trade = int(order.get("perTrade") or 1)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise MarketResponseError("malformed platinum/perTrade") from exc
+        if per_trade <= 0:
+            per_trade = 1
+        user = order.get("user") if isinstance(order.get("user"), Mapping) else {}
+        quantity: Optional[int]
+        try:
+            quantity = int(order["quantity"]) if order.get("quantity") is not None else None
+        except (TypeError, ValueError):
+            quantity = None
+        status = user.get("status")
+        status = str(status) if status is not None else None
+        raw["order"] = {
+            "seller": user.get("ingameName"),
+            "seller_platform": user.get("platform"),
+            "order_updated_at": order.get("updatedAt"),
+        }
+        quote = PriceQuote(
+            item_id=item_id,
+            available=True,
+            platinum=platinum,
+            per_trade=per_trade,
+            unit_price=platinum / per_trade,
+            seller_status=status,
+            quantity=quantity,
+            fetched_at=now,
+            stale=False,
+            error=None,
+        )
+        return quote, raw
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+def _as_dict(row: Any) -> dict[str, Any]:
+    if isinstance(row, dict):
+        return row
+    if isinstance(row, Mapping):
+        return dict(row)
+    try:
+        return dict(row)
+    except Exception:
+        return {}
+
+
+def _col(row: Any, index: int, name: str) -> Any:
+    """Column access that works for both dict rows (dev-core Database) and tuples."""
+    if isinstance(row, Mapping):
+        return row.get(name)
+    return row[index]
+
+
+def _slim_order(order: Mapping[str, Any]) -> dict[str, Any]:
+    """Public, PII-free projection of an order for the raw_json cache snapshot."""
+    user = order.get("user") if isinstance(order.get("user"), Mapping) else {}
+    return {
+        "platinum": order.get("platinum"),
+        "perTrade": order.get("perTrade"),
+        "quantity": order.get("quantity"),
+        "updatedAt": order.get("updatedAt"),
+        "status": user.get("status"),
+        "platform": user.get("platform"),
+        "crossplay": user.get("crossplay"),
+    }
+
+
+def _parse_retry_after(headers: Any) -> Optional[float]:
+    if headers is None:
+        return None
+    try:
+        raw = headers.get("Retry-After")
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if value < 0:
+        return None
+    return min(value, 10.0)

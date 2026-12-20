@@ -1,0 +1,36 @@
+{
+  "note": "Assembled real Windows OCR (ru-RU) cell texts from the live Meso Y2 relic refinement screen of the RU client (non-PII: reward names only). Kept in assets/fixtures so tests/core/test_matching.py does not depend on the private research/ folder.",
+  "relic": "Meso Y2",
+  "assembled_cells": [
+    {
+      "cell": "top-left",
+      "ocr_text": "Чертё : Джайра Прайм: Система",
+      "expected_slug": "gyre_prime_systems_blueprint"
+    },
+    {
+      "cell": "top-middle",
+      "ocr_text": "Че тёж: Лекс Прайм",
+      "expected_slug": "lex_prime_blueprint"
+    },
+    {
+      "cell": "top-right",
+      "ocr_text": "Бронко Прайм: Приёмник",
+      "expected_slug": "bronco_prime_receiver"
+    },
+    {
+      "cell": "bottom-left",
+      "ocr_text": "айкю Прайм: Верхнее Плечо",
+      "expected_slug": "daikyu_prime_upper_limb"
+    },
+    {
+      "cell": "bottom-middle",
+      "ocr_text": "ртё Стинбкслрайм: Каркас",
+      "expected_slug": "styanax_prime_chassis_blueprint"
+    },
+    {
+      "cell": "bottom-right",
+      "ocr_text": "теж: Прайм: Нейрооптика",
+      "expected_slug": "yareli_prime_neuroptics_blueprint"
+    }
+  ]
+}
