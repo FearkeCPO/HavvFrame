@@ -11,8 +11,9 @@ HUD наград: починены «одна “?”-плашка вместо 
 ### Fixed
 
 - **RMI-анонс не считается `open`** (`game/ee_log.py`): `OpenVoidProjectionRewardScreenRMI` → отдельный
-  kind `open_rmi`. Он по-прежнему открывает state machine, но **не взводит OCR-watchdog** (watchdog —
-  только по `Relic rewards initialized` / `PostMigration`). Live 23:25:46.805 RMI пришёл за 5.008 с до
+  kind `open_rmi`. Он по-прежнему открывает state machine, но **не взводит короткий 2-с OCR-watchdog**
+  (тот — только по `Relic rewards initialized` / `PostMigration`); для RMI без init/Got есть длинный 8-с
+  fallback. Live 23:25:46.805 RMI пришёл за 5.008 с до
   настоящего экрана (init 23:25:51.011, `Got rewards` 23:25:51.309) — watchdog срабатывал через 1 с,
   и OCR шёл по предыдущему экрану / анимации появления карточек.
 - **watchdog 1.0 → 2.0 с**: `Got rewards` обычно через 0.26–0.52 с после init, но 22:10 было 1.117 с —
@@ -36,7 +37,7 @@ HUD наград: починены «одна “?”-плашка вместо 
   `method` в adopt-логе.
 - **Ревью-фиксы** (`docs/dev/review_0313.md`): 0-ok text-раскладка больше не затирает валидный
   underline-«?» HUD (Requiem 3 карточки — ложный text-fit 4 @0.80 не скрывает его навсегда);
-  длинный 6-секундный RMI-fallback (RMI с потерянными init+Got всё же получит OCR); 20-секундный
+  длинный 8-секундный RMI-fallback (RMI с потерянными init+Got всё же получит OCR); 20-секундный
   OPEN-таймаут стартует от настоящего `open`, а не от RMI; `refresh_ready` обновляет `_last_ready`.
 - Тесты: +18 (`test_ee_log` — `open_rmi`/counts; `test_ocr_watch` — adopt 1→4, 4×2→3×2, 4×2→3×3, late Got
   restart, дубль Got, 3→4 0-ok hidden; `test_app_resilience` — RMI без watchdog, RMI→init→ready,

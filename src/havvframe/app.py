@@ -204,7 +204,7 @@ class HavvFrameApp(QObject):
         self.open_watchdog_delay = 2.0
         #: 0.3.13: `open_rmi` is a pre-announcement — it only arms this LONG fallback
         #: (normally init/Got arrive well within it; covers RMI with lost init+Got).
-        self.rmi_watchdog_delay = 6.0
+        self.rmi_watchdog_delay = 8.0
         self._watchdog_mode = False
         #: 0.3.13: READY came from the open watchdog (no real `Got rewards` yet).
         #: Kept until a real `Got rewards` arrives (restart OCR once) or on close.
@@ -517,7 +517,7 @@ class HavvFrameApp(QObject):
             if self.state_machine.state == OPEN:
                 self._arm_open_watchdog()
         elif ev.kind == "open_rmi":
-            # RMI alone: only a LONG fallback (6 s), so a lost init+Got still gets
+            # RMI alone: only a LONG fallback (8 s), so a lost init+Got still gets
             # an OCR attempt (review R2).  init restarts the timer to 2 s; ready
             # stops it.
             if self.state_machine.state == OPEN and not self._open_watchdog.isActive():
@@ -795,7 +795,7 @@ class HavvFrameApp(QObject):
         so the single `Got rewards` line is not a reliable trigger.  `open` (Relic
         rewards initialized) precedes `Got rewards` by 0.3-0.5 s normally (1.1 s was
         seen), hence the 2.0 s delay; by then the cards are rendered.  `open_rmi`
-        arms only a long 6 s fallback (0.3.13).
+        arms only a long 8 s fallback (0.3.13).
         A screen without rewards (a "stay/extract" prompt that gets force-closed)
         produces 0 recognised cards and is then NOT shown (see _handle_ocr_done).
         """

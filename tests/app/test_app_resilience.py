@@ -253,7 +253,7 @@ def test_open_rmi_does_not_arm_watchdog_but_opens_state(make_app):
     app._handle_ee_event(rmi, source="file")
     assert app.state_machine.state == "screen_open"
     assert app._open_watchdog.isActive(), "RMI arms only the LONG fallback"
-    assert app._open_watchdog.interval() == 6000, "RMI must not arm the short 2 s watchdog"
+    assert app._open_watchdog.interval() == 8000, "RMI must not arm the short 2 s watchdog"
 
     init = EELogEvent(
         "open", "39293.828 Script [Info]: ProjectionRewardChoice.lua: Relic rewards initialized"
@@ -291,7 +291,7 @@ def test_rmi_then_real_open_is_not_stale_and_ready_arrives_normally(make_app, wa
         source="file",
     )
     assert app.state_machine.state == "screen_open"
-    assert app._open_watchdog.interval() == 6000  # long RMI fallback only
+    assert app._open_watchdog.interval() == 8000  # long RMI fallback only
 
     app._handle_ee_event(
         EELogEvent("open", "39293.828 Script [Info]: ProjectionRewardChoice.lua: Relic rewards initialized"),
@@ -337,7 +337,7 @@ def test_rmi_then_got_rewards_without_init_triggers_ocr(make_app, wait_until):
         source="file",
     )
     assert app.state_machine.state == "screen_open"
-    assert app._open_watchdog.interval() == 6000  # long RMI fallback only
+    assert app._open_watchdog.interval() == 8000  # long RMI fallback only
     app._handle_ee_event(_ready_line(), source="dbwin")
     assert app.state_machine.state == "ready"
     assert wait_until(lambda: len(app._cards) == 2, timeout=5.0)
@@ -369,7 +369,7 @@ def test_rmi_only_long_fallback_starts_ocr(make_app, wait_until):
         EELogEvent("open_rmi", "39288.820 Sys [Info]: VoidProjections: OpenVoidProjectionRewardScreenRMI"),
         source="file",
     )
-    assert app._open_watchdog.isActive() and app._open_watchdog.interval() == 6000
+    assert app._open_watchdog.isActive() and app._open_watchdog.interval() == 8000
     app._on_open_watchdog()  # simulate the long timer firing while still OPEN
     assert app.state_machine.state == "ready" and app._watchdog_mode is True
     assert wait_until(lambda: len(app._cards) == 2, timeout=5.0)

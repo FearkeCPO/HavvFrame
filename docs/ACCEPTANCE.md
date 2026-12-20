@@ -794,7 +794,7 @@ docs/dev/reward_hud_incident_2325.md, docs/dev/ocr_timing_forensics.md.
   (already READY). Watch 6/6 получал 4 карточки, но `len(cards) != len(merged)` (4 != 1) → игнор;
   HUD висел до deadline 23:26:03.6 (~12.6 с). На финальном скриншоте text-fit 4 карточки conf .991,
   Tesseract/Windows 4/4 ok — Tesseract не виноват.
-- **Фиксы**: (A) RMI → `open_rmi` (SM OPEN, watchdog не взводится; watchdog только init/PostMigration);
+- **Фиксы**: (A) RMI → `open_rmi` (SM OPEN; короткий watchdog не взводится — только длинный 8-с fallback; watchdog — по init/PostMigration);
   (B) `open_watchdog_delay` 1.0→2.0 (22:10 init→Got 1.117 с); (C) watch-цикл принимает новый layout:
   new_ok>ok_now и (auto или ≥2 ok); либо 0→0 ok + auto + больше карточек; при уменьшении count —
   new_ok ≥ ok_now+2; (D1) `_watchdog_ready` + `_late_got_rewards`: поздний Got перезапускает OCR
@@ -802,12 +802,12 @@ docs/dev/reward_hud_incident_2325.md, docs/dev/ocr_timing_forensics.md.
   (D2) 0-ok underline-«?»-плашки только при ≥2 карточках (n=1 underline — признак полуотрисованного
   4-card экрана; Requiem — 3 карточки; 1-card — text); (D4) логи `method=`, `new_ok`, `method` в adopt;
   watch attempts 6→8. Плюс hardening: 4×2→3×3 не уменьшает count.
-- **Тесты**: +15: RMI→open_rmi/counts live-лога; RMI без watchdog, RMI→init→ready, ready без open,
+- **Тесты**: +18: RMI→open_rmi/counts live-лога; RMI без watchdog, RMI→init→ready, ready без open,
   RMI→Got без init, delay 2.0; adopt 1→4, 4×2→3×2, 4×2→3×3, 0→0 3→4 hidden (solo), late Got restart,
-  дубль Got; n=1 underline 0 ok скрыт (watchdog/обычный), n=2 виден; refresh_ready, RMI 6 с fallback, R1 (3 underline → 4 text → 3 underline), t_open от init. Итог:
+  дубль Got; n=1 underline 0 ok скрыт (watchdog/обычный), n=2 виден; refresh_ready, RMI 8 с fallback, R1 (3 underline → 4 text → 3 underline), t_open от init. Итог:
   596 passed, 1 skipped; чистый клон — 586 passed, 11 skipped.
 - Ревью (docs/dev/review_0313.md): R1 (затирание underline-HUD) исправлен и покрыт тестом; R2 закрыт
-  6-с RMI-fallback + t_open; R3 (2–3-card ложный underline при 0 ok) — остаточный риск, подтверждения
+  8-с RMI-fallback + t_open; R3 (2–3-card ложный underline при 0 ok) — остаточный риск, подтверждения
   вторым кадром нет; R4 (_last_ready) исправлен.
 - Живых регрессий не ждём: solo `PostMigration` остаётся `open` → watchdog; `ready` работает и без
   `open` (проверено тестом); 0-ok text/fallback по-прежнему скрываются.
