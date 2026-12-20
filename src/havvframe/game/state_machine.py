@@ -37,11 +37,14 @@ Events:
 """
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional, Union
 
 from .ee_log import EELogEvent, parse_ee_line
+
+logger = logging.getLogger("havvframe.game.state_machine")
 
 __all__ = ["IDLE", "OPEN", "READY", "RewardStateMachine", "StateSnapshot"]
 
@@ -196,13 +199,16 @@ class RewardStateMachine:
 
         if kind == "ready":
             if self.state == READY:
+                logger.info("SM ready ignored: already READY")
                 return self.state  # already showing this screen; debounce duplicate
             if self._last_ready is not None and now - self._last_ready < self.ready_debounce:
+                logger.info("SM ready ignored: debounce (%.3fs since last ready)", now - self._last_ready)
                 return self.state
             self.state = READY
             self.t_ready = now
             self._last_ready = now
             self.deadline = now + self.ready_timeout
+            logger.info("SM ready: now=%.3f deadline=%.3f state=READY", now, self.deadline)
             self._visible = False
             pool = list(self.relic_uids)
             local = self.local_reward
@@ -220,6 +226,14 @@ class RewardStateMachine:
 
         if kind in ("close", "reset"):
             was_ready = self.state == READY
+            logger.warning(
+                "SM close/reset: kind=%s was_ready=%s state_before=%s now=%.3f text=%r",
+                kind,
+                was_ready,
+                self.state,
+                now,
+                str(getattr(ev, "text", ""))[:140],
+            )
             self.state = IDLE
             if was_ready:
                 # Debounce a stray "Got rewards" right after the close marker.
@@ -248,6 +262,7 @@ class RewardStateMachine:
     def _expire(self, now: float) -> None:
         if self.state == READY and self.deadline is not None and now >= self.deadline:
             # Safety hide: the close line may have been lost (EE.log flush delay etc.).
+            logger.warning("SM deadline expired: now=%.3f deadline=%.3f", now, self.deadline)
             self._last_ready = now
             if self._visible:
                 self._visible = False

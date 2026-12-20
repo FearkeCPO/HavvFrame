@@ -3,7 +3,7 @@
 HavvFrame itself is released under the [MIT License](LICENSE). It bundles, links against or is
 built with the third-party components below. Each component keeps its own license; nothing in the
 MIT license overrides those terms. Versions match `requirements.txt`, `requirements-dev.txt` and
-the lock-free venv used for the v0.1.1 build (Python 3.11.9 x64).
+the lock-free venv used for the v0.1.2 build (Python 3.11.9 x64).
 
 License identifiers are taken from each distribution's `METADATA` (`License-Expression` / `License`
 fields) in the build venv. Full license texts ship inside the packages / wheels and are available

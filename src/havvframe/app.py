@@ -30,7 +30,7 @@ from .core.matching import RewardMatcher
 from .core.models import InventorySnapshot, RewardCard
 from .game.ee_log import EELogEvent, EELogWatcher
 from .game.debug_output import DebugOutputWatcher, event_timestamp
-from .game.state_machine import READY, RewardStateMachine
+from .game.state_machine import OPEN, READY, RewardStateMachine
 from .inventory.alecaframe import AlecaFrameWatcher, read_alecaframe
 from .inventory.service import InventoryService
 from .market.client import MarketClient
@@ -98,6 +98,15 @@ class HavvFrameApp(QObject):
         self.ocr_initial_delay = 0.6
         self.ocr_retry_delay = 0.5
         self.ocr_max_attempts = 3
+        # EE.log file events older than this (vs the newest line in the same read)
+        # are ignored: the log flushes in bursts, sometimes all at close time.
+        self.stale_event_age = 2.5
+        # "open" watchdog: DBWIN loses ~half of the lines on some systems and the
+        # EE.log can flush 15 s late; `Relic rewards initialized` arrives ~0.5-0.8 s
+        # before `Got rewards`.  If no ready arrives in time, start OCR from open
+        # (the HUD is shown only if at least one card is read - see _handle_ocr_done).
+        self.open_watchdog_delay = 1.0
+        self._watchdog_mode = False
         self._overlay: Optional[HudOverlay] = None
         self._overlay_offset_kwargs = False
         if create_overlay:
@@ -124,6 +133,9 @@ class HavvFrameApp(QObject):
         self._tick_timer = QTimer(self)
         self._tick_timer.setInterval(200)
         self._tick_timer.timeout.connect(self._on_tick)
+        self._open_watchdog = QTimer(self)
+        self._open_watchdog.setSingleShot(True)
+        self._open_watchdog.timeout.connect(self._on_open_watchdog)
 
         self.state_machine = RewardStateMachine(
             on_ready=self._on_screen_ready,
@@ -159,6 +171,7 @@ class HavvFrameApp(QObject):
         self._shutdown = True
         self._selfcheck_token += 1
         self._tick_timer.stop()
+        self._open_watchdog.stop()
         if self._demo_timer is not None:
             self._demo_timer.stop()
             self._demo_timer = None
@@ -345,7 +358,7 @@ class HavvFrameApp(QObject):
             return self._recognizer
 
     # ------------------------------------------------------------------ EE.log / screen
-    def _handle_ee_event(self, ev: EELogEvent) -> None:
+    def _handle_ee_event(self, ev: EELogEvent, source: str = "file") -> None:
         if self._shutdown or ev is None:
             return
         # If DBWIN already delivered this line (or anything newer), the delayed
@@ -353,9 +366,27 @@ class HavvFrameApp(QObject):
         ts = event_timestamp(ev.text)
         if ts is not None and ts <= self._dbwin_last_ts:
             return
+        if source == "file":
+            age = getattr(ev, "batch_age", None)
+            if age is not None and age > self.stale_event_age and ev.kind != "relic_uid":
+                log.info(
+                    "skip stale EE event [file] kind=%s age=%.1fs text=%r",
+                    ev.kind,
+                    age,
+                    str(ev.text)[:140],
+                )
+                return
+        log.info("EE event [%s] kind=%s ts=%s text=%r", source, ev.kind, ts, str(ev.text)[:160])
         if self._demo_active and ev.kind in ("open", "ready", "close", "reset"):
             self._end_demo()
+        if ev.kind == "ready":
+            self._watchdog_mode = False
         self.state_machine.handle_event(ev)
+        if ev.kind == "open":
+            if self.state_machine.state == OPEN:
+                self._arm_open_watchdog()
+        elif ev.kind in ("ready", "close", "reset"):
+            self._open_watchdog.stop()
         if ev.kind in ("relic_uid", "open"):
             self._prefetch_current_pool()
         self.status_changed.emit()
@@ -366,7 +397,8 @@ class HavvFrameApp(QObject):
         ts = event_timestamp(ev.text)
         if ts is not None and ts <= self._dbwin_last_ts:
             return  # duplicate / older than what DBWIN already delivered
-        self._handle_ee_event(ev)
+        log.info("EE event [dbwin] kind=%s ts=%s text=%r", ev.kind, ts, str(ev.text)[:160])
+        self._handle_ee_event(ev, source="dbwin")
         if ts is not None and ts > self._dbwin_last_ts:
             self._dbwin_last_ts = ts
 
@@ -386,6 +418,14 @@ class HavvFrameApp(QObject):
 
     def _on_screen_ready(self, pool: list[str], local: Optional[str]) -> None:
         """State machine callback: the reward screen is fully populated."""
+        self._open_watchdog.stop()
+        log.info(
+            "on_ready: pool=%d local=%s session=%d state=%s",
+            len(pool or []),
+            bool(local),
+            self._session,
+            self.state_machine.state,
+        )
         if self._shutdown or self._overlay is None:
             return
         if self._demo_active:
@@ -406,6 +446,7 @@ class HavvFrameApp(QObject):
                 pass
 
         def work() -> None:
+            log.info("OCR worker started (token=%d, pool=%d)", token, len(pool_items or []))
             try:
                 time.sleep(self.ocr_initial_delay)
                 best_cards: Optional[list[RewardCard]] = None
@@ -414,8 +455,10 @@ class HavvFrameApp(QObject):
                 attempts = max(1, int(self.ocr_max_attempts))
                 for attempt in range(attempts):
                     if self._session != token:
+                        log.info("OCR worker: session changed before attempt %d; abort", attempt + 1)
                         return  # screen closed / new screen / demo ended
                     recognizer = self._get_recognizer()
+                    log.info("OCR worker: capture + recognize (attempt %d/%d)", attempt + 1, attempts)
                     cards = recognizer.recognize(pool=pool_items, local_item=local)
                     layout = getattr(recognizer, "last_layout", None)
                     # v0.1.1: the recognizer returns 1–4 cards (solo / 2 / 3 / 4 players).
@@ -443,11 +486,46 @@ class HavvFrameApp(QObject):
                     self._last_layout = best_layout
                     self._ocr_done.emit(token, best_cards)
             except Exception as exc:  # noqa: BLE001
-                log.warning("OCR failed: %s: %s", type(exc).__name__, exc)
+                log.exception("OCR failed: %s: %s", type(exc).__name__, exc)
+                self._ocr_failed.emit(token, f"{type(exc).__name__}: {exc}")
+            except BaseException as exc:  # noqa: BLE001 - e.g. asyncio.CancelledError
+                # Never let a worker die silently (windowed exe has no stderr).
+                log.exception("OCR worker crashed: %s: %s", type(exc).__name__, exc)
                 self._ocr_failed.emit(token, f"{type(exc).__name__}: {exc}")
 
         threading.Thread(target=work, name="havvframe-ocr", daemon=True).start()
         log.info("reward screen ready: pool=%d local=%s", len(pool_items or []), bool(local))
+
+    # ------------------------------------------------------------------ open watchdog
+    def _arm_open_watchdog(self) -> None:
+        """Start (or restart) the fallback OCR timer for an `open` event."""
+        delay_ms = int(max(100, int(self.open_watchdog_delay * 1000)))
+        self._open_watchdog.start(delay_ms)
+
+    def _on_open_watchdog(self) -> None:
+        """No `Got rewards` arrived after `open` - try OCR starting from the open event.
+
+        DBWIN loses some lines on some systems and EE.log can be flushed 15 s late,
+        so the single `Got rewards` line is not a reliable trigger.  `open` comes
+        ~0.5-0.8 s earlier; by the time this timer fires the cards are rendered.
+        A screen without rewards (a "stay/extract" prompt that gets force-closed)
+        produces 0 recognised cards and is then NOT shown (see _handle_ocr_done).
+        """
+        if self._shutdown or self._demo_active:
+            return
+        if self.state_machine.state != OPEN:
+            return
+        log.info(
+            "open watchdog: no 'Got rewards' within %.1fs - trying OCR from 'open'",
+            self.open_watchdog_delay,
+        )
+        self._watchdog_mode = True
+        self.state_machine.handle_event(
+            EELogEvent("ready", "watchdog: open + %.1fs" % self.open_watchdog_delay)
+        )
+        if self.state_machine.state != READY:
+            self._watchdog_mode = False
+            log.info("open watchdog: state is %s (not ready) - skipped", self.state_machine.state)
 
     def _on_show(self) -> None:
         if self._overlay is not None and self._cards:
@@ -458,6 +536,17 @@ class HavvFrameApp(QObject):
             self._overlay.hide_overlay()
 
     def _on_close(self) -> None:
+        self._open_watchdog.stop()
+        self._watchdog_mode = False
+        log.warning(
+            "on_close: session %d -> %d; sm.state=%s focused=%s visible=%s cards=%d",
+            self._session,
+            self._session + 1,
+            self.state_machine.state,
+            getattr(self.state_machine, "focused", "?"),
+            getattr(self.state_machine, "_visible", "?"),
+            len(self._cards),
+        )
         self._session += 1
         self._cards = []
         self._last_layout = None
@@ -515,6 +604,20 @@ class HavvFrameApp(QObject):
         if not self._demo_active and not self.state_machine.is_ready:
             return
         out = list(cards)  # type: ignore[arg-type]
+        if self._watchdog_mode:
+            self._watchdog_mode = False
+            ok_count = sum(1 for c in out if c.status == "ok")
+            if ok_count == 0:
+                log.info(
+                    "open watchdog OCR: 0/%d cards recognised - no-reward screen, HUD stays hidden",
+                    len(out),
+                )
+                self._cards = []
+                self._last_layout = None
+                if self._overlay is not None:
+                    self._overlay.clear()
+                return
+            log.info("open watchdog OCR: %d/%d cards ok - showing HUD", ok_count, len(out))
         log.info(
             "OCR result: " + ", ".join(f"{c.index}={c.status}:{c.ru_name or '?'}" for c in out)
         )
@@ -554,6 +657,14 @@ class HavvFrameApp(QObject):
         if self._shutdown or token != self._session:
             return
         if not self._demo_active and not self.state_machine.is_ready:
+            return
+        if self._watchdog_mode:
+            self._watchdog_mode = False
+            log.info("open watchdog OCR failed (%s) - HUD stays hidden", message)
+            self._cards = []
+            self._last_layout = None
+            if self._overlay is not None:
+                self._overlay.clear()
             return
         self._last_layout = None
         self._cards = [RewardCard(index=i, status="unknown") for i in range(4)]
@@ -650,6 +761,9 @@ class HavvFrameApp(QObject):
     # ------------------------------------------------------------------ demo
     def run_demo(self, seconds: float = 15.0, image: Optional[str | Path] = None) -> None:
         """Show the HUD for a fixture screenshot (no game, no EE.log)."""
+        log.info("run_demo called (seconds=%.1f, image=%s, session=%d)", seconds, image, self._session)
+        self._open_watchdog.stop()
+        self._watchdog_mode = False
         if self._overlay is None:
             self.error.emit("Оверлей недоступен")
             return
@@ -682,6 +796,9 @@ class HavvFrameApp(QObject):
         self.status_changed.emit()
 
     def _end_demo(self) -> None:
+        log.info("_end_demo: demo_active=%s session=%d", self._demo_active, self._session)
+        self._open_watchdog.stop()
+        self._watchdog_mode = False
         if self._demo_timer is not None:
             self._demo_timer.stop()
             self._demo_timer = None

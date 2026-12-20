@@ -328,11 +328,29 @@ class EELogWatcher:
             tail = b""
         self._partial = tail
         out: list[EELogEvent] = []
+        times: list[Optional[float]] = []
         for raw in complete:
             text = raw.decode(self.encoding, self.errors).lstrip("\ufeff").rstrip("\r")
             ev = parse_ee_line(text)
             if ev is not None:
                 out.append(ev)
+                m = _TS_RE.match(text)
+                try:
+                    times.append(float(m.group(1)) if m else None)
+                except ValueError:
+                    times.append(None)
+        # "Batch age": how much older an event is than the newest event parsed in
+        # this read.  EE.log is flushed in bursts (observed up to ~15 s late); a
+        # burst can contain `Got rewards` and the much later `Relic reward screen
+        # shut down` together.  The app uses ``batch_age`` to ignore stale
+        # state-changing events instead of starting a session that is already over.
+        numeric = [t for t in times if t is not None]
+        batch_max = max(numeric) if numeric else None
+        for ev, ts in zip(out, times):
+            age = None
+            if batch_max is not None and ts is not None:
+                age = max(0.0, batch_max - ts)
+            object.__setattr__(ev, "batch_age", age)
         for ev in out:
             self._emit(ev)
         return out

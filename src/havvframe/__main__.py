@@ -24,9 +24,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = build_parser().parse_args(argv)
-    from .logging_setup import setup_logging
+    from .logging_setup import install_crash_hooks, setup_logging
 
     setup_logging(args.debug)
+    install_crash_hooks()
     log = logging.getLogger("havvframe.main")
     guard: Optional[SingleInstance] = None
     controller = None

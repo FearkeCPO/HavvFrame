@@ -1,4 +1,4 @@
-# HavvFrame — архитектура (v0.1.1)
+# HavvFrame — архитектура (v0.1.2)
 
 > **Публичный репозиторий:** внутренние артефакты `research/`, `docs/research/`, `docs/dev/`,
 > `live/` и `tests/_tmp/` в него не входят (там приватные данные разведки/разработки).
@@ -89,6 +89,14 @@ payload, "alecaframe")` → нормализация → `inventory_*` в SQLite
   `RewardRecognizer.recognize(pool=…, local_item=…)` (1–4 карточки, до `ocr_max_attempts=3`
   попыток с `ocr_retry_delay=0.5`; лучшая по `(ok_count, score)`), `_last_layout =
   recognizer.last_layout` → `_ocr_done(token, cards)` (устаревшие токены отбрасываются).
+- **Устойчивость к задержкам логов (0.1.2).** `EELogWatcher._feed` помечает каждое событие
+  `batch_age` — на сколько оно старше самой свежей строки того же чтения. `_handle_ee_event`
+  для `source="file"` игнорирует `ready`/`open`/`close`/`reset`/`focus_*`/`local_reward` старше
+  `stale_event_age=2.5 с` (кроме `relic_uid`): пачка `ready + close` из позднего флаша не
+  запускает и не убивает сессию. На `open` (state `screen_open`) взводится `_open_watchdog`
+  (1.0 с): если `Got rewards` не пришёл (DBWIN теряет строки), синтезируется `ready` → OCR;
+  `_watchdog_mode` в `_handle_ocr_done` показывает HUD только при ≥1 `ok`-карточке (экраны без
+  наград остаются без плашек). `ready`/`close`/`reset` снимают таймер.
 - `_handle_ocr_done`: `marks_for_item` + кэш-цена → `_cards` → `HudOverlay.set_cards(cards,
   layout=last_layout)` → фоновые `MarketClient.get_quote` на карточку (`_quote_ready` →
   `_sync_overlay`). `_handle_ocr_failed` → 4 карточки `unknown`, layout=None.
@@ -176,6 +184,7 @@ Warframe / `steamapps\common` / путь к `Warframe.x64.exe`; `WarframeAlready
 фикстурах); `tests/vision` — EE.log, DBWIN, state machine, OCR/матчинг, раскладки 1080p/4K/16:10/
 21:9/UI scale/1–4 карточки, capture, HUD; `tests/market` — Market-клиент (мок HTTP) + opt-in live;
 `tests/app` — конфиг, single-instance, selfcheck, UI smoke, лаунчер, layout propagation.
-Итог v0.1.1 (локально, с research-фикстурами): **483 passed, 1 skipped**; чистый клон без
-`research/`: **475 passed, 9 skipped** (live-тесты пропускаются). CI: `.github/workflows/ci.yml`
+Итог v0.1.2 (локально, с research-фикстурами): **497 passed, 1 skipped**; чистый клон без
+`research/`: **489 passed, 9 skipped** (live-тесты пропускаются; перепроверено перед релизом).
+CI: `.github/workflows/ci.yml`
 (core+market — обязательные; vision+app — advisory: ru-RU OCR не гарантирован на windows-latest).

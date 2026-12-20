@@ -244,7 +244,7 @@ class WindowsOcr:
             return asyncio.run(_go())
         except OcrError:
             raise
-        except Exception as exc:  # noqa: BLE001
+        except BaseException as exc:  # noqa: BLE001 - includes asyncio.CancelledError (BaseException)
             self.last_error = f"{type(exc).__name__}: {exc}"
             raise OcrError(f"Windows OCR failed: {type(exc).__name__}: {exc}") from exc
 

@@ -796,6 +796,19 @@ class HudOverlay(QWidget):
         self._fg_timer.timeout.connect(self._poll_foreground)
 
         self._place_on_screen()
+        # If the user changes the display resolution / moves the primary screen
+        # while HavvFrame is running (e.g. 2560x1440 -> 1920x1080), the overlay
+        # must follow it: otherwise it stays a 1440p window on a 1080p screen and
+        # the plates are drawn at 1440p coordinates (wrong place / clipped).
+        try:
+            app = QGuiApplication.instance()
+            scr = QGuiApplication.primaryScreen() if app is not None else None
+            if scr is not None:
+                scr.geometryChanged.connect(self._on_screen_geometry_changed)
+            if app is not None and hasattr(app, "primaryScreenChanged"):
+                app.primaryScreenChanged.connect(self._on_screen_geometry_changed)
+        except Exception:  # noqa: BLE001
+            pass
 
     # ------------------------------------------------------------------ props
     @property
@@ -893,10 +906,16 @@ class HudOverlay(QWidget):
             scr = QGuiApplication.primaryScreen() if app is not None else None
             if scr is not None:
                 geo = scr.geometry()
-                if geo.width() > 0 and geo.height() > 0:
+                if geo.width() > 0 and geo.height() > 0 and self.geometry() != geo:
                     self.setGeometry(geo)
         except Exception:  # noqa: BLE001
             pass
+
+    def _on_screen_geometry_changed(self, *args: Any) -> None:
+        """Primary screen geometry changed (resolution switch, primary change)."""
+        self._place_on_screen()
+        if self.isVisible():
+            self.update()
 
     # ------------------------------------------------------------------ public API
     def set_cards(
@@ -992,6 +1011,7 @@ class HudOverlay(QWidget):
         want = bool(self._active and self._focus_ok and self._cards)
         if want:
             if not self.isVisible():
+                self._place_on_screen()
                 self.show()
             self.update()
             if self._fg_watch and not self._fg_timer.isActive():
@@ -1024,6 +1044,7 @@ class HudOverlay(QWidget):
 
     # ------------------------------------------------------------------ Qt events
     def showEvent(self, ev: Any) -> None:  # noqa: N802
+        self._place_on_screen()
         super().showEvent(ev)
         try:
             self._hwnd = int(self.winId())
