@@ -50,6 +50,9 @@ _SORT_MODES = [
     ("silver", "Серебро"),
     ("bronze", "Бронза"),
     ("avg", "Среднее значение"),
+    # 0.3.10: cheapest rewards first — the junk relics you crack for Void Traces
+    # («Отголоски Бездны»), not for loot.
+    ("farm", "Для фарма отголосков"),
 ]
 
 
@@ -61,6 +64,8 @@ class RelicsPage(QWidget):
         self._mode = "all"
         self._era = "all"
         self._sort = "default"
+        #: 0.3.10: reverse (ascending) direction for the price sorts — cheapest first.
+        self._reverse = False
         self._query = ""
         self._relics: list[dict[str, Any]] = []
         self._stale = True
@@ -168,6 +173,11 @@ class RelicsPage(QWidget):
             self._sort_box.addItem(label, key)
         self._sort_box.currentIndexChanged.connect(self._on_sort)
         sort_row.addWidget(self._sort_box)
+        self._dir_btn = QPushButton("↓ дорогие")
+        self._dir_btn.setObjectName("chip")
+        self._dir_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._dir_btn.clicked.connect(self._toggle_reverse)
+        sort_row.addWidget(self._dir_btn)
         sort_row.addSpacing(6)
         vlab = QLabel("Вид:")
         vlab.setObjectName("field")
@@ -202,6 +212,7 @@ class RelicsPage(QWidget):
         self._list_layout.addStretch(1)
         self._scroll.setWidget(holder)
         root.addWidget(self._scroll, 1)
+        self._sync_dir_btn()
 
     # ------------------------------------------------------------------ state
     def reload(self) -> None:
@@ -241,7 +252,42 @@ class RelicsPage(QWidget):
 
     def _on_sort(self, _idx: int) -> None:
         self._sort = str(self._sort_box.currentData() or "default")
+        self._sync_dir_btn()
         self._rebuild()
+
+    def _toggle_reverse(self) -> None:
+        """0.3.10: flip the price-sort direction (дорогие ↓ ↔ дешёвые ↑)."""
+        self._reverse = not self._reverse
+        self._sync_dir_btn()
+        self._rebuild()
+
+    def _sync_dir_btn(self) -> None:
+        btn = getattr(self, "_dir_btn", None)
+        if btn is None:
+            return
+        price_sort = self._sort in ("gold", "silver", "bronze", "avg")
+        asc = bool(self._reverse) or self._sort == "farm"
+        btn.setText("↑ дешёвые" if asc else "↓ дорогие")
+        btn.setEnabled(price_sort)
+        if price_sort:
+            btn.setToolTip(
+                "Направление сортировки. Сейчас: "
+                + (
+                    "сначала дешёвые реликвии (для фарма отголосков)."
+                    if self._reverse
+                    else "сначала дорогие."
+                )
+                + " Нажми, чтобы перевернуть."
+            )
+        elif self._sort == "farm":
+            btn.setToolTip(
+                "«Для фарма отголосков» — сначала реликвии с самыми дешёвыми наградами "
+                "(по среднему значению)."
+            )
+        else:
+            btn.setToolTip(
+                "Обратная сортировка доступна для «Золото», «Серебро», «Бронза», «Среднее значение»."
+            )
 
     def _on_search(self, text: str) -> None:
         self._query = (text or "").strip().casefold()
@@ -381,10 +427,34 @@ class RelicsPage(QWidget):
         era_idx = {e: i for i, e in enumerate(ERA_ORDER)}
         if self._sort == "default":
             rows.sort(key=lambda r: (-int(r.get("owned") or 0), era_idx.get(r.get("era"), 99), r.get("code") or ""))
+        elif self._sort == "farm":
+            # 0.3.10: «для фарма отголосков» — реликвии с самыми дешёвыми наградами:
+            # среднее значение ↑, затем золото ↑, серебро ↑, бронза ↑, имя.
+            def farm_key(r: dict[str, Any]) -> tuple[int, float, float, float, float, str]:
+                pm = self._price_of(r)
+                avg = pm.get("avg")
+                known = avg is not None
+                g = pm.get("gold")
+                s = pm.get("silver")
+                b = pm.get("bronze")
+                return (
+                    0 if known else 1,
+                    float(avg) if known else 0.0,
+                    float(g) if g is not None else 1e9,
+                    float(s) if s is not None else 1e9,
+                    float(b) if b is not None else 1e9,
+                    r.get("base_name") or "",
+                )
+
+            rows.sort(key=farm_key)
         else:
+            desc = not self._reverse
+
             def key(r: dict[str, Any]) -> tuple[int, float]:
                 val = self._price_of(r).get(self._sort)
-                return (0 if val is not None else 1, -(val or 0.0))
+                if val is None:
+                    return (1, 0.0)
+                return (0, -float(val) if desc else float(val))
 
             rows.sort(key=key)
         if self._query:

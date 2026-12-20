@@ -431,3 +431,94 @@ def test_relics_search_respects_era_and_mode(new_window):
     assert page._filtered() == []
     page.set_mode("all")
     page._search.setText("")
+
+
+# --------------------------------------------------------------------------- 0.3.10: reverse + «для фарма отголосков»
+def test_relics_reverse_and_farm_sort(new_window):
+    w = new_window
+    page = w._relics_page
+    prices = {
+        "Axi A1": {"gold": 50.0, "silver": 10.0, "bronze": 2.0, "avg": 20.0, "have": 0},
+        "Axi A2": {"gold": 5.0, "silver": 3.0, "bronze": 1.0, "avg": 3.0, "have": 0},
+        "Axi A3": {"gold": 30.0, "silver": 15.0, "bronze": 4.0, "avg": 12.0, "have": 0},
+        "Axi A4": {"gold": None, "silver": None, "bronze": None, "avg": None, "have": 0},
+    }
+    page._relics = [
+        {"base_name": name, "era": "Axi", "code": name.split()[-1], "owned": 0, "rewards": []}
+        for name in prices
+    ]
+    page._price_of = lambda r: prices[r["base_name"]]
+    page._query = ""
+    page._mode = "all"
+    page._era = "all"
+
+    def names():
+        return [r["base_name"] for r in page._sorted(page._filtered())]
+
+    # existing behaviour: highest first, unknown price last
+    page._sort = "gold"
+    page._reverse = False
+    assert names() == ["Axi A1", "Axi A3", "Axi A2", "Axi A4"]
+
+    # reverse: cheapest first = the junk relics for Void Traces farming
+    page._reverse = True
+    assert names() == ["Axi A2", "Axi A3", "Axi A1", "Axi A4"]
+    for mode, order in (
+        ("gold", ["Axi A2", "Axi A3", "Axi A1", "Axi A4"]),
+        ("silver", ["Axi A2", "Axi A1", "Axi A3", "Axi A4"]),
+        ("bronze", ["Axi A2", "Axi A1", "Axi A3", "Axi A4"]),
+        ("avg", ["Axi A2", "Axi A3", "Axi A1", "Axi A4"]),
+    ):
+        page._sort = mode
+        assert names() == order, mode
+
+    # «Для фарма отголосков»: ascending by average, unknown last (toggle does not matter)
+    for rev in (False, True):
+        page._sort = "farm"
+        page._reverse = rev
+        assert names() == ["Axi A2", "Axi A3", "Axi A1", "Axi A4"]
+
+    # farm tie-break: same average -> cheaper gold first
+    prices["Axi A5"] = {"gold": 1.0, "silver": 1.0, "bronze": 1.0, "avg": 3.0, "have": 0}
+    page._relics.append({"base_name": "Axi A5", "era": "Axi", "code": "A5", "owned": 0, "rewards": []})
+    page._sort = "farm"
+    assert names() == ["Axi A5", "Axi A2", "Axi A3", "Axi A1", "Axi A4"]
+
+
+def test_relics_direction_toggle_ui(new_window):
+    w = new_window
+    page = w._relics_page
+    page._relics = [
+        {"base_name": "Axi A1", "era": "Axi", "code": "A1", "owned": 0, "rewards": []},
+        {"base_name": "Axi A2", "era": "Axi", "code": "A2", "owned": 0, "rewards": []},
+    ]
+    page._price_of = lambda r: {
+        "gold": 10.0 if r["base_name"] == "Axi A2" else 50.0,
+        "silver": 1.0,
+        "bronze": 1.0,
+        "avg": 5.0,
+        "have": 0,
+    }
+    assert page._sort == "default"
+    assert page._dir_btn.isEnabled() is False  # direction only for price sorts
+    assert page._sort_box.findData("farm") >= 0
+
+    page._sort_box.setCurrentIndex(page._sort_box.findData("gold"))
+    assert page._sort == "gold"
+    assert page._dir_btn.isEnabled() is True and page._dir_btn.text() == "↓ дорогие"
+    assert [r["base_name"] for r in page._view] == ["Axi A1", "Axi A2"]
+
+    page._dir_btn.click()  # → ascending
+    assert page._reverse is True and page._dir_btn.text() == "↑ дешёвые"
+    assert [r["base_name"] for r in page._view] == ["Axi A2", "Axi A1"]
+
+    page._dir_btn.click()  # → back to descending
+    assert page._reverse is False and page._dir_btn.text() == "↓ дорогие"
+    assert [r["base_name"] for r in page._view] == ["Axi A1", "Axi A2"]
+
+    # «Для фарма отголосков»: fixed ascending, toggle disabled
+    page._sort_box.setCurrentIndex(page._sort_box.findData("farm"))
+    assert page._sort == "farm"
+    assert page._dir_btn.isEnabled() is False
+    assert page._dir_btn.text() == "↑ дешёвые"
+    assert [r["base_name"] for r in page._view] == ["Axi A2", "Axi A1"]
