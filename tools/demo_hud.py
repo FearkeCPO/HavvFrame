@@ -276,12 +276,18 @@ def print_report(
     marks_source: str,
     prices_note: str,
 ) -> None:
-    layout = ScreenLayout.for_size(2560, 1440)
+    try:
+        from PIL import Image as _Image
+
+        img_w, img_h = _Image.open(image).size
+    except Exception:  # noqa: BLE001
+        img_w, img_h = 2560, 1440
+    layout = ScreenLayout.for_size(int(img_w), int(img_h))
     n_ok = sum(1 for c in cards if c.status == "ok")
     print(f"HavvFrame demo HUD · backend={backend} · {image.name} · {layout.width}x{layout.height}")
     for note in notes:
         print(f"  note: {note}")
-    print(f"OCR+match: {n_ok}/4 ok in {recognition_ms:.0f} ms · marks: {marks_source} · prices: {prices_note}")
+    print(f"OCR+match: {n_ok}/{len(cards)} ok in {recognition_ms:.0f} ms · marks: {marks_source} · prices: {prices_note}")
     print(f"{'#':>2}  {'status':<9} {'score':>6} {'margin':>6}  {'price':<26} {'duc':>4}  name / raw OCR")
     for c in cards:
         big, suffix, tail, kind = price_parts(c)
