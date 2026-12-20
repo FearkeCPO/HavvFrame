@@ -713,5 +713,16 @@ AlecaFrame»: слева вкладки (Инвентарь, Реликвии, +
   (0 ok, underline) по-прежнему дают «?»-плашки. `app._last_detect_method` прокинут из worker.
 - `card_heading`: ambiguous → «≈ Имя».
 - Тесты: 574 passed, 1 skipped; чистый клон — 564 passed, 11 skipped.
-- Для дальнейшей проверки соло нужен полный `%LOCALAPPDATA%\HavvFrame\logs\havvframe.log`
-  (присланный фрагмент — только хвост 22:10:45–22:11:38, строк OCR/событий solo в нём нет).
+- **Подтверждено полным логом друга** (136 КБ, 16:51–22:11):
+  * 22:10:30 `open watchdog: no 'Got rewards' within 1.0s` → `on_ready: pool=2 local=False`; в логе
+    только 2 строки `kind=relic_uid` за раунд (`T4VoidProjectionKullervoPrimeEPlatinum`,
+    `T4VoidProjectionStyanaxPrimeABronze` — остальные реликвии уже были в кэше и не перезагружались);
+    `pool=12`: есть Парис/Лекс/Седо/Афентис, нет Бронко/Акариус → старый матчер дал
+    `0=ambiguous:Парис Прайм (Чертеж), 3=ambiguous:Лекс Прайм: Ствол` (score 76.39 / 70.12, margin
+    < 5). Точное воспроизведение с этим пулом: до фикса — те же имена, после — 4/4 ok.
+  * 22:00:52 соло: `kind=open` (`OpenVoidProjectionRewardScreen`) + `EndOfMatch.lua: Initialize`,
+    `Got rewards` не приходит; watchdog → OCR; попытки 2–3: `detect=auto conf=0.98 cards=3` при
+    **ui_scale=1.25** (ложный text-fit по экрану «Завершение миссии»), 0 ok → старый код показывал
+    три «?»-плашки до deadline (22:01:09). Теперь method=text + 0 ok → HUD скрывается.
+  * OCR-движок у друга — `TesseractOcr` (Windows OCR ru-RU не установлен); на скриншоте 4 карточек
+    его сырой текст совпал с тем, что мы получили Windows OCR (`Чертёж• Бронко Прайм` и т.п.).
