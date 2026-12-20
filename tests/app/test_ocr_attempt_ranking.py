@@ -245,3 +245,17 @@ def test_watchdog_detected_layout_with_zero_ok_shows_question_plates(make_app):
     shown, shown_layout = app._overlay.calls[-1]
     assert len(shown) == 3 and all(c.status == "unknown" for c in shown)
     assert shown_layout is layout
+
+
+def test_special_reward_without_market_slug_gets_unavailable_quote(make_app):
+    # live 15:30: "Чертёж: Форма" showed "уточняется…" forever — a special reward
+    # has no market slug, so no quote was ever fetched.  It must show "не продаётся".
+    from havvframe.overlay.hud import price_parts
+
+    app = make_app()
+    card = RewardCard(index=2, status="ok", item_id="__special_forma_blueprint", ru_name="Чертёж: Форма")
+    app._enrich_card(card)
+    assert card.quote is not None
+    assert card.quote.error == "no market slug"
+    big, _suffix, _tail, kind = price_parts(card)
+    assert (big, kind) == ("не продаётся", "unavailable")

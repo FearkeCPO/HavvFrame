@@ -624,6 +624,15 @@ class HavvFrameApp(QObject):
                     quote = None
                 if quote is not None:
                     card.quote = quote
+                elif not getattr(card, "slug", None):
+                    # Special reward without a market listing (Форма, Кува, Осколок
+                    # разлома, Адаптер Эксилус): get_quote() returns a local
+                    # "no market slug" quote -> HUD shows "не продаётся" instead of
+                    # "уточняется…" forever (live 15:30: Чертёж: Форма).
+                    try:
+                        card.quote = self.market.get_quote(card.item_id)
+                    except Exception:  # noqa: BLE001
+                        log.debug("special quote failed for card %s", card.index)
 
     def _sync_overlay(self) -> None:
         """Push ``self._cards`` to the overlay while respecting focus/visibility."""
