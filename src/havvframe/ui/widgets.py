@@ -176,6 +176,89 @@ class UserChip(QFrame):
             pass
 
 
+class MarketNavCard(QFrame):
+    """0.4.2: sidebar «window» for Warframe.Market — its own boxed card.
+
+    Logo + title + account status; a click opens the Warframe.Market page.  It is
+    shaped like the profile chip (same card corners, hover border, active state),
+    so the Market entry no longer looks like a stray nav row with a wide logo
+    icon that shifts its text.
+    """
+
+    clicked = Signal()
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("marketCard")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setToolTip("Warframe.Market: аккаунт и мои ордера (только чтение)")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(10)
+        from .icons import wfm_logo_pixmap
+
+        self._logo = QLabel()
+        self._logo.setFixedSize(32, 24)
+        self._logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._logo.setStyleSheet("background: transparent; border: none;")
+        pm = wfm_logo_pixmap(24)
+        if not pm.isNull():
+            self._logo.setPixmap(pm)
+        lay.addWidget(self._logo)
+        texts = QVBoxLayout()
+        texts.setSpacing(1)
+        self._title = QLabel("Warframe.Market")
+        self._title.setStyleSheet(
+            f"color: {theme.TEXT}; font-size: 13px; font-weight: 700; background: transparent;"
+        )
+        texts.addWidget(self._title)
+        self._status = QLabel("Вход не выполнен")
+        self._status.setStyleSheet(
+            f"color: {theme.TEXT_DIM}; font-size: 10.5px; background: transparent;"
+        )
+        texts.addWidget(self._status)
+        lay.addLayout(texts, 1)
+        for lab in (self._logo, self._title, self._status):
+            try:
+                lab.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            except Exception:
+                pass
+
+    def set_account_state(self, logged_in: bool, name: str = "", orders: int = 0) -> None:
+        """Subtitle: «Вход не выполнен» / «Вход: Tenno · ордеров: 3»."""
+        if logged_in:
+            who = (name or "аккаунт").strip() or "аккаунт"
+            text = f"Вход: {who}"
+            if orders:
+                text += f" · ордеров: {int(orders)}"
+            self._status.setText(text)
+            self._status.setStyleSheet(
+                f"color: {theme.GREEN}; font-size: 10.5px; background: transparent;"
+            )
+            self.setToolTip(f"Warframe.Market: вход выполнен ({who}) — мои ордера")
+        else:
+            self._status.setText("Вход не выполнен")
+            self._status.setStyleSheet(
+                f"color: {theme.TEXT_DIM}; font-size: 10.5px; background: transparent;"
+            )
+            self.setToolTip("Warframe.Market: вход в аккаунт и мои ордера (только чтение)")
+
+    def mouseReleaseEvent(self, ev: Any) -> None:  # noqa: N802
+        try:
+            from PySide6.QtCore import QPointF
+
+            pos = ev.position() if hasattr(ev, "position") else QPointF(ev.pos())
+            if ev.button() == Qt.MouseButton.LeftButton and self.rect().contains(pos.toPoint()):
+                self.clicked.emit()
+        except Exception:
+            pass
+        try:
+            super().mouseReleaseEvent(ev)
+        except Exception:
+            pass
+
+
 # --------------------------------------------------------------------------- relic price badges
 _COLORS = {
     "gold": {"fg": "#f8dd96", "bg": "#3b2e12", "border": "#a0813b"},

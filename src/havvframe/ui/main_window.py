@@ -198,24 +198,23 @@ class MainWindow(QWidget):
             self._nav_buttons[key] = b
             return b
 
-        # 0.4.1: Warframe.Market tab — right under the game profile chip.
-        mk = _nav_button("market", "Warframe.Market")
-        try:
-            from .icons import wfm_logo_pixmap
+        # 0.4.2: classified sidebar — sections with headers, and the Market gets its
+        # own boxed «window» (MarketNavCard, like the profile chip) instead of a nav
+        # row whose wide logo icon shifted the text to the right.
+        from .widgets import MarketNavCard
 
-            self._nav_icons["market"] = {
-                "dim": QIcon(wfm_logo_pixmap(18, dim=True)),
-                "active": QIcon(wfm_logo_pixmap(18)),
-            }
-            mk.setIcon(self._nav_icons["market"]["dim"])
-            mk.setIconSize(QSize(24, 20))
-        except Exception:  # noqa: BLE001 - cosmetic
-            pass
-        lay.addWidget(mk)
-        lay.addSpacing(8)
+        sec_m = QLabel("ТОРГОВЛЯ")
+        sec_m.setObjectName("navSection")
+        sec_m.setContentsMargins(16, 0, 0, 0)
+        lay.addWidget(sec_m)
+        self._market_card = MarketNavCard()
+        self._market_card.clicked.connect(lambda: self.show_page("market"))
+        lay.addWidget(self._market_card)
+        lay.addSpacing(6)
 
         sec = QLabel("КОЛЛЕКЦИЯ")
         sec.setObjectName("navSection")
+        sec.setContentsMargins(16, 0, 0, 0)
         lay.addWidget(sec)
 
         for key, label in _NAV:
@@ -226,6 +225,7 @@ class MainWindow(QWidget):
         self._notice_label = QLabel("")
         self._notice_label.setObjectName("notice")
         self._notice_label.setWordWrap(True)
+        self._notice_label.setContentsMargins(16, 0, 0, 0)
         lay.addWidget(self._notice_label)
 
         # launch button (prominent)
@@ -242,6 +242,10 @@ class MainWindow(QWidget):
         sep.setFixedHeight(1)
         sep.setStyleSheet(f"background: {theme.BORDER_SOFT}; border: none;")
         lay.addWidget(sep)
+        sec_s = QLabel("СИСТЕМА")
+        sec_s.setObjectName("navSection")
+        sec_s.setContentsMargins(16, 0, 0, 0)
+        lay.addWidget(sec_s)
         for key, label in (("settings", "Настройки"), ("about", "О программе")):
             lay.addWidget(_nav_button(key, label))
         return side
@@ -254,6 +258,11 @@ class MainWindow(QWidget):
                 b.setIcon(icons["active" if k == key else "dim"])
             b.style().unpolish(b)
             b.style().polish(b)
+        card = getattr(self, "_market_card", None)
+        if card is not None:
+            card.setProperty("active", key == "market")
+            card.style().unpolish(card)
+            card.style().polish(card)
 
     # ------------------------------------------------------------------ Warframe.Market account (0.4.0)
     def _account_state(self) -> dict[str, Any]:
@@ -269,12 +278,21 @@ class MainWindow(QWidget):
         self._sync_account_ui()
 
     def _sync_account_ui(self) -> None:
+        state = self._account_state()
         try:
             self._market_page.refresh_account_ui()
         except Exception:  # noqa: BLE001
             pass
         try:
-            self._inventory_page.sync_account(self._account_state())
+            self._inventory_page.sync_account(state)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._market_card.set_account_state(
+                bool(state.get("logged_in")),
+                str(state.get("name") or ""),
+                int(state.get("orders") or 0),
+            )
         except Exception:  # noqa: BLE001
             pass
 

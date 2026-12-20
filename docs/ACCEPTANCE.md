@@ -958,3 +958,27 @@ docs/dev/reward_hud_incident_2325.md, docs/dev/ocr_timing_forensics.md.
   чистый клон — 626 passed, 11 skipped.
 - **Скриншоты**: `ui_inventory_wfm_marks.png` (реальные прайм-вещи + демо-ордера), `ui_market_login.png`,
   `ui_market_orders.png` (демо), `ui_settings.png`; старые удалены.
+
+
+## 36. v0.4.2 (2026-12-21): сайдбар — разделы, карточка Warframe.Market, выравнивание
+
+Фидбек: «мне не нравится как выглядит эта панель, она вся какая то кривая косая… Оформи всё красиво,
+классифицируй. Для маркета создай своё окошко, ато его будто прифотошопили. выровняй, ато маркет правее
+чем остальные».
+- **Карточка маркета**: `ui/widgets.py::MarketNavCard` (QFrame, Signal clicked, mouseReleaseEvent как у
+  UserChip): логотип WFM 24 px + «Warframe.Market» (13px, 700) + статус («Вход не выполнен» /
+  зелёным «Вход: Tenno · ордеров: 3»), `set_account_state(logged_in, name, orders)`. QSS:
+  `QFrame#marketCard` (BG_CARD, border BORDER, radius 12), `:hover` (BG_CARD_HOVER, GOLD_DIM),
+  `[active="true"]` (BG_ACTIVE, GOLD_DIM). `MainWindow._apply_nav_state` ставит active карточке;
+  `_sync_account_ui` — `set_account_state`. Клик → `show_page("market")`.
+- **Классификация**: заголовки секций (QLabel#navSection, `setContentsMargins(16,0,0,0)`):
+  «ТОРГОВЛЯ» → карточка; «КОЛЛЕКЦИЯ» → Инвентарь/Реликвии; «СИСТЕМА» → Настройки/О программе (после
+  разделителя). `_notice_label` тоже с отступом 16 px. Пункт «Warframe.Market» больше не в
+  `_nav_buttons` (иконка 24×20 + текст сдвигались вправо относительно других пунктов — «маркет правее»).
+  Карточка по ширине/координатам совпадает с `userChip` (14…218), её заголовок — с ником профиля (≈66 px).
+- **Тесты**: `test_market_page_sidebar_nav_and_login_states` обновлён (MarketNavCard вместо nav-кнопки;
+  «ТОРГОВЛЯ»/«КОЛЛЕКЦИЯ»/«СИСТЕМА»; active карточки на странице; статус карточки logged-out/logged-in),
+  + `test_market_card_click_opens_market_page`. Итог: 637 passed, 1 skipped; чистый клон — 627 passed,
+  11 skipped.
+- **Скриншоты**: `ui_sidebar.png` (кроп 2×: ТОРГОВЛЯ/карточка/КОЛЛЕКЦИЯ/СИСТЕМА), обновлены
+  ui_inventory_wfm_marks.png, ui_market_login.png, ui_market_orders.png, ui_settings.png.

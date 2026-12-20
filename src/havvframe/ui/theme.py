@@ -39,6 +39,9 @@ QFrame#sidebar {{
 }}
 QFrame#userChip {{ background: {BG_CARD}; border: 1px solid {BORDER}; border-radius: 12px; }}
 QFrame#userChip:hover {{ background: {BG_CARD_HOVER}; border-color: {GOLD_DIM}; }}
+QFrame#marketCard {{ background: {BG_CARD}; border: 1px solid {BORDER}; border-radius: 12px; }}
+QFrame#marketCard:hover {{ background: {BG_CARD_HOVER}; border-color: {GOLD_DIM}; }}
+QFrame#marketCard[active="true"] {{ background: {BG_ACTIVE}; border-color: {GOLD_DIM}; }}
 QLabel#brand {{ color: {GOLD_BRIGHT}; font-size: 17px; font-weight: 700; letter-spacing: 0.3px; }}
 QLabel#brandSub {{ color: {TEXT_MUTED}; font-size: 10.5px; }}
 QLabel#navSection {{ color: {TEXT_MUTED}; font-size: 10.5px; font-weight: 700; letter-spacing: 1.4px; }}

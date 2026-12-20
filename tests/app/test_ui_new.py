@@ -638,15 +638,28 @@ def test_market_page_sidebar_nav_and_login_states(new_window):
     ctrl = w._controller
     page = w._market_page
 
-    # new sidebar tab exists and sits right under the game profile chip
-    assert "market" in w._nav_buttons and w._nav_buttons["market"].text() == "Warframe.Market"
-    assert w._nav_buttons["market"].icon().isNull() is False
+    # 0.4.2: the Market is its own boxed card (MarketNavCard) inside the «ТОРГОВЛЯ»
+    # section, right under the game profile chip; the sidebar is classified by headers.
+    from PySide6.QtWidgets import QLabel as _QLabel
+
+    from havvframe.ui.widgets import MarketNavCard
+
+    assert isinstance(w._market_card, MarketNavCard)
+    assert w._market_card._title.text() == "Warframe.Market"
+    assert w._market_card._logo.pixmap() is not None and not w._market_card._logo.pixmap().isNull()
+    assert "market" not in w._nav_buttons  # not a nav row anymore
     side_lay = w._user_chip.parentWidget().layout()
     assert (
         side_lay.indexOf(w._user_chip)
-        < side_lay.indexOf(w._nav_buttons["market"])
+        < side_lay.indexOf(w._market_card)
         < side_lay.indexOf(w._nav_buttons["inventory"])
     )
+    heads = [
+        lab.text()
+        for lab in w._user_chip.parentWidget().findChildren(_QLabel)
+        if lab.objectName() == "navSection"
+    ]
+    assert "ТОРГОВЛЯ" in heads and "КОЛЛЕКЦИЯ" in heads and "СИСТЕМА" in heads
     assert "market" in w._pages
 
     ctrl.market_account_status = lambda: {
@@ -654,7 +667,10 @@ def test_market_page_sidebar_nav_and_login_states(new_window):
     }
     w.show_page("market")
     assert w._current == "market" and w._stack.currentWidget() is page
+    assert bool(w._market_card.property("active")) is True
     page.refresh_account_ui()
+    w._sync_account_ui()
+    assert w._market_card._status.text() == "Вход не выполнен"
     assert "Вход не выполнен" in page._status.text()
     assert page._login_row.isHidden() is False
     assert page._logged_row.isHidden() is True
@@ -677,8 +693,10 @@ def test_market_page_sidebar_nav_and_login_states(new_window):
         {"id": "o1", "itemId": "p1", "type": "sell", "platinum": 8, "quantity": 2, "visible": True}
     ]
     page.refresh_account_ui()
+    w._sync_account_ui()
     assert "Вход выполнен: Tenno" in page._status.text()
     assert "sell-ордеров: 2" in page._status.text()
+    assert "Tenno" in w._market_card._status.text() and "ордеров: 2" in w._market_card._status.text()
     assert page._logged_row.isHidden() is False
     assert page._login_row.isHidden() is True
     assert page._token_row.isHidden() is True
@@ -795,3 +813,15 @@ def test_wfm_logo_pixmap_asset():
     assert pm.height() == 20 and pm.width() > 20
     dim = wfm_logo_pixmap(20, dim=True)
     assert dim is not None and not dim.isNull()
+
+
+def test_market_card_click_opens_market_page(new_window):
+    """0.4.2: the Market card is its own «window» — a click opens the Market page."""
+    w = new_window
+    assert w._current == "inventory"
+    assert bool(w._market_card.property("active")) is False
+    w._market_card.clicked.emit()
+    assert w._current == "market" and w._stack.currentWidget() is w._market_page
+    assert bool(w._market_card.property("active")) is True
+    w.show_page("inventory")
+    assert bool(w._market_card.property("active")) is False
