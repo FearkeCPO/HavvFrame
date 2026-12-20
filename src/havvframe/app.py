@@ -1049,6 +1049,16 @@ class HavvFrameApp(QObject):
         self.status_changed.emit()
 
     # ------------------------------------------------------------------ settings / actions
+    def set_item_view_size(self, size: str) -> None:
+        """Persist the user-UI item block size: small (list) | medium | large."""
+        value = str(size or "").strip().lower()
+        if value not in ("small", "medium", "large"):
+            value = "small"
+        if getattr(self.config, "item_view_size", "small") == value:
+            return
+        self.config.item_view_size = value
+        self._persist_config()
+
     def set_crossplay(self, enabled: bool) -> None:
         enabled = bool(enabled)
         if self.config.crossplay == enabled:

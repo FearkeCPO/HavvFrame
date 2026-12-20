@@ -1,18 +1,23 @@
-"""Inventory page (0.3.0): Warframe-style tabs + sort by count / price / name.
+"""Inventory page (0.3.x): Warframe-style tabs + sort + block size (0.3.2).
 
 Tabs: «Прайм хлам» (prime parts & blueprints), «Моды», «Мистификаторы», «Предметы».
 Data: local DB (inventory_stacks / inventory_upgrades joined with `items`).
 Prices: MarketClient.cached_quote() — prefetch runs in the market worker thread,
-the page only reads the cache and refreshes labels on a timer.
+the page only reads the cache and refreshes labels on a timer (memory-only peek
+in the tick, SQLite only on rebuild).
+Block size: small (list) | medium (2-column cards) | large (3-column cards) —
+persisted in AppConfig.item_view_size.
 """
 from __future__ import annotations
 
+import time
 from typing import Any, Optional
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -25,6 +30,7 @@ from PySide6.QtWidgets import (
 from . import theme
 from .data import INVENTORY_TABS, inventory_rows
 from .item_icons import key_for as icon_key_for
+from .widgets import SIZE_COLUMNS, SIZE_ICON, SIZE_LIMIT, SizeSelector, normalize_size
 
 MAX_ROWS = 250
 _SORTS = [("count", "По количеству"), ("price", "По цене"), ("name", "По названию")]
@@ -39,6 +45,9 @@ class InventoryPage(QWidget):
         self._sort = "count"
         self._query = ""
         self._stale = True
+        self._size = normalize_size(getattr(getattr(controller, "config", None), "item_view_size", "small"))
+        self._sort_dirty = False
+        self._last_rebuild_ts = 0.0
         self._all_rows: list[dict[str, Any]] = []
         self._rows: list[dict[str, Any]] = []
         self._price_labels: list[tuple[str, QLabel]] = []
@@ -117,6 +126,11 @@ class InventoryPage(QWidget):
             self._sort_box.addItem(label, key)
         self._sort_box.currentIndexChanged.connect(self._on_sort)
         bar.addWidget(self._sort_box)
+        bar.addSpacing(6)
+        bar.addWidget(self._dim_label("Вид:"))
+        self._size_sel = SizeSelector(self._size)
+        self._size_sel.changed.connect(self._on_size)
+        bar.addWidget(self._size_sel)
         bar.addStretch(1)
         root.addLayout(bar)
 
@@ -143,6 +157,30 @@ class InventoryPage(QWidget):
         lab = QLabel(text)
         lab.setObjectName("field")
         return lab
+
+    # ------------------------------------------------------------------ sizing
+    def _on_size(self, key: str) -> None:
+        self._size = normalize_size(key)
+        try:
+            fn = getattr(self._controller, "set_item_view_size", None)
+            if callable(fn):
+                fn(self._size)
+            elif getattr(self._controller, "config", None) is not None:
+                self._controller.config.item_view_size = self._size
+        except Exception:
+            pass
+        self._rebuild()
+
+    def sync_size(self) -> None:
+        """Pick up a size change made on another page (and rebuild only if needed)."""
+        want = normalize_size(getattr(getattr(self._controller, "config", None), "item_view_size", self._size))
+        if want != self._size:
+            self._size = want
+            self._size_sel.set_value(want, emit=False)
+            self._rebuild()
+
+    def _icon_px(self) -> int:
+        return int(SIZE_ICON.get(self._size, 30))
 
     # ------------------------------------------------------------------ data
     def reload(self) -> None:
@@ -194,6 +232,22 @@ class InventoryPage(QWidget):
             return None
         return int(q.platinum)
 
+    def _peek_price(self, item_id: Optional[str]) -> Optional[int]:
+        """Memory-only price lookup for the timer (no SQLite)."""
+        if not item_id:
+            return None
+        market = getattr(self._controller, "market", None)
+        fn = getattr(market, "peek_quote", None)
+        if fn is None:
+            return None
+        try:
+            q = fn(item_id)
+        except Exception:
+            return None
+        if q is None or getattr(q, "platinum", None) is None:
+            return None
+        return int(q.platinum)
+
     def _sorted_rows(self) -> list[dict[str, Any]]:
         rows = self._all_rows
         if self._query:
@@ -210,18 +264,36 @@ class InventoryPage(QWidget):
         return rows
 
     # ------------------------------------------------------------------ render
-    def _rebuild(self) -> None:
+    def _clear_body(self) -> None:
         while self._list_layout.count():
             item = self._list_layout.takeAt(0)
             w = item.widget()
             if w is not None:
                 w.deleteLater()
+
+    def _rebuild(self) -> None:
+        self._clear_body()
         self._price_labels = []
         self._icon_labels = {}
+        self._sort_dirty = False
         self._rows = self._sorted_rows()
-        shown = self._rows[:MAX_ROWS]
-        for row in shown:
-            self._list_layout.addWidget(self._make_row(row))
+        limit = int(SIZE_LIMIT.get(self._size, MAX_ROWS))
+        shown = self._rows[:limit]
+        if self._size == "small":
+            for row in shown:
+                self._list_layout.addWidget(self._make_row(row))
+        else:
+            grid = QGridLayout()
+            grid.setContentsMargins(0, 0, 0, 0)
+            grid.setHorizontalSpacing(10)
+            grid.setVerticalSpacing(10)
+            cols = int(SIZE_COLUMNS.get(self._size, 2))
+            for i, row in enumerate(shown):
+                grid.addWidget(self._make_card(row), i // cols, i % cols)
+            wrapper = QWidget()
+            wrapper.setObjectName("page")
+            wrapper.setLayout(grid)
+            self._list_layout.addWidget(wrapper)
         if not shown:
             empty = QLabel("Ничего не найдено. Обнови инвентарь или измени фильтр.")
             empty.setObjectName("dim")
@@ -229,17 +301,38 @@ class InventoryPage(QWidget):
             empty.setMinimumHeight(120)
             self._list_layout.addWidget(empty)
         elif len(self._rows) > len(shown):
-            more = QLabel(f"Показано {len(shown)} из {len(self._rows)} — уточни поиск, чтобы увидеть остальные.")
+            more = QLabel(
+                f"Показано {len(shown)} из {len(self._rows)} — уточни поиск или увеличь размер блоков, "
+                "чтобы увидеть остальные."
+            )
             more.setObjectName("muted")
             more.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self._list_layout.addWidget(more)
         self._list_layout.addStretch(1)
         total = len(self._all_rows)
         if len(self._rows) != total:
-            self._count_label.setText(f"{len(self._rows)} из {total} · {INVENTORY_TABS and dict(INVENTORY_TABS)[self._tab]}")
+            self._count_label.setText(f"{len(self._rows)} из {total} · {dict(INVENTORY_TABS)[self._tab]}")
         else:
             self._count_label.setText(f"{total} шт. · {dict(INVENTORY_TABS)[self._tab]}")
+        self._last_rebuild_ts = time.monotonic()
         self._prefetch_prices(shown)
+
+    def _make_icon(self, row: dict[str, Any], px: Optional[int] = None) -> QLabel:
+        side = int(px or self._icon_px()) + 4
+        icon = QLabel("◇")
+        icon.setFixedSize(side, side)
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon.setStyleSheet(
+            f"color: {theme.TEXT_MUTED}; background: {theme.BG_PANEL}; border-radius: 8px;"
+        )
+        if self._icons is not None and row.get("thumb"):
+            key = icon_key_for(row.get("thumb"))
+            if key:
+                pm = self._icons.request(row.get("thumb"))
+                if pm is not None:
+                    self._paint_icon(icon, pm)
+                self._icon_labels.setdefault(key, []).append(icon)
+        return icon
 
     def _make_row(self, row: dict[str, Any]) -> QWidget:
         w = QFrame()
@@ -249,20 +342,7 @@ class InventoryPage(QWidget):
         lay.setContentsMargins(10, 5, 10, 5)
         lay.setSpacing(10)
 
-        icon = QLabel("◇")
-        icon.setFixedSize(34, 34)
-        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon.setStyleSheet(
-            f"color: {theme.TEXT_MUTED}; background: {theme.BG_PANEL}; border-radius: 8px;"
-        )
-        lay.addWidget(icon)
-        if self._icons is not None and row.get("thumb"):
-            key = icon_key_for(row.get("thumb"))
-            if key:
-                pm = self._icons.request(row.get("thumb"))
-                if pm is not None:
-                    self._paint_icon(icon, pm)
-                self._icon_labels.setdefault(key, []).append(icon)
+        lay.addWidget(self._make_icon(row))
 
         cnt = QLabel(f"×{int(row.get('count') or 0)}")
         cnt.setFixedWidth(44)
@@ -290,23 +370,64 @@ class InventoryPage(QWidget):
         self._paint_price(price, self._price(row.get("id")))
         return w
 
-    @staticmethod
-    def _paint_price(label: QLabel, platinum: Optional[int]) -> None:
-        if platinum is None:
-            label.setText("—")
-            label.setStyleSheet(f"color: {theme.TEXT_MUTED};")
-        else:
-            label.setText(f"{platinum} пл.")
-            label.setStyleSheet(f"color: {theme.GOLD_BRIGHT}; font-weight: 600;")
+    def _make_card(self, row: dict[str, Any]) -> QWidget:
+        """Medium/large block: icon + name + count/ducats + price."""
+        card = QFrame()
+        card.setObjectName("card")
+        big = self._size == "large"
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(6)
+        top = QHBoxLayout()
+        top.setSpacing(10)
+        top.addWidget(self._make_icon(row))
+        texts = QVBoxLayout()
+        texts.setSpacing(2)
+        name = QLabel(row.get("ru_name") or "—")
+        name.setWordWrap(True)
+        name.setStyleSheet(
+            f"color: {theme.TEXT}; font-size: {15 if big else 13}px; font-weight: 600;"
+        )
+        texts.addWidget(name)
+        cnt = int(row.get("count") or 0)
+        meta_parts = [f"<span style='color:{theme.GOLD if cnt > 1 else theme.TEXT_DIM}; font-weight:600'>×{cnt}</span>"]
+        duc = row.get("ducats")
+        if duc:
+            meta_parts.append(f"<span style='color:{theme.GOLD_DIM}'>◆ {int(duc)} дук.</span>")
+        meta = QLabel("&nbsp;&nbsp;".join(meta_parts))
+        meta.setTextFormat(Qt.TextFormat.RichText)
+        texts.addWidget(meta)
+        texts.addStretch(1)
+        top.addLayout(texts, 1)
+        price = QLabel("")
+        price.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        top.addWidget(price)
+        lay.addLayout(top)
+        self._price_labels.append((str(row.get("id") or ""), price))
+        self._paint_price(price, self._price(row.get("id")), card=True)
+        card.setToolTip(row.get("ru_name") or "")
+        return card
 
     @staticmethod
-    def _paint_icon(label: QLabel, pm: Any) -> None:
+    def _paint_price(label: QLabel, platinum: Optional[int], *, card: bool = False) -> None:
+        fs = "font-size: 16px; " if card else ""
+        if platinum is None:
+            label.setText("—")
+            label.setStyleSheet(f"color: {theme.TEXT_MUTED}; {fs}")
+        else:
+            label.setText(f"{platinum} пл.")
+            label.setStyleSheet(
+                f"color: {theme.GOLD_BRIGHT}; {fs}font-weight: {'700' if card else '600'};"
+            )
+
+    def _paint_icon(self, label: QLabel, pm: Any) -> None:
+        px = self._icon_px()
         try:
             label.setText("")
             label.setPixmap(
                 pm.scaled(
-                    30,
-                    30,
+                    px,
+                    px,
                     Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation,
                 )
@@ -344,10 +465,18 @@ class InventoryPage(QWidget):
         for item_id, label in self._price_labels:
             if not item_id:
                 continue
-            p = self._price(item_id)
+            p = self._peek_price(item_id)
             want = "—" if p is None else f"{p} пл."
             if label.text() != want:
-                self._paint_price(label, p)
+                self._paint_price(label, p, card=(self._size != "small"))
                 changed = True
         if changed and self._sort == "price":
-            self._rebuild()
+            self._sort_dirty = True
+        if self._sort == "price" and self._sort_dirty:
+            market = getattr(self._controller, "market", None)
+            try:
+                pending = int(market._queue.qsize())
+            except Exception:
+                pending = 0
+            if pending == 0 or time.monotonic() - self._last_rebuild_ts >= 5.0:
+                self._rebuild()

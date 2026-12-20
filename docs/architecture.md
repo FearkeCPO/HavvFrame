@@ -234,6 +234,10 @@ Warframe / `steamapps\common` / путь к `Warframe.x64.exe`; `WarframeAlready
 - `ui/theme.py` — палитра (тёмный + золото) и общий QSS; `ui/data.py` — чтение инвентаря/реликвий
   из локальной БД, ник из EE.log, `player_level` из AlecaFrame.
 - `ui/admin_window.py` — прежнее окно `AdminWindow` (0.1.x–0.2.x) как админ-панель для разработки.
+- `ui/widgets.py` — `SizeSelector` (вид: маленький/средний/большой; `AppConfig.item_view_size`),
+  `PriceBadges` / `price_headers` / `price_legend` — цветные бейджи цен реликвий
+  (золото/серебро/бронза/≈ среднее). Страницы: 1 / 2 / 3 колонки (лимиты 250/160/96), иконки
+  30/46/64 px.
 - `ui/item_icons.py` — `ItemIconCache`: ленивые иконки Warframe.Market (128px thumb) в
   `%LOCALAPPDATA%\HavvFrame\icons\` (память+диск, воркер, общий лимитер 3 req/s, ключ
   `hash:thumb`), placeholder «◇»; иконки не входят в сборку (арт © Digital Extremes).
@@ -246,8 +250,8 @@ Warframe / `steamapps\common` / путь к `Warframe.x64.exe`; `WarframeAlready
 фикстурах); `tests/vision` — EE.log, DBWIN, state machine, OCR/матчинг, раскладки 1080p/4K/16:10/
 21:9/UI scale/1–4 карточки, capture, HUD; `tests/market` — Market-клиент (мок HTTP) + opt-in live;
 `tests/app` — конфиг, single-instance, selfcheck, UI smoke, лаунчер, layout propagation.
-Итог v0.3.1 (локально, с research-фикстурами и Tesseract): **552 passed, 1 skipped**; чистый
-клон без `research/` и `assets/tesseract`: **542 passed, 11 skipped** (live-тесты и Tesseract-
+Итог v0.3.2 (локально, с research-фикстурами и Tesseract): **557 passed, 1 skipped**; чистый
+клон без `research/` и `assets/tesseract`: **547 passed, 11 skipped** (live-тесты и Tesseract-
 тесты пропускаются; перепроверено перед релизом).
 CI: `.github/workflows/ci.yml`
 (core+market — обязательные; vision+app — advisory: ru-RU OCR не гарантирован на windows-latest).

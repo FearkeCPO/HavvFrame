@@ -149,3 +149,58 @@ def test_admin_close_does_not_quit_the_app(new_window, monkeypatch):
     admin.closeEvent(ev)
     assert called == []
     assert ev.isAccepted()
+
+
+# --------------------------------------------------------------------------- 0.3.2: block size + price badges
+def test_size_selector_and_price_badges_units(qapp):
+    from havvframe.ui.widgets import (
+        SIZE_COLUMNS,
+        PriceBadges,
+        SizeSelector,
+        normalize_size,
+        price_headers,
+        price_legend,
+    )
+
+    assert SIZE_COLUMNS == {"small": 1, "medium": 2, "large": 3}
+    assert normalize_size("medium") == "medium" and normalize_size("xxx") == "small"
+    sel = SizeSelector("small")
+    got: list[str] = []
+    sel.changed.connect(got.append)
+    sel.set_value("large", emit=True)
+    assert sel.value() == "large" and got == ["large"]
+    sel.set_value("large", emit=True)
+    assert got == ["large"]  # no duplicate signal
+    badges = PriceBadges()
+    badges.set_prices({"gold": 10, "silver": 5, "bronze": 2, "avg": 4.2, "have": 3})
+    assert badges.texts() == {"gold": "● 10", "silver": "● 5", "bronze": "● 2", "avg": "≈ 4,2"}
+    badges.set_prices({"gold": None, "silver": None, "bronze": None, "avg": None, "have": 0})
+    assert badges.texts() == {"gold": "—", "silver": "—", "bronze": "—", "avg": "—"}
+    assert price_headers() is not None and price_legend() is not None
+
+
+def test_block_size_syncs_between_pages_and_config(new_window):
+    w = new_window
+    ip, rp = w._inventory_page, w._relics_page
+    assert ip._size == "small" and rp._size == "small"
+    ip._size_sel.set_value("medium", emit=True)
+    assert ip._size == "medium"
+    assert w._controller.config.item_view_size == "medium"
+    w.show_page("relics")  # sync_size picks the config value up
+    assert rp._size == "medium" and rp._size_sel.value() == "medium"
+    rp._size_sel.set_value("large", emit=True)
+    assert rp._size == "large" and w._controller.config.item_view_size == "large"
+    w.show_page("inventory")
+    assert ip._size == "large" and ip._size_sel.value() == "large"
+
+
+def test_grid_modes_render_empty_without_db(new_window):
+    w = new_window
+    for page in (w._inventory_page, w._relics_page):
+        for size in ("medium", "large", "small"):
+            page._size_sel.set_value(size, emit=True)
+            assert page._size == size
+            # controllers without db: empty content, no crash
+    w.show_page("relics")
+    w._relics_page._size_sel.set_value("large", emit=True)
+    assert w._relics_page._size == "large"

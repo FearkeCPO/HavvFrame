@@ -1,19 +1,24 @@
-"""Relics page (0.3.0): «Все реликвии» / «Мои реликвии», era filter, price sorts.
+"""Relics page (0.3.x): «Все реликвии» / «Мои реликвии», era filter, price sorts, block size.
 
 Sorts (per the user's spec):
 - first, era: Все / Акси / Нео / Мезо / Лит / Реквием (+ Вангард);
 - then: Все (owned count desc, then era/code), Золото, Серебро, Бронза (max price of
   that rarity in the relic) or Среднее значение (mean price of its rewards).
-Prices come from MarketClient.cached_quote() (prefetch runs in the background).
+
+0.3.2: block size small (list) | medium (2-column cards) | large (3-column cards);
+prices shown as colour-coded badges (gold / silver / bronze / ≈ average) with a
+legend + column captions — the old "З 10 / С 5 / Б 2" letters were hard to read.
 """
 from __future__ import annotations
 
+import time
 from typing import Any, Optional
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -25,6 +30,16 @@ from PySide6.QtWidgets import (
 from . import theme
 from .data import ERA_ORDER, ERA_RU, RARITY_RU, apply_owned, relic_data, relic_prices
 from .item_icons import key_for as icon_key_for
+from .widgets import (
+    SIZE_COLUMNS,
+    SIZE_ICON,
+    SIZE_LIMIT,
+    PriceBadges,
+    SizeSelector,
+    normalize_size,
+    price_headers,
+    price_legend,
+)
 
 MAX_ROWS = 250
 _SORT_MODES = [
@@ -47,11 +62,12 @@ class RelicsPage(QWidget):
         self._relics: list[dict[str, Any]] = []
         self._stale = True
         self._sort_dirty = False
+        self._size = normalize_size(getattr(getattr(controller, "config", None), "item_view_size", "small"))
         self._view: list[dict[str, Any]] = []
         self._prices: dict[str, dict[str, Any]] = {}
         self._mode_buttons: dict[str, QPushButton] = {}
         self._era_buttons: dict[str, QPushButton] = {}
-        self._price_labels: list[tuple[str, dict[str, QLabel]]] = []
+        self._price_labels: list[tuple[str, PriceBadges]] = []
         self._icon_labels: dict[str, list[QLabel]] = {}
         self._icons = getattr(controller, "icons", None)
         if self._icons is not None:
@@ -117,7 +133,7 @@ class RelicsPage(QWidget):
         era_row.addStretch(1)
         root.addLayout(era_row)
 
-        # sort ---------------------------------------------------------------
+        # sort + size ---------------------------------------------------------
         sort_row = QHBoxLayout()
         sort_row.setSpacing(8)
         lab = QLabel("Сортировка:")
@@ -129,11 +145,22 @@ class RelicsPage(QWidget):
             self._sort_box.addItem(label, key)
         self._sort_box.currentIndexChanged.connect(self._on_sort)
         sort_row.addWidget(self._sort_box)
+        sort_row.addSpacing(6)
+        vlab = QLabel("Вид:")
+        vlab.setObjectName("field")
+        sort_row.addWidget(vlab)
+        self._size_sel = SizeSelector(self._size)
+        self._size_sel.changed.connect(self._on_size)
+        sort_row.addWidget(self._size_sel)
         sort_row.addStretch(1)
         self._count_label = QLabel("")
         self._count_label.setObjectName("muted")
         sort_row.addWidget(self._count_label)
         root.addLayout(sort_row)
+
+        # price legend (coloured dots + ≈ mean) ---------------------------------
+        self._legend = price_legend()
+        root.addWidget(self._legend)
 
         # list ---------------------------------------------------------------
         self._scroll = QScrollArea()
@@ -188,6 +215,28 @@ class RelicsPage(QWidget):
     def _on_sort(self, _idx: int) -> None:
         self._sort = str(self._sort_box.currentData() or "default")
         self._rebuild()
+
+    def _on_size(self, key: str) -> None:
+        self._size = normalize_size(key)
+        try:
+            fn = getattr(self._controller, "set_item_view_size", None)
+            if callable(fn):
+                fn(self._size)
+            elif getattr(self._controller, "config", None) is not None:
+                self._controller.config.item_view_size = self._size
+        except Exception:
+            pass
+        self._rebuild()
+
+    def sync_size(self) -> None:
+        want = normalize_size(getattr(getattr(self._controller, "config", None), "item_view_size", self._size))
+        if want != self._size:
+            self._size = want
+            self._size_sel.set_value(want, emit=False)
+            self._rebuild()
+
+    def _icon_px(self) -> int:
+        return int(SIZE_ICON.get(self._size, 30))
 
     @staticmethod
     def _paint_toggles(buttons: dict[str, QPushButton], active: str) -> None:
@@ -247,31 +296,55 @@ class RelicsPage(QWidget):
     def _sorted(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         era_idx = {e: i for i, e in enumerate(ERA_ORDER)}
         if self._sort == "default":
-            if self._mode == "mine":
-                rows.sort(key=lambda r: (-int(r.get("owned") or 0), era_idx.get(r.get("era"), 99), r.get("code") or ""))
-            else:
-                rows.sort(key=lambda r: (-int(r.get("owned") or 0), era_idx.get(r.get("era"), 99), r.get("code") or ""))
+            rows.sort(key=lambda r: (-int(r.get("owned") or 0), era_idx.get(r.get("era"), 99), r.get("code") or ""))
             return rows
+
         def key(r: dict[str, Any]) -> tuple[int, float]:
             val = self._price_of(r).get(self._sort)
             return (0 if val is not None else 1, -(val or 0.0))
+
         rows.sort(key=key)
         return rows
 
     # ------------------------------------------------------------------ render
-    def _rebuild(self) -> None:
+    def _clear_body(self) -> None:
         while self._list_layout.count():
             item = self._list_layout.takeAt(0)
             w = item.widget()
             if w is not None:
                 w.deleteLater()
+
+    def _rebuild(self) -> None:
+        self._clear_body()
         self._price_labels = []
         self._icon_labels = {}
+        self._sort_dirty = False
         rows = self._sorted(self._filtered())
-        shown = rows[:MAX_ROWS]
+        limit = int(SIZE_LIMIT.get(self._size, MAX_ROWS))
+        shown = rows[:limit]
         self._view = shown
-        for r in shown:
-            self._list_layout.addWidget(self._make_row(r))
+        if self._size == "small":
+            header = QWidget()
+            hl = QHBoxLayout(header)
+            hl.setContentsMargins(10, 0, 10, 4)
+            hl.setSpacing(10)
+            hl.addStretch(1)
+            hl.addWidget(price_headers())
+            self._list_layout.addWidget(header)
+            for r in shown:
+                self._list_layout.addWidget(self._make_row(r))
+        else:
+            grid = QGridLayout()
+            grid.setContentsMargins(0, 0, 0, 0)
+            grid.setHorizontalSpacing(10)
+            grid.setVerticalSpacing(10)
+            cols = int(SIZE_COLUMNS.get(self._size, 2))
+            for i, r in enumerate(shown):
+                grid.addWidget(self._make_card(r), i // cols, i % cols)
+            wrapper = QWidget()
+            wrapper.setObjectName("page")
+            wrapper.setLayout(grid)
+            self._list_layout.addWidget(wrapper)
         if not shown:
             empty = QLabel("Здесь пусто. Загрузи инвентарь (кэш AlecaFrame) или выбери другую эру.")
             empty.setObjectName("dim")
@@ -279,46 +352,34 @@ class RelicsPage(QWidget):
             empty.setMinimumHeight(120)
             self._list_layout.addWidget(empty)
         elif len(rows) > len(shown):
-            more = QLabel(f"Показано {len(shown)} из {len(rows)} — выбери эру или включи сортировку по цене.")
+            more = QLabel(
+                f"Показано {len(shown)} из {len(rows)} — выбери эру, включи сортировку по цене "
+                "или увеличь размер блоков."
+            )
             more.setObjectName("muted")
             more.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self._list_layout.addWidget(more)
         self._list_layout.addStretch(1)
         total = len(self._relics)
         self._count_label.setText(f"{len(rows)} шт. · всего в игре {total}")
+        self._last_rebuild_ts = time.monotonic()
         # Prices are only prefetched when they are actually useful on screen:
         # «Мои реликвии» (few rows) or a price-based sort.  Opening the page on
         # «Все реликвии» must not flood the shared 3 req/s market queue with 300
         # reward items (that starved the icon downloads and price prefetch).
         if self.isVisible() and (self._mode == "mine" or self._sort != "default"):
             self._prefetch_prices(rows)
-        import time as _time
 
-        self._last_rebuild_ts = _time.monotonic()
-        self._sort_dirty = False
-
+    # ---- small/list row -----------------------------------------------------
     def _make_row(self, r: dict[str, Any]) -> QWidget:
         w = QFrame()
         w.setObjectName("row")
-        w.setMinimumHeight(40)
+        w.setMinimumHeight(42)
         lay = QHBoxLayout(w)
-        lay.setContentsMargins(10, 5, 10, 5)
+        lay.setContentsMargins(10, 4, 10, 4)
         lay.setSpacing(10)
 
-        icon = QLabel("◇")
-        icon.setFixedSize(34, 34)
-        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon.setStyleSheet(
-            f"color: {theme.TEXT_MUTED}; background: {theme.BG_PANEL}; border-radius: 8px;"
-        )
-        lay.addWidget(icon)
-        if self._icons is not None and r.get("thumb"):
-            key = icon_key_for(r.get("thumb"))
-            if key:
-                pm = self._icons.request(r.get("thumb"))
-                if pm is not None:
-                    self._paint_icon(icon, pm)
-                self._icon_labels.setdefault(key, []).append(icon)
+        lay.addWidget(self._make_icon(r))
 
         name = QLabel(r.get("base_name") or "—")
         name.setMinimumWidth(170)
@@ -343,17 +404,71 @@ class RelicsPage(QWidget):
         lay.addWidget(own)
         lay.addStretch(1)
 
-        labels: dict[str, QLabel] = {}
-        for key, color in (("gold", theme.GOLD_BRIGHT), ("silver", "#c9d3e2"), ("bronze", theme.TEXT_DIM), ("avg", theme.TEXT_DIM)):
-            lab = QLabel("")
-            lab.setFixedWidth(70)
-            lab.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            lab.setStyleSheet(f"color: {color};")
-            lay.addWidget(lab)
-            labels[key] = lab
-        self._price_labels.append((r.get("base_name") or "", labels))
-        self._paint_prices(labels, self._price_of(r))
+        badges = PriceBadges()
+        base = r.get("base_name") or ""
+        self._price_labels.append((base, badges))
+        badges.set_prices(self._price_of(r))
+        lay.addWidget(badges)
 
+        w.setToolTip(self._tooltip(r))
+        return w
+
+    # ---- medium/large card ---------------------------------------------------
+    def _make_card(self, r: dict[str, Any]) -> QWidget:
+        card = QFrame()
+        card.setObjectName("card")
+        big = self._size == "large"
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setSpacing(8)
+        top = QHBoxLayout()
+        top.setSpacing(10)
+        top.addWidget(self._make_icon(r))
+        texts = QVBoxLayout()
+        texts.setSpacing(2)
+        name = QLabel(r.get("base_name") or "—")
+        name.setStyleSheet(f"color: {theme.TEXT}; font-size: {16 if big else 14}px; font-weight: 700;")
+        texts.addWidget(name)
+        owned = int(r.get("owned") or 0)
+        meta_parts = [f"<span style='color:{theme.TEXT_DIM}'>{ERA_RU.get(r.get('era') or '', r.get('era') or '')}</span>"]
+        if owned:
+            meta_parts.append(f"<span style='color:{theme.GOLD}; font-weight:600'>×{owned}</span>")
+        if r.get("vaulted"):
+            meta_parts.append(f"<span style='color:{theme.TEXT_MUTED}'>хранилище</span>")
+        meta = QLabel("&nbsp;&nbsp;·&nbsp;&nbsp;".join(meta_parts))
+        meta.setTextFormat(Qt.TextFormat.RichText)
+        texts.addWidget(meta)
+        texts.addStretch(1)
+        top.addLayout(texts, 1)
+        lay.addLayout(top)
+        badges = PriceBadges(compact=True)
+        self._price_labels.append((r.get("base_name") or "", badges))
+        badges.set_prices(self._price_of(r))
+        row = QHBoxLayout()
+        row.addWidget(badges)
+        row.addStretch(1)
+        lay.addLayout(row)
+        card.setToolTip(self._tooltip(r))
+        return card
+
+    def _make_icon(self, r: dict[str, Any]) -> QLabel:
+        side = self._icon_px() + 4
+        icon = QLabel("◇")
+        icon.setFixedSize(side, side)
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon.setStyleSheet(
+            f"color: {theme.TEXT_MUTED}; background: {theme.BG_PANEL}; border-radius: 8px;"
+        )
+        if self._icons is not None and r.get("thumb"):
+            key = icon_key_for(r.get("thumb"))
+            if key:
+                pm = self._icons.request(r.get("thumb"))
+                if pm is not None:
+                    self._paint_icon(icon, pm)
+                self._icon_labels.setdefault(key, []).append(icon)
+        return icon
+
+    def _tooltip(self, r: dict[str, Any]) -> str:
         tips = []
         for rw in r.get("rewards") or []:
             p = self._price_for_item(rw.get("item_id"))
@@ -361,8 +476,7 @@ class RelicsPage(QWidget):
                 f"{RARITY_RU.get(rw.get('rarity') or '', rw.get('rarity') or '')}: {rw.get('ru_name') or '—'}"
                 + (f" — {p} пл." if p is not None else "")
             )
-        w.setToolTip("\n".join(tips) if tips else "")
-        return w
+        return "\n".join(tips) if tips else ""
 
     def _price_for_item(self, item_id: Optional[str]) -> Optional[int]:
         q = self._peek(item_id)
@@ -371,17 +485,11 @@ class RelicsPage(QWidget):
         return int(q.platinum)
 
     @staticmethod
-    def _paint_prices(labels: dict[str, QLabel], pm: dict[str, Any]) -> None:
-        for key, short in (("gold", "З"), ("silver", "С"), ("bronze", "Б"), ("avg", "≈")):
-            val = pm.get(key)
-            if val is None:
-                labels[key].setText(f"{short} —")
-                labels[key].setStyleSheet(f"color: {theme.TEXT_MUTED};")
-            elif key == "avg":
-                txt = f"{val:.1f}".replace(".", ",")
-                labels[key].setText(f"{short} {txt}")
-            else:
-                labels[key].setText(f"{short} {int(val)}")
+    def _paint_price_badges(badges: PriceBadges, pm: dict[str, Any]) -> None:
+        try:
+            badges.set_prices(pm)
+        except Exception:
+            pass
 
     def _prefetch_prices(self, rows: list[dict[str, Any]]) -> None:
         market = self._market()
@@ -427,39 +535,34 @@ class RelicsPage(QWidget):
             if new != old:
                 self._prices[base] = new
                 changed = True
-        if not changed:
-            pass
-        else:
-            for base, labels in self._price_labels:
+        if changed:
+            for base, badges in self._price_labels:
                 pm = self._prices.get(base)
                 if pm is not None:
-                    self._paint_prices(labels, pm)
+                    self._paint_price_badges(badges, pm)
             if self._sort != "default":
                 self._sort_dirty = True
-        # Re-sorting + rebuilding 250 rows is the expensive part (~0.5-0.9 s):
+        # Re-sorting + rebuilding rows is the expensive part (~0.5-0.9 s):
         # do it only when the prefetch queue has drained or at most once per 5 s,
-        # otherwise just update the labels in place (0.3.1 perf fix).
+        # otherwise just update the badges in place (0.3.1 perf fix).
         if self._sort != "default" and self._sort_dirty:
-            import time as _time
-
             try:
                 pending = int(market._queue.qsize())
             except Exception:
                 pending = 0
-            if pending == 0 or (
-                _time.monotonic() - float(getattr(self, "_last_rebuild_ts", 0.0)) >= 5.0
-            ):
+            if pending == 0 or time.monotonic() - self._last_rebuild_ts >= 5.0:
                 self._sort_dirty = False
                 self._rebuild()
 
-    @staticmethod
-    def _paint_icon(label: QLabel, pm: Any) -> None:
+    # ---- icons -----------------------------------------------------------------
+    def _paint_icon(self, label: QLabel, pm: Any) -> None:
+        px = self._icon_px()
         try:
             label.setText("")
             label.setPixmap(
                 pm.scaled(
-                    30,
-                    30,
+                    px,
+                    px,
                     Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation,
                 )

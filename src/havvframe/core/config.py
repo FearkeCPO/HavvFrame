@@ -40,6 +40,8 @@ class AppConfig:
     #: HUD plate shift in reference pixels (2560x1440), scaled by the overlay.
     hud_offset_x: int = 0
     hud_offset_y: int = 0
+    #: User UI item block size: small (list) | medium (2 columns) | large (3 columns).
+    item_view_size: str = "small"
 
 
 def _coerce_bool(value: Any, default: bool) -> bool:

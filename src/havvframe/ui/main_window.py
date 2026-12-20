@@ -200,6 +200,12 @@ class MainWindow(QWidget):
             b.style().unpolish(b)
             b.style().polish(b)
         widget = self._pages[key]
+        sync_size = getattr(widget, "sync_size", None)
+        if callable(sync_size):
+            try:
+                sync_size()
+            except Exception:
+                pass
         if key == "inventory":
             if getattr(widget, "_stale", True):
                 try:

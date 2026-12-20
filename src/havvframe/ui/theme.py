@@ -70,6 +70,14 @@ QPushButton#chip:hover {{ background: {BG_HOVER}; color: {TEXT}; }}
 QPushButton#chip[active="true"] {{
     background: {BG_ACTIVE}; color: {GOLD_BRIGHT}; border-color: {GOLD_DIM}; font-weight: 600;
 }}
+QPushButton#seg {{
+    background: transparent; border: 1px solid {BORDER}; border-radius: 8px;
+    padding: 5px 10px; color: {TEXT_DIM}; font-size: 12px;
+}}
+QPushButton#seg:hover {{ background: {BG_HOVER}; color: {TEXT}; }}
+QPushButton#seg:checked {{
+    background: {BG_ACTIVE}; color: {GOLD_BRIGHT}; border-color: {GOLD_DIM}; font-weight: 600;
+}}
 QPushButton#tab {{
     background: transparent; border: none; border-bottom: 2px solid transparent;
     padding: 8px 14px 9px 14px; color: {TEXT_DIM}; font-size: 13.5px;
