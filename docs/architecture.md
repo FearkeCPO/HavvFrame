@@ -1,4 +1,4 @@
-# HavvFrame — архитектура (v0.1.2)
+# HavvFrame — архитектура (v0.1.3)
 
 > **Публичный репозиторий:** внутренние артефакты `research/`, `docs/research/`, `docs/dev/`,
 > `live/` и `tests/_tmp/` в него не входят (там приватные данные разведки/разработки).
@@ -96,7 +96,10 @@ payload, "alecaframe")` → нормализация → `inventory_*` в SQLite
   запускает и не убивает сессию. На `open` (state `screen_open`) взводится `_open_watchdog`
   (1.0 с): если `Got rewards` не пришёл (DBWIN теряет строки), синтезируется `ready` → OCR;
   `_watchdog_mode` в `_handle_ocr_done` показывает HUD только при ≥1 `ok`-карточке (экраны без
-  наград остаются без плашек). `ready`/`close`/`reset` снимают таймер.
+  наград остаются без плашек). `ready`/`close`/`reset` снимают таймер. Выбор лучшей попытки —
+  `app.ocr_attempt_rank()` (авто-детект → совпадение UI scale с EE.cfg → доля ok → confidence →
+  номер попытки → ok/score): fallback-4 не побеждает найденную раскладку (баг 14:45: 4 плашки на
+  2 предмета).
 - `_handle_ocr_done`: `marks_for_item` + кэш-цена → `_cards` → `HudOverlay.set_cards(cards,
   layout=last_layout)` → фоновые `MarketClient.get_quote` на карточку (`_quote_ready` →
   `_sync_overlay`). `_handle_ocr_failed` → 4 карточки `unknown`, layout=None.
@@ -186,7 +189,7 @@ Warframe / `steamapps\common` / путь к `Warframe.x64.exe`; `WarframeAlready
 фикстурах); `tests/vision` — EE.log, DBWIN, state machine, OCR/матчинг, раскладки 1080p/4K/16:10/
 21:9/UI scale/1–4 карточки, capture, HUD; `tests/market` — Market-клиент (мок HTTP) + opt-in live;
 `tests/app` — конфиг, single-instance, selfcheck, UI smoke, лаунчер, layout propagation.
-Итог v0.1.2 (локально, с research-фикстурами): **497 passed, 1 skipped**; чистый клон без
-`research/`: **489 passed, 9 skipped** (live-тесты пропускаются; перепроверено перед релизом).
+Итог v0.1.3 (локально, с research-фикстурами): **501 passed, 1 skipped**; чистый клон без
+`research/`: **493 passed, 9 skipped** (live-тесты пропускаются; перепроверено перед релизом).
 CI: `.github/workflows/ci.yml`
 (core+market — обязательные; vision+app — advisory: ru-RU OCR не гарантирован на windows-latest).

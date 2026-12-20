@@ -40,6 +40,40 @@ from .vision.screen import ScreenLayout
 
 log = logging.getLogger("havvframe.app")
 
+
+def ocr_attempt_rank(
+    *,
+    auto_detected: bool,
+    scale_matches_config: bool = True,
+    ok: int = 0,
+    total: int = 0,
+    confidence: float = 0.0,
+    score: float = 0.0,
+    attempt: int = 0,
+) -> tuple[float, ...]:
+    """Rank OCR attempts: a correct detected layout must beat a 4-column fallback.
+
+    Live bug 2026-12-20 14:45: on a 2-card screen (one blueprint + one mod without
+    a text label) attempt 1 failed auto-detection and fell back to 4 columns,
+    reading one label -> ``2/4 ok``; the correct 2-card detection a second later
+    read ``1/2 ok`` (the other name was covered by a hover tooltip).  The old
+    ``(ok, score)`` ranking picked the fallback -> 4 plates on 2 items.
+
+    Rank: detected layout first, then whether the UI scale matches EE.cfg
+    (a bogus "detected" 3-card layout at scale 0.60 lost to the config-scale
+    2-card layout), then share of recognised cards, confidence and counts.
+    """
+    ratio = (ok / total) if total else 0.0
+    return (
+        1.0 if auto_detected else 0.0,
+        1.0 if scale_matches_config else 0.0,
+        round(ratio, 4),
+        round(float(confidence or 0.0), 4),
+        int(attempt),
+        int(ok),
+        float(score),
+    )
+
 DEMO_IMAGE_NAME = "reward_user_0324.png"
 
 
@@ -450,7 +484,7 @@ class HavvFrameApp(QObject):
             try:
                 time.sleep(self.ocr_initial_delay)
                 best_cards: Optional[list[RewardCard]] = None
-                best_key: tuple[int, float] = (-1, -1.0)
+                best_key: Optional[tuple[float, ...]] = None
                 best_layout: Optional[ScreenLayout] = None
                 attempts = max(1, int(self.ocr_max_attempts))
                 for attempt in range(attempts):
@@ -465,16 +499,32 @@ class HavvFrameApp(QObject):
                     total = len(cards)
                     ok = sum(1 for c in cards if c.status == "ok")
                     score = sum(float(c.score or 0.0) for c in cards)
-                    key = (ok, score)
+                    det = getattr(recognizer, "last_detection", None)
+                    auto = bool(getattr(layout, "auto_detected", False))
+                    confidence = float(getattr(det, "confidence", 0.0) or 0.0) if det else 0.0
+                    scale_src = str(getattr(layout, "ui_scale_source", "default") or "default")
+                    scale_ok = scale_src in ("config", "env", "default")
+                    key = ocr_attempt_rank(
+                        auto_detected=auto,
+                        scale_matches_config=scale_ok,
+                        ok=ok,
+                        total=total,
+                        confidence=confidence,
+                        score=score,
+                        attempt=attempt,
+                    )
                     log.info(
-                        "OCR attempt %d/%d: %d/%d ok, score=%.1f",
+                        "OCR attempt %d/%d: %d/%d ok, score=%.1f, detect=%s, conf=%.2f, cards=%d",
                         attempt + 1,
                         attempts,
                         ok,
                         total,
                         score,
+                        "auto" if auto else "fallback",
+                        confidence,
+                        total,
                     )
-                    if key > best_key:
+                    if best_key is None or key > best_key:
                         best_key = key
                         best_cards = cards
                         best_layout = layout
