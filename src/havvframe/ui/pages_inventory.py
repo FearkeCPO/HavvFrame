@@ -379,6 +379,56 @@ class InventoryPage(QWidget):
                 self._icon_labels.setdefault(key, []).append(icon)
         return icon
 
+    def _currency_pm(self, name: str, px: int) -> Any:
+        try:
+            from .icons import currency_pixmap
+
+            return currency_pixmap(name, px)
+        except Exception:
+            return None
+
+    def _make_ducats_widget(self, value: int, *, card: bool = False) -> QWidget:
+        """Ducats: the original ducat icon + amount (no 'дук.' text, 0.3.7)."""
+        box = QWidget()
+        lay = QHBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+        icon = QLabel()
+        icon.setStyleSheet("background: transparent;")
+        pm = self._currency_pm("ducats", 18 if card else 15)
+        if pm is not None and not pm.isNull():
+            icon.setPixmap(pm)
+        lay.addWidget(icon)
+        num = QLabel(str(int(value)))
+        num.setStyleSheet(
+            f"color: {theme.GOLD_DIM}; font-weight: 600; background: transparent;"
+            + (f" font-size: {14 if card else 13}px;" if card else "")
+        )
+        lay.addWidget(num)
+        box.setToolTip("Дукаты за продажу Баро Ки'Тиру")
+        return box
+
+    def _make_price_widget(self, row: dict[str, Any], *, card: bool = False) -> QWidget:
+        """Price: the original platinum icon + amount (no 'пл.' text, 0.3.7)."""
+        box = QWidget()
+        lay = QHBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+        lay.addStretch(1)
+        icon = QLabel()
+        icon.setStyleSheet("background: transparent;")
+        pm = self._currency_pm("platinum", 18 if card else 16)
+        if pm is not None and not pm.isNull():
+            icon.setPixmap(pm)
+        lay.addWidget(icon)
+        label = QLabel("")
+        label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        lay.addWidget(label)
+        self._price_labels.append((str(row.get("id") or ""), label))
+        self._paint_price(label, self._price(row.get("id")), card=card)
+        box.setToolTip("Минимальная онлайн-цена Warframe.Market (платина)")
+        return box
+
     def _make_row(self, row: dict[str, Any]) -> QWidget:
         w = QFrame()
         w.setObjectName("row")
@@ -400,23 +450,15 @@ class InventoryPage(QWidget):
 
         duc = row.get("ducats")
         if duc:
-            dl = QLabel(f"◆ {int(duc)}")
-            dl.setToolTip("Дукаты за продажу Баро Ки'Тиру")
-            dl.setStyleSheet(f"color: {theme.GOLD_DIM};")
-            dl.setFixedWidth(64)
-            dl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            lay.addWidget(dl)
+            lay.addWidget(self._make_ducats_widget(int(duc)))
 
-        price = QLabel("")
-        price.setFixedWidth(76)
-        price.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        lay.addWidget(price)
-        self._price_labels.append((str(row.get("id") or ""), price))
-        self._paint_price(price, self._price(row.get("id")))
+        pw = self._make_price_widget(row)
+        pw.setFixedWidth(64)
+        lay.addWidget(pw)
         return w
 
     def _make_card(self, row: dict[str, Any]) -> QWidget:
-        """Medium/large block: icon + name + count/ducats + price."""
+        """Medium/large block: icon + name + count/ducats + platinum price."""
         card = QFrame()
         card.setObjectName("card")
         big = self._size == "large"
@@ -435,21 +477,23 @@ class InventoryPage(QWidget):
         )
         texts.addWidget(name)
         cnt = int(row.get("count") or 0)
-        meta_parts = [f"<span style='color:{theme.GOLD if cnt > 1 else theme.TEXT_DIM}; font-weight:600'>×{cnt}</span>"]
+        meta_row = QHBoxLayout()
+        meta_row.setContentsMargins(0, 0, 0, 0)
+        meta_row.setSpacing(8)
+        cnt_lbl = QLabel(f"×{cnt}")
+        cnt_lbl.setStyleSheet(
+            f"color: {theme.GOLD if cnt > 1 else theme.TEXT_DIM}; font-weight: 600; background: transparent;"
+        )
+        meta_row.addWidget(cnt_lbl)
         duc = row.get("ducats")
         if duc:
-            meta_parts.append(f"<span style='color:{theme.GOLD_DIM}'>◆ {int(duc)} дук.</span>")
-        meta = QLabel("&nbsp;&nbsp;".join(meta_parts))
-        meta.setTextFormat(Qt.TextFormat.RichText)
-        texts.addWidget(meta)
+            meta_row.addWidget(self._make_ducats_widget(int(duc), card=True))
+        meta_row.addStretch(1)
+        texts.addLayout(meta_row)
         texts.addStretch(1)
         top.addLayout(texts, 1)
-        price = QLabel("")
-        price.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        top.addWidget(price)
+        top.addWidget(self._make_price_widget(row, card=True))
         lay.addLayout(top)
-        self._price_labels.append((str(row.get("id") or ""), price))
-        self._paint_price(price, self._price(row.get("id")), card=True)
         card.setToolTip(row.get("ru_name") or "")
         return card
 
@@ -460,7 +504,7 @@ class InventoryPage(QWidget):
             label.setText("—")
             label.setStyleSheet(f"color: {theme.TEXT_MUTED}; {fs}")
         else:
-            label.setText(f"{platinum} пл.")
+            label.setText(str(int(platinum)))
             label.setStyleSheet(
                 f"color: {theme.GOLD_BRIGHT}; {fs}font-weight: {'700' if card else '600'};"
             )
@@ -511,7 +555,7 @@ class InventoryPage(QWidget):
             if not item_id:
                 continue
             p = self._peek_price(item_id)
-            want = "—" if p is None else f"{p} пл."
+            want = "—" if p is None else str(p)
             if label.text() != want:
                 self._paint_price(label, p, card=(self._size != "small"))
                 changed = True

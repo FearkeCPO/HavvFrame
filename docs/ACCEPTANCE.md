@@ -657,3 +657,14 @@ AlecaFrame»: слева вкладки (Инвентарь, Реликвии, +
 - Тесты: `tests/app/test_avatar.py` (4) + currency (1) + service (mastery_xp, avatar_id).
   Полный pytest — 564 passed, 1 skipped; чистый клон — 554 passed, 11 skipped.
 - Отчёты: docs/dev/currency_icons_research.md, docs/dev/warframe_avatar_research.md.
+
+
+## 25. v0.3.7 (2026-12-20): иконки валют вместо «пл.» / «дук.» в Инвентаре
+
+Запрос: «добавь в таком случае вместо пл. значёк платины, и вместо дук значёк дукатов».
+- `pages_inventory.py`: `_make_price_widget` (иконка платины 16/18 px + число), `_make_ducats_widget`
+  (иконка дукатов 15/18 + число) — в строках, средних и больших карточках; `_tick` сравнивает/ставит
+  только число; тултипы; `_paint_price` без «пл.». Иконки — `icons.currency_pixmap` из
+  `assets/ui/currency/` (те же, что в профиле).
+- Скриншоты обновлены: ui_inventory.png (small), ui_inventory_medium.png, ui_inventory_large.png.
+- Тесты: 564 passed, 1 skipped; чистый клон — 554 passed, 11 skipped.
