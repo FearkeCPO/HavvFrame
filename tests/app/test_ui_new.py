@@ -157,6 +157,7 @@ def test_size_selector_and_price_badges_units(qapp):
         SIZE_COLUMNS,
         PriceBadges,
         SizeSelector,
+        columns_for,
         normalize_size,
         price_headers,
         price_legend,
@@ -164,6 +165,11 @@ def test_size_selector_and_price_badges_units(qapp):
 
     assert SIZE_COLUMNS == {"small": 1, "medium": 2, "large": 3}
     assert normalize_size("medium") == "medium" and normalize_size("xxx") == "small"
+    # responsive columns: 3 columns need >=824 px viewport (0.3.4, ui-review-032)
+    assert columns_for("large", 902) == 3 and columns_for("large", 702) == 2
+    assert columns_for("large", 822) == 2 and columns_for("large", 824) == 3
+    assert columns_for("medium", 902) == 2 and columns_for("medium", 250) == 1
+    assert columns_for("small", 902) == 1 and columns_for("large", 0) == 3
     sel = SizeSelector("small")
     got: list[str] = []
     sel.changed.connect(got.append)

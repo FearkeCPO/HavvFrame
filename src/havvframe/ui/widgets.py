@@ -17,7 +17,28 @@ SIZE_MODES: list[tuple[str, str]] = [
 SIZE_COLUMNS = {"small": 1, "medium": 2, "large": 3}
 SIZE_LIMIT = {"small": 250, "medium": 160, "large": 96}
 SIZE_ICON = {"small": 30, "medium": 46, "large": 64}
+#: Minimum card width per grid mode (px) — used to drop a column on narrow windows.
+_CARD_MIN_WIDTH = {"medium": 300, "large": 268}
 
+
+def columns_for(size: str, viewport_width: int) -> int:
+    """How many card columns fit: full (2/3) on a 1200-wide window, fewer on narrow ones.
+
+    0.3.4 fix (ui-review-032): at the 1000×660 minimum window the third column of the
+    «Большой» grid was clipped (horizontal scroll is off); drop to 2 (or 1) columns.
+    """
+    base = int(SIZE_COLUMNS.get(size, 1))
+    if base <= 1:
+        return base
+    try:
+        vw = int(viewport_width)
+    except (TypeError, ValueError):
+        vw = 0
+    if vw <= 0:
+        return base
+    min_w = int(_CARD_MIN_WIDTH.get(size, 250))
+    fit = max(1, int((vw + 10) // (min_w + 10)))
+    return max(1, min(base, fit))
 
 def normalize_size(value: Any) -> str:
     v = str(value or "").strip().lower()
@@ -75,7 +96,7 @@ _TIPS = {
     "bronze": "Бронза — самая дорогая обычная (Common) награда реликвии",
     "avg": "≈ Среднее — средняя цена наград реликвии по известным ценам",
 }
-_FULL_WIDTHS = {"gold": 62, "silver": 62, "bronze": 62, "avg": 70}
+_FULL_WIDTHS = {"gold": 58, "silver": 58, "bronze": 58, "avg": 64}
 _COMPACT_WIDTHS = {"gold": 52, "silver": 52, "bronze": 52, "avg": 58}
 
 

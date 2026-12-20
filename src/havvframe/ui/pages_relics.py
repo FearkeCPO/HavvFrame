@@ -36,6 +36,7 @@ from .widgets import (
     SIZE_LIMIT,
     PriceBadges,
     SizeSelector,
+    columns_for,
     normalize_size,
     price_headers,
     price_legend,
@@ -75,6 +76,11 @@ class RelicsPage(QWidget):
                 self._icons.icon_ready.connect(self._on_icon_ready)
             except Exception:
                 pass
+        self._cols = 0
+        self._resize_timer = QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.setInterval(120)
+        self._resize_timer.timeout.connect(self._on_view_resize)
         self._build()
         self._timer = QTimer(self)
         self._timer.setInterval(1500)
@@ -153,14 +159,18 @@ class RelicsPage(QWidget):
         self._size_sel.changed.connect(self._on_size)
         sort_row.addWidget(self._size_sel)
         sort_row.addStretch(1)
-        self._count_label = QLabel("")
-        self._count_label.setObjectName("muted")
-        sort_row.addWidget(self._count_label)
         root.addLayout(sort_row)
 
-        # price legend (coloured dots + ≈ mean) ---------------------------------
+        # price legend (coloured dots + ≈ mean) + count ---------------------------
         self._legend = price_legend()
-        root.addWidget(self._legend)
+        self._count_label = QLabel("")
+        self._count_label.setObjectName("muted")
+        legend_row = QHBoxLayout()
+        legend_row.setSpacing(10)
+        legend_row.addWidget(self._legend)
+        legend_row.addStretch(1)
+        legend_row.addWidget(self._count_label)
+        root.addLayout(legend_row)
 
         # list ---------------------------------------------------------------
         self._scroll = QScrollArea()
@@ -237,6 +247,31 @@ class RelicsPage(QWidget):
 
     def _icon_px(self) -> int:
         return int(SIZE_ICON.get(self._size, 30))
+
+    # ------------------------------------------------------------------ responsive columns
+    def _viewport_width(self) -> int:
+        try:
+            w = int(self._scroll.viewport().width())
+        except Exception:
+            w = 0
+        if w < 50:
+            w = max(0, int(self.width()) - 64)
+        return w
+
+    def _on_view_resize(self) -> None:
+        if not self.isVisible() or self._size == "small":
+            return
+        want = columns_for(self._size, self._viewport_width())
+        if want != self._cols:
+            self._rebuild()
+
+    def resizeEvent(self, ev: Any) -> None:  # noqa: N802
+        super().resizeEvent(ev)
+        try:
+            if self._size != "small":
+                self._resize_timer.start()
+        except Exception:
+            pass
 
     @staticmethod
     def _paint_toggles(buttons: dict[str, QPushButton], active: str) -> None:
@@ -338,7 +373,8 @@ class RelicsPage(QWidget):
             grid.setContentsMargins(0, 0, 0, 0)
             grid.setHorizontalSpacing(10)
             grid.setVerticalSpacing(10)
-            cols = int(SIZE_COLUMNS.get(self._size, 2))
+            cols = columns_for(self._size, self._viewport_width())
+            self._cols = cols
             for i, r in enumerate(shown):
                 grid.addWidget(self._make_card(r), i // cols, i % cols)
             wrapper = QWidget()
@@ -361,7 +397,10 @@ class RelicsPage(QWidget):
             self._list_layout.addWidget(more)
         self._list_layout.addStretch(1)
         total = len(self._relics)
-        self._count_label.setText(f"{len(rows)} шт. · всего в игре {total}")
+        if len(rows) > len(shown):
+            self._count_label.setText(f"показано {len(shown)} из {len(rows)}")
+        else:
+            self._count_label.setText(f"{len(rows)} шт. · всего в игре {total}")
         self._last_rebuild_ts = time.monotonic()
         # Prices are only prefetched when they are actually useful on screen:
         # «Мои реликвии» (few rows) or a price-based sort.  Opening the page on
@@ -369,6 +408,11 @@ class RelicsPage(QWidget):
         # reward items (that starved the icon downloads and price prefetch).
         if self.isVisible() and (self._mode == "mine" or self._sort != "default"):
             self._prefetch_prices(rows)
+        try:
+            self._list_layout.activate()
+            self._scroll.widget().updateGeometry()
+        except Exception:
+            pass
 
     # ---- small/list row -----------------------------------------------------
     def _make_row(self, r: dict[str, Any]) -> QWidget:
@@ -377,17 +421,17 @@ class RelicsPage(QWidget):
         w.setMinimumHeight(42)
         lay = QHBoxLayout(w)
         lay.setContentsMargins(10, 4, 10, 4)
-        lay.setSpacing(10)
+        lay.setSpacing(8)
 
         lay.addWidget(self._make_icon(r))
 
         name = QLabel(r.get("base_name") or "—")
-        name.setMinimumWidth(170)
+        name.setMinimumWidth(120)
         name.setStyleSheet(f"color: {theme.TEXT}; font-weight: 600;")
         lay.addWidget(name)
 
         era = QLabel(ERA_RU.get(r.get("era") or "", r.get("era") or ""))
-        era.setFixedWidth(74)
+        era.setFixedWidth(64)
         era.setStyleSheet(f"color: {theme.TEXT_DIM};")
         lay.addWidget(era)
 
@@ -398,7 +442,7 @@ class RelicsPage(QWidget):
 
         owned = int(r.get("owned") or 0)
         own = QLabel(f"×{owned}" if owned else "")
-        own.setFixedWidth(44)
+        own.setFixedWidth(40)
         own.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         own.setStyleSheet(f"color: {theme.GOLD if owned else theme.TEXT_MUTED}; font-weight: 600;")
         lay.addWidget(own)

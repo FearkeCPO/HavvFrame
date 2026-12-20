@@ -39,9 +39,9 @@
 
 Скачайте последний релиз из **GitHub → Releases**:
 
-- **`HavvFrame-0.3.3-setup.exe`** — установщик (per-user, без прав администратора): ярлыки в
+- **`HavvFrame-0.3.4-setup.exe`** — установщик (per-user, без прав администратора): ярлыки в
   «Пуск» и на рабочем столе, деинсталляция, опция «Запустить HavvFrame».
-- **`HavvFrame-0.3.3-portable.zip`** — портативная сборка: распаковать в любую папку и запустить
+- **`HavvFrame-0.3.4-portable.zip`** — портативная сборка: распаковать в любую папку и запустить
   `HavvFrame.exe` из корня архива (рядом лежат `_internal/`, `docs/`, README).
 - `SHA256SUMS.txt` — контрольные суммы (`Get-FileHash <файл> -Algorithm SHA256`).
 
@@ -85,7 +85,7 @@ Python и права администратора **не нужны** — всё
 > overlay». Инвентарь (файл `lastData.dat`) при этом продолжит обновляться. Если что-то всё же
 > перекрывается — сдвиньте HUD в настройках HavvFrame.
 
-## Возможности (0.3.3)
+## Возможности (0.3.4)
 
 - **Размер блоков и цветные цены (0.3.2)** — «Вид: Маленький / Средний / Большой» в Инвентаре и Реликвиях (список ↔ 2-колоночная ↔ 3-колоночная сетка карточек, запоминается); цены наград реликвий — цветные бейджи: золото/серебро/бронза и ≈ среднее, с легендой и подписями колонок.
 - **Иконки предметов и реликвий (0.3.1)** — строки инвентаря и реликвий показывают иконку (128px thumb с Warframe.Market, лениво, в кэш `%LOCALAPPDATA%\HavvFrame\icons`; в сборку не входят; иконки — арт Digital Extremes). Пока иконка не загрузилась — аккуратный placeholder.
@@ -254,7 +254,7 @@ C:\Python311\python.exe -m venv .venv
 Inno Setup установщик, `dist\SHA256SUMS.txt`):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.3.3
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.3.4
 # опционально только проверки: -ChecksOnly
 ```
 

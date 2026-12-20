@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 from . import theme
 from .data import INVENTORY_TABS, inventory_rows
 from .item_icons import key_for as icon_key_for
-from .widgets import SIZE_COLUMNS, SIZE_ICON, SIZE_LIMIT, SizeSelector, normalize_size
+from .widgets import SIZE_COLUMNS, SIZE_ICON, SIZE_LIMIT, SizeSelector, columns_for, normalize_size
 
 MAX_ROWS = 250
 _SORTS = [("count", "По количеству"), ("price", "По цене"), ("name", "По названию")]
@@ -59,6 +59,11 @@ class InventoryPage(QWidget):
                 self._icons.icon_ready.connect(self._on_icon_ready)
             except Exception:
                 pass
+        self._cols = 0
+        self._resize_timer = QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.setInterval(120)
+        self._resize_timer.timeout.connect(self._on_view_resize)
         self._dirty = False
         self._build()
         self._timer = QTimer(self)
@@ -117,6 +122,7 @@ class InventoryPage(QWidget):
         self._search.setObjectName("search")
         self._search.setPlaceholderText("Поиск по названию…")
         self._search.setClearButtonEnabled(True)
+        self._search.setMinimumWidth(200)
         self._search.textChanged.connect(self._on_search)
         bar.addWidget(self._search, 1)
         bar.addWidget(self._dim_label("Сортировка:"))
@@ -126,17 +132,22 @@ class InventoryPage(QWidget):
             self._sort_box.addItem(label, key)
         self._sort_box.currentIndexChanged.connect(self._on_sort)
         bar.addWidget(self._sort_box)
-        bar.addSpacing(6)
-        bar.addWidget(self._dim_label("Вид:"))
-        self._size_sel = SizeSelector(self._size)
-        self._size_sel.changed.connect(self._on_size)
-        bar.addWidget(self._size_sel)
         bar.addStretch(1)
         root.addLayout(bar)
 
+        # count (left) + block size (right) on their own row: keeps the search box
+        # wide enough on the 1000×660 minimum window (ui-review-032).
+        bottom_row = QHBoxLayout()
+        bottom_row.setSpacing(8)
         self._count_label = QLabel("")
         self._count_label.setObjectName("muted")
-        root.addWidget(self._count_label)
+        bottom_row.addWidget(self._count_label)
+        bottom_row.addStretch(1)
+        bottom_row.addWidget(self._dim_label("Вид:"))
+        self._size_sel = SizeSelector(self._size)
+        self._size_sel.changed.connect(self._on_size)
+        bottom_row.addWidget(self._size_sel)
+        root.addLayout(bottom_row)
 
         # list ---------------------------------------------------------------
         self._scroll = QScrollArea()
@@ -181,6 +192,31 @@ class InventoryPage(QWidget):
 
     def _icon_px(self) -> int:
         return int(SIZE_ICON.get(self._size, 30))
+
+    # ------------------------------------------------------------------ responsive columns
+    def _viewport_width(self) -> int:
+        try:
+            w = int(self._scroll.viewport().width())
+        except Exception:
+            w = 0
+        if w < 50:
+            w = max(0, int(self.width()) - 64)
+        return w
+
+    def _on_view_resize(self) -> None:
+        if not self.isVisible() or self._size == "small":
+            return
+        want = columns_for(self._size, self._viewport_width())
+        if want != self._cols:
+            self._rebuild()
+
+    def resizeEvent(self, ev: Any) -> None:  # noqa: N802
+        super().resizeEvent(ev)
+        try:
+            if self._size != "small":
+                self._resize_timer.start()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ data
     def reload(self) -> None:
@@ -287,7 +323,8 @@ class InventoryPage(QWidget):
             grid.setContentsMargins(0, 0, 0, 0)
             grid.setHorizontalSpacing(10)
             grid.setVerticalSpacing(10)
-            cols = int(SIZE_COLUMNS.get(self._size, 2))
+            cols = columns_for(self._size, self._viewport_width())
+            self._cols = cols
             for i, row in enumerate(shown):
                 grid.addWidget(self._make_card(row), i // cols, i % cols)
             wrapper = QWidget()
@@ -310,12 +347,20 @@ class InventoryPage(QWidget):
             self._list_layout.addWidget(more)
         self._list_layout.addStretch(1)
         total = len(self._all_rows)
-        if len(self._rows) != total:
-            self._count_label.setText(f"{len(self._rows)} из {total} · {dict(INVENTORY_TABS)[self._tab]}")
+        tab_title = dict(INVENTORY_TABS)[self._tab]
+        if len(self._rows) > len(shown):
+            self._count_label.setText(f"показано {len(shown)} из {len(self._rows)} · {tab_title}")
+        elif len(self._rows) != total:
+            self._count_label.setText(f"{len(self._rows)} из {total} · {tab_title}")
         else:
-            self._count_label.setText(f"{total} шт. · {dict(INVENTORY_TABS)[self._tab]}")
+            self._count_label.setText(f"{total} шт. · {tab_title}")
         self._last_rebuild_ts = time.monotonic()
         self._prefetch_prices(shown)
+        try:
+            self._list_layout.activate()
+            self._scroll.widget().updateGeometry()
+        except Exception:
+            pass
 
     def _make_icon(self, row: dict[str, Any], px: Optional[int] = None) -> QLabel:
         side = int(px or self._icon_px()) + 4

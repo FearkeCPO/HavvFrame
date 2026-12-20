@@ -223,6 +223,14 @@ class MainWindow(QWidget):
                 widget.sync_from_config()
             except Exception:
                 pass
+        # If the window was resized while this page was hidden, the responsive
+        # column count may be stale (ui-review-032) — re-evaluate it on show.
+        on_resize = getattr(widget, "_on_view_resize", None)
+        if callable(on_resize):
+            try:
+                on_resize()
+            except Exception:
+                pass
         self._fade_in(widget)
 
     def _fade_in(self, widget: QWidget) -> None:
