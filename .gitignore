@@ -75,3 +75,6 @@ desktop.ini
 !assets/fixtures/**
 !docs/screenshots/
 !docs/screenshots/**
+
+# --- Optional bundled OCR fallback (Tesseract, ~120 MB; included in release builds, not in git) ---
+assets/tesseract/

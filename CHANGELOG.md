@@ -3,6 +3,37 @@
 Все заметные изменения HavvFrame. Формат — по мотивам [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [0.2.0] — 2026-12-20
+
+Запасной OCR: HavvFrame больше **не требует** языковой пакет Windows OCR (ru-RU) — в сборку встроен
+Tesseract 5 с русской моделью (`rus`), включается автоматически, если Windows OCR ru-RU недоступен.
+
+### Added
+
+- **Tesseract-фоллбэк** (`vision/ocr.py`: `TesseractOcr`, `create_ocr()`): `WindowsOcr`, если в
+  Windows есть ru-RU; иначе — встроенный Tesseract 5.4 (`tesseract.exe` + 26 DLL + `tessdata/rus.traineddata`,
+  ~120 МБ, лежит в `_internal/tesseract/`; `assets/tesseract/` в `.gitignore` и попадает в
+  zip/setup при сборке). `create_ocr(engine=...)` / env `HAVVFRAME_OCR_ENGINE=tesseract|windows`
+  — для тестов/отладки; `HAVVFRAME_TESSERACT` / `HAVVFRAME_TESSDATA` — override путей.
+  В лог пишется `OCR engine: TesseractOcr` / `WindowsOcr`.
+- **Selfcheck**: если Windows OCR ru-RU нет, но Tesseract доступен → ✓ «Windows OCR (ru-RU) не
+  установлен — используется встроенный Tesseract (rus)». Иначе — прежний ✗ с подсказкой.
+- Для Tesseract распознаватель пробует все варианты препроцессинга и берёт лучший: маска ×2 иногда
+  теряет вторую строку названия («…Джайра Прайм. ИЕ» → 94.28, не тот предмет), ×3-маска/цвет
+  читают «…Система» верно → 100.
+- Тесты: `tests/vision/test_ocr_tesseract.py` (4; два пропускаются, если `assets/tesseract` нет —
+  чистый клон), selfcheck (+1 проверка). Итог: **525 passed, 1 skipped**; чистый клон — 515 passed,
+  11 skipped. `THIRD_PARTY.md`: Tesseract (Apache-2.0) и tessdata.
+
+### Verified (replay, принудительный `HAVVFRAME_OCR_ENGINE=tesseract`)
+
+- Публичный фикстур `reward_user_0324.png` (4 карточки): 4/4 `ok`, имена = эталон (100.0 у всех);
+- 1080p 100% 3 игрока (15:30): 3/3 — Закти Прайм: Приёмник, Вадария Прайм: Ствол, Чертёж: Форма;
+- 1080p 125% 3 игрока (15:33): 3/3 — Форма, Вадария Прайм: Ствол, Парис Прайм: Нижнее Плечо;
+- 1440p 2 игрока (14:26): 2/2 — Бёрстон Прайм (Чертеж), Перигаль Прайм (Чертеж).
+- Причина: у друга — модифицированная Windows: `Add-WindowsCapability … Language.OCR~~~ru-RU`
+  → `0x80072EE6` (Windows Update/WSUS), в Параметрах русского языка нет (только раскладка).
+
 ## [0.1.6] — 2026-12-20
 
 Фиксы по живому тесту 1080p / 125% UI (15:33) и скриншоту 15:30.
@@ -332,3 +363,4 @@
 [0.1.4]: #014--2026-12-20
 [0.1.5]: #015--2026-12-20
 [0.1.6]: #016--2026-12-20
+[0.2.0]: #020--2026-12-20

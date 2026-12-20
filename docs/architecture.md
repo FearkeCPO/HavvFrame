@@ -157,6 +157,12 @@ plate_height=132, card_count=None, ui_scale_info=None)`.
   прошлом экране оставлял `_focus_ok=False` и HUD следующего экрана не показывался (15:33).
 - `vision/capture.py` — debug-захват при `HAVVFRAME_CAPTURE_DIR`: `full.png`, кропы,
   `info.json`, `diag.json`, `cards.json`, `latest.txt/json`.
+- **OCR-движки (0.2.0):** `WindowsOcr` (WinRT, ru-RU) — основной; `TesseractOcr` (встроенный
+  Tesseract 5 + `rus.traineddata`, `_internal/tesseract/`, в git не входит) — запасной, когда
+  Windows OCR ru-RU недоступен (модифицированная Windows). Выбор — `vision.ocr.create_ocr()`
+  (`HAVVFRAME_OCR_ENGINE=tesseract|windows` для форса), тот же API `recognize(image, variant)`.
+  Для Tesseract `_recognize_card` пробует все варианты препроцессинга (не останавливается на
+  первом `ok`) и берёт лучший; `selfcheck.check_ocr` учитывает фоллбэк (✓ с пояснением).
 
 **Распознаватель** (`vision/reward_parser.py`): `RewardRecognizer.recognize(image=None, pool=None,
 local_item=None, *, ui_scale=None, card_count=None, capture=True) -> list[RewardCard]`; после
@@ -205,7 +211,8 @@ Warframe / `steamapps\common` / путь к `Warframe.x64.exe`; `WarframeAlready
 фикстурах); `tests/vision` — EE.log, DBWIN, state machine, OCR/матчинг, раскладки 1080p/4K/16:10/
 21:9/UI scale/1–4 карточки, capture, HUD; `tests/market` — Market-клиент (мок HTTP) + opt-in live;
 `tests/app` — конфиг, single-instance, selfcheck, UI smoke, лаунчер, layout propagation.
-Итог v0.1.6 (локально, с research-фикстурами): **521 passed, 1 skipped**; чистый клон без
-`research/`: **513 passed, 9 skipped** (live-тесты пропускаются; перепроверено перед релизом).
+Итог v0.2.0 (локально, с research-фикстурами и Tesseract): **525 passed, 1 skipped**; чистый
+клон без `research/` и `assets/tesseract`: **515 passed, 11 skipped** (live-тесты и Tesseract-
+тесты пропускаются; перепроверено перед релизом).
 CI: `.github/workflows/ci.yml`
 (core+market — обязательные; vision+app — advisory: ru-RU OCR не гарантирован на windows-latest).

@@ -39,7 +39,7 @@ from .items import (
     normalize_item,
 )
 from .layout_detect import CardDetection, detect_cards
-from .ocr import OcrError, WindowsOcr, preprocess_card
+from .ocr import OcrError, TesseractOcr, WindowsOcr, create_ocr, preprocess_card
 from .screen import CARD_COUNT, ScreenLayout, capture_screen
 from .ui_scale import UiScaleInfo, read_ui_scale, resolve_ui_scale
 
@@ -71,7 +71,7 @@ class RewardRecognizer:
         catalog: Any = None,
         matcher: Any = None,
         *,
-        ocr: Optional[WindowsOcr] = None,
+        ocr: Optional[Union[WindowsOcr, TesseractOcr]] = None,
         accept_score: float = DEFAULT_ACCEPT_SCORE,
         accept_margin: float = DEFAULT_ACCEPT_MARGIN,
         min_score: float = DEFAULT_MIN_SCORE,
@@ -93,7 +93,9 @@ class RewardRecognizer:
             matcher = FallbackMatcher(catalog)
         self.catalog = catalog
         self.matcher = matcher
-        self.ocr = ocr if ocr is not None else WindowsOcr()
+        # Windows OCR (ru-RU) when installed; otherwise the bundled Tesseract
+        # fallback (modified Windows without the ru-RU OCR language pack).
+        self.ocr = ocr if ocr is not None else create_ocr()
         self.accept_score = float(accept_score)
         self.accept_margin = float(accept_margin)
         self.min_score = float(min_score)
@@ -463,6 +465,11 @@ class RewardRecognizer:
             if best is None or self._rank(att) > self._rank(best):
                 best = att
             if att["status"] == "ok":
+                if isinstance(self.ocr, TesseractOcr) and vi < len(variants) - 1:
+                    # Tesseract fallback: a garbled short read can still fuzzy-match
+                    # an "ok" item (live: "…Джайра Прайм. ИЕ" -> 94.28, wrong
+                    # blueprint); run the remaining variants and keep the best one.
+                    continue
                 break  # fast path: confident on the primary mask variant
             if not allow_retry:
                 break

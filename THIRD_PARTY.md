@@ -3,7 +3,7 @@
 HavvFrame itself is released under the [MIT License](LICENSE). It bundles, links against or is
 built with the third-party components below. Each component keeps its own license; nothing in the
 MIT license overrides those terms. Versions match `requirements.txt`, `requirements-dev.txt` and
-the lock-free venv used for the v0.1.6 build (Python 3.11.9 x64).
+the lock-free venv used for the v0.2.0 build (Python 3.11.9 x64).
 
 License identifiers are taken from each distribution's `METADATA` (`License-Expression` / `License`
 fields) in the build venv. Full license texts ship inside the packages / wheels and are available
@@ -22,6 +22,7 @@ from the upstream project pages.
 | **pycryptodome** | 4.8.0 | BSD-2-Clause AND Unlicense AND MIT | AES-128-CBC decryption of AlecaFrame `lastData.dat` |
 | **winrt-runtime** + `winrt-Windows.*` (Foundation, Foundation.Collections, Globalization, Graphics, Graphics.Imaging, Media.Ocr, Storage, Storage.Streams) | 4.2.1 / 4!10.0.28000.3231 | MIT | Windows OCR (`ru-RU`), bitmaps, storage streams |
 | **Python** (embedded by PyInstaller) | 3.11.9 | PSF-2.0 | Runtime |
+| **Tesseract OCR** + `rus.traineddata` (tessdata_fast) | 5.4.0 (UB-Mannheim) / tessdata_fast | **Apache-2.0** | Запасной OCR, когда Windows OCR (`ru-RU`) недоступен (`_internal/tesseract/`; в git не входит — `assets/tesseract/`, кладётся в релизную сборку) |
 
 ### PySide6 / Qt (LGPLv3) notice
 
@@ -99,3 +100,11 @@ Warframe.Market.
 ```
 
 The report is generated from the local `.venv` metadata; update this file when dependencies change.
+
+### Tesseract OCR (Apache-2.0)
+
+The release bundle ships Tesseract OCR 5.4.0 for Windows (UB-Mannheim build, https://github.com/UB-Mannheim/tesseract)
+with the `tessdata_fast` Russian model (`rus.traineddata`, https://github.com/tesseract-ocr/tessdata_fast).
+Tesseract is licensed under the Apache License 2.0; it is used as a fallback when the Windows OCR
+Russian language pack is not installed. `assets/tesseract/` is not part of the source repository —
+it is assembled into the release zip/setup by `HavvFrame.spec`.

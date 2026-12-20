@@ -16,6 +16,11 @@ datas = [
     (str(ROOT / "assets" / "havvframe_catalog.sqlite"), "assets"),
     (str(ROOT / "assets" / "fixtures" / "reward_user_0324.png"), "assets/fixtures"),
 ]
+# Optional fallback OCR (Tesseract 5 + rus model, ~120 MB, git-ignored): used when
+# the Windows ru-RU OCR language pack is not installed (modified Windows builds).
+_tess = ROOT / "assets" / "tesseract"
+if _tess.is_dir():
+    datas.append((str(_tess), "tesseract"))
 
 # All havvframe modules except the archived proxy/MITM package (never shipped).
 hiddenimports = collect_submodules(

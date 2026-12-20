@@ -15,6 +15,10 @@ that the recognizer can retry a doubtful card with a different variant
 from __future__ import annotations
 
 import asyncio
+import os
+import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -29,6 +33,8 @@ __all__ = [
     "OcrError",
     "OcrResult",
     "WindowsOcr",
+    "TesseractOcr",
+    "create_ocr",
     "preprocess_card",
     "join_ocr_lines",
     "VARIANT_NAMES",
@@ -263,3 +269,193 @@ class WindowsOcr:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+
+# --------------------------------------------------------------------------- Tesseract fallback
+def _tesseract_candidates() -> list[Path]:
+    """Where the bundled Tesseract fallback may live (exe dir / _MEIPASS / repo / PATH)."""
+    out: list[Path] = []
+    env = os.environ.get("HAVVFRAME_TESSERACT")
+    if env:
+        out.append(Path(env))
+    roots: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        roots.append(Path(meipass))
+        roots.append(Path(meipass) / "assets")
+    try:
+        exe_dir = Path(sys.executable).resolve().parent
+        roots.append(exe_dir)
+        roots.append(exe_dir / "_internal")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        roots.append(Path(__file__).resolve().parents[3])  # repo root: src/havvframe/vision/ocr.py
+    except Exception:  # noqa: BLE001
+        pass
+    for root in roots:
+        out.append(root / "tesseract" / "tesseract.exe")
+        out.append(root / "assets" / "tesseract" / "tesseract.exe")
+    which = shutil.which("tesseract")
+    if which:
+        out.append(Path(which))
+    return out
+
+
+class TesseractOcr:
+    """Fallback OCR: Tesseract 5 with the Russian model (``rus``), bundled with the app.
+
+    Used when the Windows ru-RU OCR language is not installed (modified Windows
+    builds, language packs unavailable — selfcheck "Windows OCR (ru-RU)" ✗).
+    Same API as :class:`WindowsOcr`: ``recognize(image, variant) -> OcrResult``.
+    Verified on the 1080p cards of 2026-12-20: the ``mask`` variant reads
+    «Закти Прайм: Приёмник», «Чертёж: Форма», «Чертёж: Бёрстон Прайм» etc.
+    """
+
+    LANG = "rus"
+
+    def __init__(
+        self,
+        *,
+        exe: Optional[Union[str, Path]] = None,
+        tessdata_dir: Optional[Union[str, Path]] = None,
+        threshold: int = DEFAULT_THRESHOLD,
+        psm: str = "6",
+        timeout: float = 30.0,
+        temp_dir: Optional[Union[str, Path]] = None,
+    ) -> None:
+        self.threshold = threshold
+        self.psm = str(psm)
+        self.timeout = float(timeout)
+        self.lang = self.LANG
+        self.last_error: Optional[str] = None
+        self._temp_dir = Path(temp_dir) if temp_dir else Path(tempfile.mkdtemp(prefix="havvframe_tess_"))
+        self._temp_dir.mkdir(parents=True, exist_ok=True)
+        self._temp_path = self._temp_dir / f"tess_{id(self):x}.png"
+        self._lock = threading.Lock()
+        self._counter = 0
+        if exe is not None:
+            self.exe: Optional[Path] = Path(exe)
+        else:
+            self.exe = self.find_exe()
+        if tessdata_dir is not None:
+            self.tessdata_dir: Optional[Path] = Path(tessdata_dir)
+        elif os.environ.get("HAVVFRAME_TESSDATA"):
+            self.tessdata_dir = Path(os.environ["HAVVFRAME_TESSDATA"])
+        elif self.exe is not None:
+            self.tessdata_dir = self.exe.parent / "tessdata"
+        else:
+            self.tessdata_dir = None
+
+    @staticmethod
+    def find_exe() -> Optional[Path]:
+        for cand in _tesseract_candidates():
+            try:
+                if cand.is_file():
+                    return cand
+            except OSError:
+                continue
+        return None
+
+    @classmethod
+    def is_available(cls) -> bool:
+        exe = cls.find_exe()
+        if exe is None:
+            return False
+        try:
+            td = exe.parent / "tessdata"
+            if not (td / "rus.traineddata").is_file():
+                td = Path(os.environ.get("HAVVFRAME_TESSDATA", "")) if os.environ.get("HAVVFRAME_TESSDATA") else td
+            return (td / "rus.traineddata").is_file()
+        except OSError:
+            return False
+
+    def recognize(
+        self,
+        image: Union[Image.Image, str, Path],
+        variant: str = "mask",
+        *,
+        threshold: Optional[int] = None,
+    ) -> OcrResult:
+        """Preprocess ``image`` and recognize it with the bundled Tesseract."""
+        t0 = time.perf_counter()
+        if isinstance(image, (str, Path)):
+            img = Image.open(image)
+            img.load()
+        else:
+            img = image
+        proc = preprocess_card(
+            img,
+            variant,
+            threshold=self.threshold if threshold is None else int(threshold),
+        )
+        if self.exe is None or self.tessdata_dir is None:
+            raise OcrError(
+                "Tesseract OCR fallback is not installed (tesseract.exe / tessdata not found)"
+            )
+        with self._lock:
+            self._counter += 1
+            proc.save(self._temp_path, format="PNG")
+            cmd = [
+                str(self.exe), str(self._temp_path), "stdout",
+                "--tessdata-dir", str(self.tessdata_dir),
+                "-l", self.lang, "--psm", self.psm,
+            ]
+            flags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if os.name == "nt" else 0
+            env = dict(os.environ)
+            env["OMP_THREAD_LIMIT"] = "1"
+            try:
+                res = subprocess.run(
+                    cmd, capture_output=True, timeout=self.timeout, creationflags=flags, env=env,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                raise OcrError(f"Tesseract OCR failed: {type(exc).__name__}: {exc}") from exc
+        if res.returncode != 0:
+            err = res.stderr.decode("utf-8", "replace").strip()[:200]
+            self.last_error = f"exit {res.returncode}: {err}"
+            raise OcrError(f"Tesseract OCR failed (exit {res.returncode}): {err}")
+        text = res.stdout.decode("utf-8", "replace")
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        return OcrResult(
+            text=join_ocr_lines(lines),
+            lines=lines,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            variant=variant,
+            language=DEFAULT_LANG,
+        )
+
+    def recognize_text(self, image: Union[Image.Image, str, Path], variant: str = "mask") -> str:
+        return self.recognize(image, variant).text
+
+    def close(self) -> None:
+        try:
+            self._temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def __enter__(self) -> "TesseractOcr":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
+def create_ocr(*, engine: Optional[str] = None) -> Union[WindowsOcr, TesseractOcr]:
+    """Pick the OCR engine: Windows ru-RU first, bundled Tesseract as a fallback.
+
+    ``engine`` (or env ``HAVVFRAME_OCR_ENGINE``) may force ``windows`` or
+    ``tesseract``; by default the Windows ru-RU recognizer is used when
+    installed, otherwise the bundled Tesseract 5 (rus) — so a modified Windows
+    without the ru-RU language pack still works.
+    """
+    mode = (engine or os.environ.get("HAVVFRAME_OCR_ENGINE") or "auto").strip().lower()
+    if mode in ("tesseract", "tess"):
+        return TesseractOcr()
+    if mode in ("windows", "winrt", "win"):
+        return WindowsOcr()
+    if WindowsOcr.is_available():
+        return WindowsOcr()
+    if TesseractOcr.is_available():
+        return TesseractOcr()
+    return WindowsOcr()

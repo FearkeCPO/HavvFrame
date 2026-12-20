@@ -396,3 +396,34 @@ underline n=3; Кува → текст n=1; 2bp → текст n=2.
 
 **Тесты:** +3 → **521 passed, 1 skipped**; чистый клон — 513 passed, 9 skipped. Живой ретест
 125% (3 игрока, без alt-tab до скриншота) — за пользователем (0.1.6).
+
+## 14. v0.2.0 (2026-12-20): запасной OCR (Tesseract) для Windows без языкового пакета
+
+**Контекст.** Друг пользователя запустил 0.1.6 на модифицированной Windows: «Проверка готовности» —
+8 ✓ и **✗ Windows OCR (ru-RU): язык ru-RU не найден (доступно: нет)**. Установка компонента:
+- `Add-WindowsCapability -Online -Name Language.OCR~~~ru-RU~0.0.1.0` → **ошибка 0x80072EE6**
+  (Windows Update/WSUS не отдаёт пакет; [MS Q&A](https://learn.microsoft.com/en-sg/answers/questions/4074920/unable-to-install-language-pack-and-update#1));
+- Параметры → Язык и регион → Русский → Options: только «Keyboards → Russian» (языкового пакета
+  и раздела «Распознавание текста» нет); «Add a language → Русский» — недоступен.
+
+**Решение (0.2.0):** встроенный **Tesseract 5.4 + rus.traineddata** как запасной OCR.
+- `vision/ocr.py`: `TesseractOcr` (тот же API, что `WindowsOcr`) и `create_ocr()`: Windows ru-RU →
+  иначе Tesseract; `HAVVFRAME_OCR_ENGINE=tesseract|windows` — форс. `assets/tesseract/`
+  (28 файлов, 119.5 МБ: tesseract.exe, 26 DLL из замыкания импортов, tessdata/rus.traineddata) —
+  в `.gitignore`, в сборке → `_internal/tesseract/` (spec `datas`). В лог: `OCR engine: …`.
+- `selfcheck.check_ocr`: при отсутствии Windows ru-RU, но доступном Tesseract → ✓ с пояснением
+  «используется встроенный Tesseract (rus)».
+- `reward_parser._recognize_card`: для Tesseract не останавливаться на первом `ok`, а пробовать все
+  варианты (`mask`, `mask3`, `x3`) и брать лучший: маска ×2 на 2-строчной карточке 4 фикстура
+  читала «…Джайра Прайм. ИЕ» → 94.28 (не тот предмет), `mask3` → «…Система» → 100.
+
+**Проверка (форс Tesseract, `tests/vision/test_ocr_tesseract.py` + e2e):**
+| Кадр | Результат |
+|---|---|
+| `assets/fixtures/reward_user_0324.png` (4 карточки) | 4/4 ok, имена = эталон, все 100 |
+| 1080p 100% 3 игрока (15:30) | 3/3 ok: Закти Прайм: Приёмник, Вадария Прайм: Ствол, Чертёж: Форма (100) |
+| 1080p 125% 3 игрока (15:33) | 3/3 ok: Форма, Вадария Прайм: Ствол, Парис Прайм: Нижнее Плечо (100) |
+| 1440p 2 игрока (14:26) | 2/2 ok: Бёрстон Прайм (Чертеж), Перигаль Прайм (Чертеж) (100) |
+
+**Тесты:** +4 → **525 passed, 1 skipped** (локально, с Tesseract); чистый клон без
+`assets/tesseract` — 515 passed, 11 skipped. Живой запуск на Windows друга — за пользователем.

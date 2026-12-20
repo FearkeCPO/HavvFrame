@@ -1,7 +1,7 @@
 """Screen capture, Windows OCR and reward recognition."""
 from .capture import ENV_CAPTURE_DIR, capture_dir_from_env, save_debug_capture
 from .layout_detect import CardDetection, detect_cards
-from .ocr import OcrError, OcrResult, WindowsOcr, preprocess_card
+from .ocr import OcrError, OcrResult, TesseractOcr, WindowsOcr, create_ocr, preprocess_card
 from .reward_parser import RewardRecognizer
 from .screen import (
     REF_CARD_WIDTH,
@@ -31,6 +31,8 @@ __all__ = [
     "OcrError",
     "OcrResult",
     "WindowsOcr",
+    "TesseractOcr",
+    "create_ocr",
     "preprocess_card",
     "RewardRecognizer",
     "ScreenLayout",

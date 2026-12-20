@@ -389,6 +389,13 @@ class HavvFrameApp(QObject):
         with self._recognizer_lock:
             if self._recognizer is None:
                 self._recognizer = RewardRecognizer(self.catalog, self.matcher)
+                try:
+                    log.info(
+                        "OCR engine: %s",
+                        type(getattr(self._recognizer, "ocr", None)).__name__,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             return self._recognizer
 
     # ------------------------------------------------------------------ EE.log / screen

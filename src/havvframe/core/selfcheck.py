@@ -350,8 +350,17 @@ def check_screen(screen_size: Any = None) -> dict[str, Any]:
     )
 
 
-def check_ocr(languages: Optional[Iterable[str]] = None) -> dict[str, Any]:
-    """Windows OCR with a Russian recognizer installed."""
+def check_ocr(
+    languages: Optional[Iterable[str]] = None,
+    *,
+    tesseract_available: Optional[bool] = None,
+) -> dict[str, Any]:
+    """Russian OCR: Windows OCR (ru-RU) or the bundled Tesseract fallback.
+
+    A modified Windows may have no way to install the ru-RU OCR language pack;
+    the release build bundles Tesseract 5 (rus) and uses it automatically, so
+    the check passes when either engine is usable.
+    """
     if languages is None:
         try:
             from ..vision.ocr import WindowsOcr
@@ -369,6 +378,20 @@ def check_ocr(languages: Optional[Iterable[str]] = None) -> dict[str, Any]:
     )
     if found:
         return _result("ocr", "Windows OCR (ru-RU)", LEVEL_OK, "русский язык OCR доступен")
+    if tesseract_available is None:
+        try:
+            from ..vision.ocr import TesseractOcr
+
+            tesseract_available = TesseractOcr.is_available()
+        except Exception:  # noqa: BLE001
+            tesseract_available = False
+    if tesseract_available:
+        return _result(
+            "ocr",
+            "Windows OCR (ru-RU)",
+            LEVEL_OK,
+            "Windows OCR (ru-RU) не установлен — используется встроенный Tesseract (rus)",
+        )
     available = ", ".join(langs[:6]) if langs else "нет"
     return _result(
         "ocr",
@@ -686,6 +709,7 @@ def run_selfcheck(
     data_dir: Any = None,
     screen_size: Optional[tuple[int, int]] = None,
     ocr_languages: Optional[Iterable[str]] = None,
+    ocr_fallback_available: Optional[bool] = None,
     game_info: Optional[dict[str, Any]] = None,
     market_probe: Optional[Callable[[], tuple[bool, str]]] = None,
     aleca_reader: Optional[Callable[[Path], Any]] = None,
@@ -737,7 +761,7 @@ def run_selfcheck(
         check_catalog(catalog),
         check_data_dir(data_dir),
         check_screen(screen_size),
-        check_ocr(ocr_languages),
+        check_ocr(ocr_languages, tesseract_available=ocr_fallback_available),
         check_game_path(game_info, config=config),
         check_ee_log(ee_log_file=ee_log_file, status=status, config=config),
         check_dbwin(status=status, config=config),

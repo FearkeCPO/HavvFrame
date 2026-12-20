@@ -164,6 +164,7 @@ def test_run_selfcheck_degraded_scenario(tmp_path, monkeypatch):
         data_dir=not_a_dir,
         screen_size=(3440, 1440),
         ocr_languages=[],
+        ocr_fallback_available=False,
         game_info={"found": False, "source": None},
         market_probe=lambda: (False, "таймаут 5 с"),
         check_market_enabled=True,
@@ -306,12 +307,15 @@ def test_check_screen_unsupported_layout(monkeypatch):
 
 
 def test_check_ocr():
-    assert sc.check_ocr(["ru-RU", "en-US"])["level"] == "ok"
-    assert sc.check_ocr(["ru"])["level"] == "ok"
-    assert sc.check_ocr(["en-US", "de-DE"])["level"] == "fail"
-    miss = sc.check_ocr([])
+    assert sc.check_ocr(["ru-RU", "en-US"], tesseract_available=False)["level"] == "ok"
+    assert sc.check_ocr(["ru"], tesseract_available=False)["level"] == "ok"
+    assert sc.check_ocr(["en-US", "de-DE"], tesseract_available=False)["level"] == "fail"
+    miss = sc.check_ocr([], tesseract_available=False)
     assert miss["level"] == "fail" and "нет" in miss["detail"]
     assert "Русский" in miss["hint"]
+    # no Windows ru-RU OCR, but the bundled Tesseract fallback is usable
+    fb = sc.check_ocr(["en-US"], tesseract_available=True)
+    assert fb["level"] == "ok" and "Tesseract" in fb["detail"]
 
 
 def test_check_game_path():
