@@ -483,3 +483,62 @@ def test_show_overlay_before_cards_resets_stale_focus_flag(qapp):
         assert overlay.is_visible, "HUD must appear on the next screen after an alt-tab"
     finally:
         overlay.close()
+
+
+def test_loading_pill_shown_until_cards_arrive(qapp):
+    """A small "HavvFrame · идёт подсчёт…" pill while OCR runs (before plates)."""
+    overlay = HudOverlay(catalog=_FakeCatalog(), auto_show=True, foreground_watch=False)
+    cards = make_cards()
+    try:
+        overlay.show_loading()
+        qapp.processEvents()
+        assert overlay.is_visible and overlay.cards == []
+        assert overlay._loading is True
+
+        overlay.set_cards(cards)  # OCR done -> plates replace the pill
+        qapp.processEvents()
+        assert overlay.is_visible and len(overlay.cards) == len(cards)
+        assert overlay._loading is False
+
+        overlay.clear()
+        qapp.processEvents()
+        assert not overlay.is_visible and overlay._loading is False
+    finally:
+        overlay.close()
+
+
+def test_loading_pill_is_kept_after_focus_loss_and_show_overlay(qapp):
+    overlay = HudOverlay(catalog=_FakeCatalog(), auto_show=True, foreground_watch=False)
+    try:
+        overlay.show_loading()
+        qapp.processEvents()
+        assert overlay.is_visible
+        overlay.set_focus(False)  # alt-tab while OCR runs
+        qapp.processEvents()
+        assert not overlay.is_visible
+        overlay.show_overlay()  # focus returned: no cards yet, but the pill stays
+        qapp.processEvents()
+        assert overlay.is_visible
+    finally:
+        overlay.close()
+
+
+def test_paint_loading_draws_a_pill(qapp):
+    import numpy as np
+    from PySide6.QtGui import QImage, QPainter
+
+    from havvframe.overlay.hud import paint_loading
+
+    img = QImage(1920, 1080, QImage.Format.Format_ARGB32)
+    img.fill(0)
+    p = QPainter(img)
+    try:
+        paint_loading(p, 1920, 1080, dots=2)
+    finally:
+        p.end()
+    arr = np.frombuffer(bytes(img.constBits()), dtype=np.uint8).reshape(1080, 1920, 4)
+    alpha = arr[:, :, 3]
+    # the pill sits in the plate area, centred horizontally around x=960, y~547+
+    band = alpha[530:640, 700:1220]
+    assert band.max() > 0, "loading pill was not painted"
+    assert band[:10, :10].max() == 0, "nothing must be drawn in the corner of the band"

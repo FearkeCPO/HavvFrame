@@ -449,3 +449,22 @@ underline n=3; Кува → текст n=1; 2bp → текст n=2.
   сохранение quote известной карточки; watch не стартует при всех ok; остановка по close.
   Полный pytest — **532 passed, 1 skipped**; чистый клон (без research/tesseract) — 522 passed,
   11 skipped.
+
+## 16. v0.2.3 (2026-12-20): индикатор «идёт подсчёт»
+
+**Запрос пользователя:** «хочу аккуратненькое обозначение для игрока, что приложение не зависло,
+а ищет предметы — до того как появились плашки с ценами, плашечка „идёт подсчёт“».
+
+**Сделано:** `overlay/hud.py::paint_loading` + `HudOverlay.show_loading()`:
+- вызывается в `app._on_screen_ready` сразу после `on_ready` (экран открыт, OCR ещё идёт —
+  от ~0.6 с до ~2 с, у Tesseract дольше);
+- пилюля по центру в области плашек (`plate_top + 6*s`), `36*s` высотой, тёмный фон + золотая
+  рамка, текст «HavvFrame · идёт подсчёт» + 3 анимированные точки (QTimer 350 мс; ширина
+  считается по полному тексту — не «дёргается»);
+- `set_cards()` (результат OCR) заменяет пилюлю плашками; `clear()`/close убирают;
+- после alt-tab `show_overlay()` возвращает пилюлю (фокус-флаг сбрасывается как в 0.1.6,
+  `_sync_visibility`: `active and focus_ok and (cards or loading)`).
+- Тесты: `test_loading_pill_shown_until_cards_arrive`, `test_loading_pill_is_kept_after_focus_loss_and_show_overlay`,
+  `test_paint_loading_draws_a_pill` (QImage: пиксели в полосе плашек есть, в углу — нет),
+  `test_loading_pill_requested_on_ready` (app). Полный pytest — **536 passed, 1 skipped**; чистый
+  клон — 526 passed, 11 skipped.

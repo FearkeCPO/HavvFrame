@@ -513,6 +513,13 @@ class HavvFrameApp(QObject):
             return
         if self._demo_active:
             self._end_demo()
+        # Tell the player the app is working: a small "HavvFrame · идёт подсчёт…"
+        # pill appears right away (before OCR finishes); set_cards()/clear()
+        # replace or remove it.
+        try:
+            self._overlay.show_loading()
+        except Exception:  # noqa: BLE001 - fake/legacy overlay without the pill
+            log.debug("overlay.show_loading failed", exc_info=True)
         self._session += 1
         token = self._session
         self._cards = []

@@ -58,6 +58,7 @@ def test_merge_replaces_only_with_better_result():
 class _FakeOverlay:
     def __init__(self) -> None:
         self.calls: list[list[Any]] = []
+        self.loading_calls = 0
 
     def set_cards(self, cards, **kw: Any) -> None:
         self.calls.append(list(cards))
@@ -67,6 +68,9 @@ class _FakeOverlay:
 
     def show_overlay(self) -> None:
         pass
+
+    def show_loading(self, *args: Any, **kw: Any) -> None:
+        self.loading_calls += 1
 
     def clear(self) -> None:
         pass
@@ -165,6 +169,18 @@ def test_watch_not_started_when_all_cards_are_ok(wait_until, temp_data_dir, qapp
         app._handle_ee_event(_ready())
         assert wait_until(lambda: len(app._cards) == 2, timeout=5.0)
         assert rec.calls == 1
+    finally:
+        app.shutdown()
+
+
+def test_loading_pill_requested_on_ready(wait_until, temp_data_dir, qapp):
+    seq = [[RewardCard(index=0, status="ok", ru_name="А", score=100.0),
+            RewardCard(index=1, status="ok", ru_name="Б", score=100.0)]]
+    app, rec = _make(None, seq, watch=0)
+    try:
+        app._handle_ee_event(_ready())
+        assert wait_until(lambda: len(app._cards) == 2, timeout=5.0)
+        assert app._overlay.loading_calls >= 1
     finally:
         app.shutdown()
 

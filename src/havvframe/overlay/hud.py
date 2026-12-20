@@ -261,6 +261,9 @@ PALETTE = {
     "badge_q_bg": (84, 64, 34, 238),
 }
 
+#: Pill shown right after the reward screen opens, while OCR is still running.
+LOADING_TEXT = "HavvFrame · идёт подсчёт"
+
 DEFAULT_CAPTION = "HavvFrame · цены Warframe.Market · мин. online"
 
 
@@ -650,6 +653,69 @@ def paint_hud(
                 p.drawText(int(cx + 12.0 * sx), int(base_y), elided)
 
 
+def paint_loading(
+    p: Any,
+    width: int,
+    height: int,
+    *,
+    text: str = LOADING_TEXT,
+    dots: int = 3,
+    ui_scale: Optional[float] = None,
+    offset_x: float = 0,
+    offset_y: float = 0,
+) -> None:
+    """Small pill shown as soon as the reward screen opens while OCR is running.
+
+    Sits where the plates will appear (same ``plate_top`` reference, centred) so
+    the player sees the app is working ("HavvFrame · идёт подсчёт…"); the plates
+    replace it as soon as the cards are recognised.  ``dots`` (0..3) animates the
+    ellipsis without changing the pill width.
+    """
+    from PySide6.QtCore import QRectF, Qt
+    from PySide6.QtGui import QFontMetricsF, QPainterPath, QPen
+
+    layout = ScreenLayout.for_size(width, height, ui_scale=ui_scale, card_count=1)
+    sx, sy = layout.scale_x, layout.scale_y
+    s = min(sx, sy)
+    if s <= 0:
+        return
+    font = _font(13.0 * s, "demibold")
+    fm = QFontMetricsF(font)
+    text_w = fm.horizontalAdvance(text)
+    dot_r = 2.6 * s
+    dot_gap = 5.0 * s
+    dot_d = dot_r * 2.0
+    dots_w = 3.0 * dot_d + 2.0 * dot_gap
+    pad_x = 18.0 * s
+    w = pad_x * 2.0 + text_w + 10.0 * s + dots_w
+    h = 36.0 * s
+    x = (width - w) / 2.0 + float(offset_x) * s
+    y = layout.plate_top + 6.0 * sy + float(offset_y) * s
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(x, y, w, h), h / 2.0, h / 2.0)
+    p.fillPath(path.translated(0, 2.0 * sy), _c((0, 0, 0, 90)))
+    p.fillPath(path, _rgba("plate_bg"))
+    p.setPen(QPen(_rgba("border"), max(1.0, 1.4 * s)))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawPath(path)
+    p.setFont(font)
+    p.setPen(_rgba("gold"))
+    p.drawText(
+        QRectF(x + pad_x, y, text_w + 2.0 * s, h),
+        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+        text,
+    )
+    cy = y + h / 2.0
+    dx0 = x + pad_x + text_w + 10.0 * s + dot_r
+    shown = max(0, min(3, int(dots)))
+    for i in range(3):
+        cx = dx0 + i * (dot_d + dot_gap)
+        alpha = 255 if i < shown else 80
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(_c((255, 208, 116, alpha)))
+        p.drawEllipse(QRectF(cx - dot_r, cy - dot_r, dot_d, dot_d))
+
+
 def render_hud_image(
     width: int,
     height: int,
@@ -783,6 +849,9 @@ class HudOverlay(QWidget):
         self._offset_y = int(offset_y)
         self._ui_scale = ui_scale
         self._layout: Optional[ScreenLayout] = layout
+        self._loading = False
+        self._loading_tick = 0
+        self._loading_text = LOADING_TEXT
 
         self.setWindowFlags(_overlay_window_flags())
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -794,6 +863,11 @@ class HudOverlay(QWidget):
         self._fg_timer = QTimer(self)
         self._fg_timer.setInterval(self._fg_poll_ms)
         self._fg_timer.timeout.connect(self._poll_foreground)
+
+        # Animated ellipsis of the "идёт подсчёт…" pill (does not change its width).
+        self._loading_timer = QTimer(self)
+        self._loading_timer.setInterval(350)
+        self._loading_timer.timeout.connect(self._on_loading_tick)
 
         self._place_on_screen()
         # If the user changes the display resolution / moves the primary screen
@@ -934,6 +1008,8 @@ class HudOverlay(QWidget):
         explicit layout only while its column count matches; ``None`` = auto.
         """
         new_cards = sorted(list(cards), key=lambda c: int(c.index))[:4]
+        self._loading = False
+        self._loading_timer.stop()
         if layout is not _UNSET:
             self._layout = layout  # type: ignore[assignment]
         elif self._layout is not None and len(self._layout.columns) != len(new_cards):
@@ -982,9 +1058,31 @@ class HudOverlay(QWidget):
         # 15:31 -> the 125% UI screen showed no HUD at all).
         self._focus_ok = True
         self._game_hwnd = None
-        if not self._cards:
+        if not self._cards and not self._loading:
             return
         self._active = True
+        self._sync_visibility()
+
+    def _on_loading_tick(self) -> None:
+        self._loading_tick += 1
+        if self._loading and not self._cards and self.isVisible():
+            self.update()
+
+    def show_loading(self, text: Optional[str] = None) -> None:
+        """Show the small "HavvFrame · идёт подсчёт…" pill while OCR is running.
+
+        Called from ``on_ready`` (the reward screen is open, cards are not read
+        yet).  ``set_cards``/``clear`` replace or remove the pill.  Note: it is
+        independent of ``_cards`` — ``show_overlay()`` on focus return keeps it.
+        """
+        if text:
+            self._loading_text = text
+        self._focus_ok = True
+        self._game_hwnd = None
+        self._loading = True
+        self._active = True
+        if not self._loading_timer.isActive():
+            self._loading_timer.start()
         self._sync_visibility()
 
     def hide_overlay(self) -> None:
@@ -999,6 +1097,8 @@ class HudOverlay(QWidget):
         self._ducats = {}
         self._active = False
         self._game_hwnd = None
+        self._loading = False
+        self._loading_timer.stop()
         self._sync_visibility()
 
     def set_focus(self, focused: bool) -> None:
@@ -1013,7 +1113,7 @@ class HudOverlay(QWidget):
         }
 
     def _sync_visibility(self) -> None:
-        want = bool(self._active and self._focus_ok and self._cards)
+        want = bool(self._active and self._focus_ok and (self._cards or self._loading))
         if want:
             if not self.isVisible():
                 self._place_on_screen()
@@ -1065,6 +1165,16 @@ class HudOverlay(QWidget):
         try:
             p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+            if self._loading and not self._cards:
+                paint_loading(
+                    p, self.width(), self.height(),
+                    text=self._loading_text,
+                    dots=self._loading_tick % 4,
+                    ui_scale=self._ui_scale,
+                    offset_x=self._offset_x,
+                    offset_y=self._offset_y,
+                )
+                return
             layout = self._layout
             if layout is not None and (
                 len(layout.columns) < len(self._cards)
@@ -1088,5 +1198,6 @@ class HudOverlay(QWidget):
 
     def closeEvent(self, ev: Any) -> None:  # noqa: N802
         self._fg_timer.stop()
+        self._loading_timer.stop()
         self._active = False
         super().closeEvent(ev)
