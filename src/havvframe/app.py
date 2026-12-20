@@ -668,6 +668,25 @@ class HavvFrameApp(QObject):
                     self._overlay.clear()
                 return
             log.info("open watchdog OCR: %d/%d cards ok - showing HUD", ok_count, len(out))
+        ok_now = sum(1 for c in out if c.status == "ok")
+        if (
+            self._last_layout is not None
+            and not bool(getattr(self._last_layout, "auto_detected", False))
+            and ok_now < 2
+        ):
+            # Fallback 4-column layout with no detected fit and (almost) nothing
+            # recognised: do NOT show a guessed 4-plate overlay.  Live 2026-12-20
+            # 14:57: 3 mod cards without labels -> fallback 4 -> "4 plates on 3 cards".
+            log.info(
+                "fallback layout (not auto-detected) with %d/%d ok - HUD stays hidden",
+                ok_now,
+                len(out),
+            )
+            self._cards = []
+            self._last_layout = None
+            if self._overlay is not None:
+                self._overlay.clear()
+            return
         log.info(
             "OCR result: " + ", ".join(f"{c.index}={c.status}:{c.ru_name or '?'}" for c in out)
         )

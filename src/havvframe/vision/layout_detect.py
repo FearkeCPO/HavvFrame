@@ -69,6 +69,11 @@ MIN_SLOT_FRACTION = 0.08
 MIN_TOTAL_MASS = 240.0
 #: Margin around the card strip (in column pitches) used for the "outside" mass.
 AREA_MARGIN = 0.25
+#: Reward underline (the orange line under every card, rows 635-641 at 2560x1440/100%):
+#: a geometry fallback for screens whose cards have NO text label (Requiem mods etc.).
+UNDERLINE_Y_REF = 635.0
+UNDERLINE_ROWS_REF = 7.0
+UNDERLINE_TOL_PX = 10.0
 
 
 @dataclass(frozen=True)
@@ -173,6 +178,125 @@ def _is_confident(st: dict[str, object], *, s: float, strict: bool = False) -> b
     )
 
 
+def _underline_span(arr: np.ndarray, s: float) -> Optional[tuple[int, int]]:
+    """Return the ``(x0, x1)`` span of the orange reward underline at scale ``s``.
+
+    Every reward card sits on an orange line (one per card, with tiny gaps at the
+    card borders and a diamond marker in the middle), so the union span of the
+    line equals the width of the N-card layout — independent of any text.
+    """
+    h, w = int(arr.shape[0]), int(arr.shape[1])
+    # The 1440p reference frame is centre-anchored: non-16:9 aspects leave a
+    # vertical offset (e.g. 16:10 -> +60 px at 1920x1200).
+    oy = (h - 1440.0 * s) / 2.0
+    y0 = int(round(UNDERLINE_Y_REF * s + oy))
+    y1 = max(y0 + 2, int(round((UNDERLINE_Y_REF + UNDERLINE_ROWS_REF) * s + oy)))
+    if y0 < 0 or y1 > h or w <= 0:
+        return None
+    band = arr[y0:y1].astype(np.int32)
+    r = band[..., 0]
+    g = band[..., 1]
+    b = band[..., 2]
+    orange = (r > 90) & (r > g + 18) & (g > b - 10) & (r < 235)
+    cols = orange.sum(axis=0)
+    need = max(2, (y1 - y0) // 2)
+    xs = np.where(cols >= need)[0]
+    if len(xs) < 20:
+        return None
+    # Split into runs (gaps at card borders / diamonds are a few px; allow 30) and
+    # keep the widest one: stray orange UI pixels elsewhere must not stretch the span
+    # (live 14:57 capture had an orange speck at x=658 -> span 658..1758).
+    runs: list[tuple[int, int, int]] = []
+    start = prev = int(xs[0])
+    count = 1
+    for xv in xs[1:]:
+        x = int(xv)
+        if x - prev > 30:
+            runs.append((start, prev, count))
+            start = x
+            count = 0
+        count += 1
+        prev = x
+    runs.append((start, prev, count))
+    x0, x1, n_in = max(runs, key=lambda r: r[1] - r[0])
+    span = x1 - x0 + 1
+    if n_in < 0.55 * span:  # must be a mostly continuous line
+        return None
+    return x0, x1
+
+
+def _detect_by_underline(
+    arr: np.ndarray,
+    w: int,
+    h: int,
+    ui0: float,
+    counts: Sequence[int],
+    candidates: Sequence[float],
+) -> Optional[CardDetection]:
+    """Geometry detection for mod-only screens (no card names to read).
+
+    Live 2026-12-20 14:57 (3 Requiem mods, 125% UI): the text-mass fit failed for
+    every scale -> fallback 4 columns -> 4 plates on 3 cards.  The orange
+    underline under the cards still encodes the layout width (observed spans:
+    1 card 312 px, 2 cards 634, 3 cards 956, 4 cards 1277 at 2560x1440).
+    """
+    for sc in candidates:
+        base = ScreenLayout.for_size(w, h, ui_scale=sc, card_count=4)
+        if not base.ui_scale:
+            continue
+        s = float(base.scale)
+        span = _underline_span(arr, s)
+        if span is None:
+            continue
+        x0, x1 = span
+        center = (x0 + x1) / 2.0
+        if abs(center - w / 2.0) > 0.02 * w:
+            continue
+        for n in counts:
+            layout = ScreenLayout.for_size(w, h, ui_scale=sc, card_count=n)
+            cols = layout.columns
+            if len(cols) != n:
+                continue
+            exp0, exp1 = cols[0][0], cols[-1][2]
+            exp_span = exp1 - exp0
+            tol = max(UNDERLINE_TOL_PX, 0.02 * exp_span)
+            if abs((x1 - x0 + 1) - exp_span) > tol or abs(x0 - exp0) > tol:
+                continue
+            search_used = abs(sc - ui0) > 1e-6
+            layout = replace(
+                layout,
+                auto_detected=True,
+                ui_scale_source="detected" if search_used else layout.ui_scale_source,
+            )
+            # Also report the *text* statistics of the chosen layout (recall,
+            # slot masses) for diagnostics / ranking; on mod-only screens they
+            # are simply zero (no text at all) while the underline still decides.
+            mask = arr.max(axis=2) > BRIGHT_THRESHOLD
+            ty0 = max(0, min(h, int(cols[0][1])))
+            ty1 = max(ty0, min(h, int(cols[0][3])))
+            proj = mask[ty0:ty1].sum(axis=0, dtype=np.int64) if ty1 > ty0 else np.zeros(w, dtype=np.int64)
+            step = REF_STEP * s
+            margin = int(round(AREA_MARGIN * step))
+            area = (max(0, base.columns[0][0] - margin), min(w, base.columns[-1][2] + margin))
+            _ok, st = _score_candidate(proj, layout, step=step, area=area)
+            return CardDetection(
+                ok=True,
+                card_count=n,
+                ui_scale=sc,
+                layout=layout,
+                confidence=0.90,
+                recall=float(st["recall"]),
+                max_deviation=float(st["max_dev"]),
+                slot_masses=tuple(int(m) for m in st["masses"]),  # type: ignore[union-attr]
+                reason=(
+                    f"detected {n} card(s) by reward underline at UI scale {sc:.2f}"
+                    + (" (scale auto-detected)" if search_used else "")
+                ),
+                scale_search=search_used,
+            )
+    return None
+
+
 def detect_cards(
     image: Union[Image.Image, np.ndarray],
     *,
@@ -225,6 +349,15 @@ def detect_cards(
     best: Optional[tuple[float, float, dict[str, object], ScreenLayout, float]] = None
     search_used = False
     # (search_used is derived from the winning scale vs the configured one below)
+
+    # Geometry first: the orange underline under the cards encodes the layout width
+    # even when the cards have no text at all (Requiem mods).  It is an exact
+    # template match (span + left edge + screen centre), so it is safe to trust;
+    # the text-mass fit below remains the fallback (e.g. while hovering a card the
+    # game replaces the underline with a highlight frame).
+    by_line = _detect_by_underline(arr, w, h, ui0, counts, candidates)
+    if by_line is not None:
+        return by_line
 
     for ci, sc in enumerate(candidates):
         if ci >= max_attempts:

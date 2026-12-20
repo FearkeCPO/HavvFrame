@@ -138,7 +138,12 @@ plate_height=132, card_count=None, ui_scale_info=None)`.
   env `HAVVFRAME_UI_SCALE` — override); отсутствие ключа = 1.0. Кэш по mtime.
 - `card_count` 1–4: 4 — измеренная сетка; 2/3 — средние слоты 4-слотовой сетки; 1 — по центру.
 - `vision/layout_detect.py` — консервативный шаблонный фит по яркому тексту (recall/centroid/
-  масса слотов; приоритет N=4; fallback 4; перебор 5%-масштабов при несовпадении конфига).
+  масса слотов; приоритет N=4; fallback 4; перебор 5%-масштабов при несовпадении конфига) **и**
+  геометрия по оранжевой линии-подчёркиванию под карточками (`_detect_by_underline`, 0.1.4):
+  ширина линии 312/634/956/1277 px для N=1..4 при 2560×1440/100% (центр-якорь; для 16:10/21:9 —
+  с полями) — проверяется первой, т.к. у модов-карточек нет текста; текст — запасной путь
+  (при наведении линия заменяется рамкой-подсветкой). Fallback-guard в `app._handle_ocr_done`:
+  `auto_detected=False` и ok<2 → HUD скрыт (не показывать заведомо неверные 4 плашки).
 - `vision/capture.py` — debug-захват при `HAVVFRAME_CAPTURE_DIR`: `full.png`, кропы,
   `info.json`, `diag.json`, `cards.json`, `latest.txt/json`.
 
@@ -189,7 +194,7 @@ Warframe / `steamapps\common` / путь к `Warframe.x64.exe`; `WarframeAlready
 фикстурах); `tests/vision` — EE.log, DBWIN, state machine, OCR/матчинг, раскладки 1080p/4K/16:10/
 21:9/UI scale/1–4 карточки, capture, HUD; `tests/market` — Market-клиент (мок HTTP) + opt-in live;
 `tests/app` — конфиг, single-instance, selfcheck, UI smoke, лаунчер, layout propagation.
-Итог v0.1.3 (локально, с research-фикстурами): **505 passed, 1 skipped**; чистый клон без
-`research/`: **497 passed, 9 skipped** (live-тесты пропускаются; перепроверено перед релизом).
+Итог v0.1.4 (локально, с research-фикстурами): **516 passed, 1 skipped**; чистый клон без
+`research/`: **508 passed, 9 skipped** (live-тесты пропускаются; перепроверено перед релизом).
 CI: `.github/workflows/ci.yml`
 (core+market — обязательные; vision+app — advisory: ru-RU OCR не гарантирован на windows-latest).

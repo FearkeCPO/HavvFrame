@@ -161,3 +161,64 @@ def test_live_1445_sequence_picks_the_two_card_layout(make_app, wait_until):
     assert shown[0].ru_name == "Чертёж: Адаптер Эксилус для оружия"
     assert shown[1].status == "unknown"
     assert app._overlay.calls[-1][1] is app._last_layout
+
+
+# --------------------------------------------------------------------------- fallback guard
+def _four_cards(ok: int) -> list[RewardCard]:
+    cards = [RewardCard(index=0, status="ok", ru_name="Кхра")]
+    cards += [RewardCard(index=i, status="unknown") for i in range(1, 4)]
+    if ok >= 2:
+        cards[1] = RewardCard(index=1, status="ok", ru_name="Нетра")
+    return cards
+
+
+def test_fallback_layout_with_one_ok_card_stays_hidden(make_app):
+    # live 14:57: 3 mod cards, no text -> fallback 4 columns, only the local reward
+    # (from EE.log) was known -> the guessed 4-plate overlay must NOT be shown.
+    app = make_app()
+    app._overlay = _FakeOverlay()
+    app._demo_active = True
+    app._last_layout = ScreenLayout.for_size(2560, 1440, ui_scale=1.0, card_count=4)
+    assert app._last_layout.auto_detected is False
+
+    app._handle_ocr_done(app._session, _four_cards(1))
+
+    assert app._cards == []
+    assert app._last_layout is None
+    assert app._overlay.calls == []
+
+
+def test_fallback_layout_with_two_ok_cards_is_shown(make_app):
+    app = make_app()
+    app._overlay = _FakeOverlay()
+    app._demo_active = True
+    app._last_layout = ScreenLayout.for_size(2560, 1440, ui_scale=1.0, card_count=4)
+
+    app._handle_ocr_done(app._session, _four_cards(2))
+
+    assert len(app._cards) == 4
+    assert len(app._overlay.calls) >= 1
+    assert len(app._overlay.calls[-1][0]) == 4
+
+
+def test_detected_layout_with_one_ok_card_is_shown(make_app):
+    app = make_app()
+    app._overlay = _FakeOverlay()
+    app._demo_active = True
+    layout = replace(
+        ScreenLayout.for_size(2560, 1440, ui_scale=1.0, card_count=3),
+        auto_detected=True,
+    )
+    app._last_layout = layout
+    cards = [
+        RewardCard(index=0, status="ok", ru_name="Кхра"),
+        RewardCard(index=1, status="unknown"),
+        RewardCard(index=2, status="unknown"),
+    ]
+
+    app._handle_ocr_done(app._session, cards)
+
+    assert len(app._cards) == 3
+    shown, shown_layout = app._overlay.calls[-1]
+    assert len(shown) == 3
+    assert shown_layout is layout
