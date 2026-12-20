@@ -539,8 +539,13 @@ class HavvFrameApp(QObject):
         # Tell the player the app is working: a small "HavvFrame · идёт подсчёт…"
         # pill appears right away (before OCR finishes); set_cards()/clear()
         # replace or remove it.
+        # 0.3.12: NOT in watchdog mode — the watchdog fires on `open` alone, and in
+        # solo that is the End-of-Mission summary (no reward-choice screen): the
+        # pill lingered there after the empty plates were hidden.  The pill is
+        # shown only when the game confirmed the reward screen (`Got rewards`).
         try:
-            self._overlay.show_loading()
+            if not self._watchdog_mode:
+                self._overlay.show_loading()
         except Exception:  # noqa: BLE001 - fake/legacy overlay without the pill
             log.debug("overlay.show_loading failed", exc_info=True)
         self._session += 1

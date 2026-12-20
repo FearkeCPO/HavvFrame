@@ -185,6 +185,48 @@ def test_loading_pill_requested_on_ready(wait_until, temp_data_dir, qapp):
         app.shutdown()
 
 
+def test_watchdog_does_not_show_the_loading_pill(wait_until, temp_data_dir, qapp):
+    """0.3.12: the «идёт подсчёт» pill only for a confirmed reward screen (`Got rewards`).
+
+    The watchdog fires on `open` alone; in solo that is the End-of-Mission summary
+    (no reward-choice screen), where the pill lingered after the empty plates had
+    been hidden.  In watchdog mode the pill is not requested at all; recognised
+    cards are still shown once OCR finishes.
+    """
+    from havvframe.game.ee_log import EELogEvent
+
+    seq = [[RewardCard(index=0, status="ok", ru_name="А", score=100.0),
+            RewardCard(index=1, status="ok", ru_name="Б", score=100.0)]]
+    app, rec = _make(None, seq, watch=0)
+    try:
+        app._handle_ee_event(EELogEvent("open", "100.0 Script [Info]: ProjectionRewardChoice.lua: Relic rewards initialized"))
+        assert app._open_watchdog.isActive() and app._watchdog_mode is False
+        app._on_open_watchdog()
+        assert app._watchdog_mode is True
+        assert wait_until(lambda: len(app._cards) == 2, timeout=5.0)
+        assert app._overlay.loading_calls == 0, "no «идёт подсчёт» pill in watchdog mode"
+        assert app._overlay.calls, "recognised cards are still shown"
+    finally:
+        app.shutdown()
+
+
+def test_watchdog_zero_ok_no_pill_no_plates(wait_until, temp_data_dir, qapp):
+    """Solo (watchdog, text-fit 0 ok): neither the pill nor «?» plates appear."""
+    from havvframe.game.ee_log import EELogEvent
+
+    seq = [[RewardCard(index=0, status="unknown"), RewardCard(index=1, status="unknown")]]
+    app, rec = _make(None, seq, watch=0)
+    try:
+        app._handle_ee_event(EELogEvent("open", "100.0 Script [Info]: ProjectionRewardChoice.lua: Relic rewards initialized"))
+        app._on_open_watchdog()
+        assert wait_until(lambda: app._watchdog_mode is False, timeout=5.0)
+        assert app._cards == []
+        assert app._overlay.loading_calls == 0
+        assert app._overlay.calls == []
+    finally:
+        app.shutdown()
+
+
 def test_watch_stops_when_the_screen_closes(wait_until, temp_data_dir, qapp):
     from havvframe.game.ee_log import EELogEvent
 

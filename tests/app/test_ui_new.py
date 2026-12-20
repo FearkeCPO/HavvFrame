@@ -532,12 +532,13 @@ def test_relics_direction_toggle_ui(new_window):
         "have": 0,
     }
     assert page._sort == "default"
-    assert page._dir_btn.isEnabled() is False  # direction only for price sorts
+    assert page._dir_btn.isHidden() is True  # 0.3.12: no direction button for «По умолчанию»
     assert page._sort_box.findData("farm") >= 0
 
     page._sort_box.setCurrentIndex(page._sort_box.findData("gold"))
     assert page._sort == "gold"
-    assert page._dir_btn.isEnabled() is True and page._dir_btn.text() == "↓ дорогие"
+    assert page._dir_btn.isHidden() is False and page._dir_btn.isEnabled() is True
+    assert page._dir_btn.text() == "↓ дорогие"
     assert [r["base_name"] for r in page._view] == ["Axi A1", "Axi A2"]
 
     page._dir_btn.click()  # → ascending
@@ -548,9 +549,18 @@ def test_relics_direction_toggle_ui(new_window):
     assert page._reverse is False and page._dir_btn.text() == "↓ дорогие"
     assert [r["base_name"] for r in page._view] == ["Axi A1", "Axi A2"]
 
-    # «Для фарма отголосков»: fixed ascending, toggle disabled
+    # silver / avg also get the direction button
+    for key in ("silver", "avg"):
+        page._sort_box.setCurrentIndex(page._sort_box.findData(key))
+        assert page._dir_btn.isHidden() is False, key
+
+    # «Для фарма отголосков»: fixed ascending, the button is hidden entirely
     page._sort_box.setCurrentIndex(page._sort_box.findData("farm"))
     assert page._sort == "farm"
-    assert page._dir_btn.isEnabled() is False
-    assert page._dir_btn.text() == "↑ дешёвые"
+    assert page._dir_btn.isHidden() is True
     assert [r["base_name"] for r in page._view] == ["Axi A2", "Axi A1"]
+
+    # back to «По умолчанию» -> still hidden
+    page._sort_box.setCurrentIndex(page._sort_box.findData("default"))
+    assert page._sort == "default"
+    assert page._dir_btn.isHidden() is True

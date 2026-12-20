@@ -262,32 +262,29 @@ class RelicsPage(QWidget):
         self._rebuild()
 
     def _sync_dir_btn(self) -> None:
+        """0.3.12: the ↓/↑ button exists only for the price sorts.
+
+        «По умолчанию» has its own order and «Для фарма отголосков» is always
+        cheapest-first — the button is pointless there, so it is hidden (and the
+        row becomes just «Сортировка: [...]»).
+        """
         btn = getattr(self, "_dir_btn", None)
         if btn is None:
             return
         price_sort = self._sort in ("gold", "silver", "bronze", "avg")
-        asc = bool(self._reverse) or self._sort == "farm"
-        btn.setText("↑ дешёвые" if asc else "↓ дорогие")
-        btn.setEnabled(price_sort)
-        if price_sort:
-            btn.setToolTip(
-                "Направление сортировки. Сейчас: "
-                + (
-                    "сначала дешёвые реликвии (для фарма отголосков)."
-                    if self._reverse
-                    else "сначала дорогие."
-                )
-                + " Нажми, чтобы перевернуть."
+        btn.setVisible(price_sort)
+        if not price_sort:
+            return
+        btn.setText("↑ дешёвые" if self._reverse else "↓ дорогие")
+        btn.setToolTip(
+            "Направление сортировки. Сейчас: "
+            + (
+                "сначала дешёвые реликвии (для фарма отголосков)."
+                if self._reverse
+                else "сначала дорогие."
             )
-        elif self._sort == "farm":
-            btn.setToolTip(
-                "«Для фарма отголосков» — сначала реликвии с самыми дешёвыми наградами "
-                "(по среднему значению)."
-            )
-        else:
-            btn.setToolTip(
-                "Обратная сортировка доступна для «Золото», «Серебро», «Бронза», «Среднее значение»."
-            )
+            + " Нажми, чтобы перевернуть."
+        )
 
     def _on_search(self, text: str) -> None:
         self._query = (text or "").strip().casefold()
