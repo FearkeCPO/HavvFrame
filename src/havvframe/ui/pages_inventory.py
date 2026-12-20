@@ -174,7 +174,8 @@ class InventoryPage(QWidget):
         rlab.setObjectName("field")
         rlab.setToolTip(
             "Выгода: сколько дукатов ты получаешь за 1 платину, которую мог бы выручить продажей.\n"
-            "Всё, что ниже порога, выгоднее продать за платину."
+            "Всё, что ниже порога, выгоднее продать за платину.\n"
+            "Фильтр и ползунок работают только в сортировке «По выгоде (дук./пл.)»."
         )
         rb.addWidget(rlab)
         self._ratio_slider = QSlider(Qt.Orientation.Horizontal)
@@ -210,7 +211,7 @@ class InventoryPage(QWidget):
         rb.addWidget(self._ratio_default_btn)
         rb.addStretch(1)
         root.addWidget(self._ratio_bar)
-        self._ratio_bar.setVisible(self._tab == "prime")
+        self._ratio_bar.setVisible(self._ratio_sort_active())
         self._ratio_slider.valueChanged.connect(self._on_ratio_slider)
         self._ratio_spin.valueChanged.connect(self._on_ratio_spin)
 
@@ -302,10 +303,6 @@ class InventoryPage(QWidget):
         if key == self._tab:
             return
         self._tab = key
-        try:
-            self._ratio_bar.setVisible(key == "prime")
-        except Exception:
-            pass
         if key != "prime" and self._sort == "ratio":
             self._sort = "count"
             try:
@@ -314,6 +311,7 @@ class InventoryPage(QWidget):
                 self._sort_box.blockSignals(False)
             except Exception:
                 pass
+        self._sync_ratio_bar()
         for k, b in self._tab_buttons.items():
             b.setProperty("active", k == key)
             b.style().unpolish(b)
@@ -332,6 +330,7 @@ class InventoryPage(QWidget):
 
     def _on_sort(self, _idx: int) -> None:
         self._sort = str(self._sort_box.currentData() or "count")
+        self._sync_ratio_bar()
         self._rebuild()
 
     # ------------------------------------------------------------------ ducat threshold
@@ -477,8 +476,22 @@ class InventoryPage(QWidget):
             return None
         return duc / unit
 
+    def _ratio_sort_active(self) -> bool:
+        """0.3.11: the ducat slider/filter belongs ONLY to «По выгоде (дук./пл.)»."""
+        return self._tab == "prime" and self._sort == "ratio"
+
+    def _sync_ratio_bar(self) -> None:
+        """Show the «Дукаты за платину» slider only while the ducat sort is selected."""
+        bar = getattr(self, "_ratio_bar", None)
+        if bar is None:
+            return
+        try:
+            bar.setVisible(self._ratio_sort_active())
+        except Exception:
+            pass
+
     def _ratio_filter_active(self) -> bool:
-        return self._tab == "prime" and self._min_ratio >= 1
+        return self._ratio_sort_active() and self._min_ratio >= 1
 
     def _count_unpriced(self) -> int:
         n = 0

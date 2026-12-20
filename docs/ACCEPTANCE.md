@@ -741,3 +741,22 @@ AlecaFrame»: слева вкладки (Инвентарь, Реликвии, +
 - Тесты: +2 (`test_relics_reverse_and_farm_sort`, `test_relics_direction_toggle_ui`).
   576 passed, 1 skipped; чистый клон — 566 passed, 11 skipped.
 - Скриншоты: ui_relics_farm.png, ui_relics_gold_asc.png.
+
+
+## 29. v0.3.11 (2026-12-20): «Дукаты за платину» — только в дукатной сортировке
+
+Запрос (скрин ползунка в сортировке «По количеству»): «убери этот ползунок в сортировке не связанной с
+дукатами (количество, цена платины и тд) оставь только в дукатных сортировках. и важно что бы он
+отвечал за сортировку исключительно дукатного фильтра».
+- `pages_inventory.py`: `_ratio_sort_active()` = `tab == "prime" and sort == "ratio"`;
+  `_ratio_filter_active()` = `_ratio_sort_active() and _min_ratio >= 1`; `_sync_ratio_bar()` +
+  вызовы из `_on_sort`/`set_tab`/`_build`. В недекатных сортировках полоса скрыта, `_filter_stats`
+  None (фильтр не применяется, показываются все строки; бейджи ×N остаются).
+  При уходе с вкладки «Прайм хлам» сортировка «По выгоде» сбрасывается на «По количеству» и полоса
+  скрывается; при возврате на «По выгоде» порог берётся из `ducat_min_ratio` (сохранённый).
+- Конфиг: `ducat_min_ratio` был 1 (выставлен вручную, чтобы фильтр не скрывал строки) → возвращён
+  ориентир 10.
+- Тесты: `test_inventory_ducat_ratio_filter_and_threshold` (переписан: недекатная сортировка → полосы
+  нет/фильтра нет; ratio-сортировка → полоса и порог) и `test_inventory_ratio_filter_off_on_other_sorts_and_tabs`
+  (price/name/count → скрыто и отключено; смена вкладки сбрасывает). 576 passed, 1 skipped; клон 566/11.
+- Скриншоты: `ui_inventory.png` (count, без ползунка), `ui_inventory_ratio.png` (ratio, ползунок и фильтр).

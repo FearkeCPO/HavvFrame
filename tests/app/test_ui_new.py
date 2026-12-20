@@ -297,72 +297,104 @@ def test_inventory_ducat_ratio_filter_and_threshold(new_window):
     page._tab = "prime"
     assert page._min_ratio == 10  # community benchmark by default
 
+    # 0.3.11: the slider/filter works ONLY in the ducat sort («По выгоде (дук./пл.)»).
+    assert page._sort == "count"
+    assert page._ratio_bar.isHidden() is True
     page._rebuild()
+    assert [r["ru_name"] for r in page._rows] == ["Предмет B", "Предмет A", "Предмет C", "Предмет D"]
+    assert page._filter_stats is None
+    assert page._ratio_filter_active() is False
+
+    # select the ducat sort -> the bar appears and the threshold applies
+    page._sort = "ratio"
+    page._sync_ratio_bar()
+    page._rebuild()
+    assert page._ratio_bar.isHidden() is False
+    assert page._ratio_filter_active() is True
     names = [r["ru_name"] for r in page._rows]
-    assert names == ["Предмет B", "Предмет C", "Предмет D"]  # 7.5 hidden; unknown price kept last
+    assert names == ["Предмет C", "Предмет B", "Предмет D"]  # 7.5 hidden; unknown price kept last
     assert page._filter_stats == {"threshold": 10, "passing": 2, "unknown": 1, "below": 1}
     assert "≥ 10 дук./пл" in page._count_label.text()
     assert "без цены: 1" in page._count_label.text()
     assert "скрыто порогом: 1" in page._count_label.text()
     green = [lab.text() for _, lab, _ in page._ratio_labels]
-    assert green == ["×11,2", "×50", "—"]
+    assert green == ["×50", "×11,2", "—"]
 
-    # spinbox path → 7 → «Предмет A» (×7,5) joins
+    # spinbox path → 7 → «Предмет A» (×7,5) joins (sort by ratio: C, B, A; unknown last)
     page._ratio_spin.setValue(7)
     assert page._min_ratio == 7
     assert page._ratio_slider.value() == page._ratio_pos(7)
     assert w._controller.config.ducat_min_ratio == 7
     page._rebuild()
-    assert "Предмет A" in [r["ru_name"] for r in page._rows]
+    assert [r["ru_name"] for r in page._rows] == ["Предмет C", "Предмет B", "Предмет A", "Предмет D"]
 
-    # slider path → 11 → A (7.5) fails, B (11.25) and C (100) pass
+    # slider path → 11 → A (7.5) fails, B (11.25) and C (50) pass
     page._ratio_slider.setValue(page._ratio_pos(11))
     assert page._min_ratio == 11
     assert page._ratio_spin.value() == 11
     page._rebuild()
-    assert [r["ru_name"] for r in page._rows] == ["Предмет B", "Предмет C", "Предмет D"]
-    # 12 → B (11.25) fails too, C (100) stays
+    assert [r["ru_name"] for r in page._rows] == ["Предмет C", "Предмет B", "Предмет D"]
+    # 12 → B (11.25) fails too, C (50) stays
     page._apply_ratio(12)
     page._rebuild()
     assert [r["ru_name"] for r in page._rows] == ["Предмет C", "Предмет D"]
 
-    # 100: only the unpriced row remains; the count explains the empty result
+    # 100: nothing priced passes; the count explains the empty result
     page._apply_ratio(100)
     page._rebuild()
     assert page._min_ratio == 100
     assert [r["ru_name"] for r in page._rows] == ["Предмет D"]
     assert "≥ 100 дук./пл — 0 из 4" in page._count_label.text()
 
-    # 1: everything priced passes
+    # 1: everything priced passes, still sorted by ratio desc (unknown last)
     page._apply_ratio(1)
     page._rebuild()
-    # default sort is by count: B (2 шт.) first, then by name
-    assert [r["ru_name"] for r in page._rows] == ["Предмет B", "Предмет A", "Предмет C", "Предмет D"]
-
-    # sort by ratio (desc; unknown last)
-    page._sort = "ratio"
-    page._rebuild()
     assert [r["ru_name"] for r in page._rows] == ["Предмет C", "Предмет B", "Предмет A", "Предмет D"]
-    # ...and restore
+
+    # leaving the ducat sort: slider hidden, filter off (all rows, count order)
     page._sort = "count"
-    page._apply_ratio(10)
+    page._sync_ratio_bar()
     page._rebuild()
+    assert page._ratio_bar.isHidden() is True
+    assert page._filter_stats is None
+    assert [r["ru_name"] for r in page._rows] == ["Предмет B", "Предмет A", "Предмет C", "Предмет D"]
+    page._apply_ratio(10)
 
 
-def test_inventory_ratio_filter_off_on_other_tabs(new_window):
+def test_inventory_ratio_filter_off_on_other_sorts_and_tabs(new_window):
     w = new_window
     page = w._inventory_page
     page._controller.market = _M({"a": _Q(2), "b": _Q(4), "c": _Q(1)})
-    assert page._ratio_bar.isHidden() is False  # prime tab at start
-    page.set_tab("mods")  # reload() has no db here -> rows are empty, that's fine
-    assert page._ratio_bar.isHidden() is True
+    assert page._sort == "count"
+    assert page._ratio_bar.isHidden() is True  # not a ducat sort at start
     page._all_rows = _ratio_rows()
     page._rebuild()
     assert page._filter_stats is None
     assert len(page._rows) == 4
-    page.set_tab("prime")
+
+    # choose the ducat sort -> the bar appears, filter is active
+    page._sort_box.setCurrentIndex(page._sort_box.findData("ratio"))
+    assert page._sort == "ratio"
     assert page._ratio_bar.isHidden() is False
     assert page._filter_stats is not None
+
+    # platinum-price / name / count sorts -> bar hidden again, no ducat filtering
+    for key in ("price", "name", "count"):
+        page._sort_box.setCurrentIndex(page._sort_box.findData(key))
+        assert page._sort == key
+        assert page._ratio_bar.isHidden() is True, key
+        assert page._filter_stats is None, key
+        assert len(page._rows) == 4, key
+
+    # back to the ducat sort -> bar returns and the filter applies again
+    page._sort_box.setCurrentIndex(page._sort_box.findData("ratio"))
+    assert page._ratio_bar.isHidden() is False
+    assert page._filter_stats is not None
+
+    # switching tab away resets the ducat sort and hides the bar
+    page.set_tab("mods")  # reload() has no db here -> rows are empty, that's fine
+    assert page._sort == "count"
+    assert page._ratio_bar.isHidden() is True
 
 
 def test_relics_search_by_name_era_and_reward(new_window):
