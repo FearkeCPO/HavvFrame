@@ -96,6 +96,7 @@ class UserChip(QFrame):
         lay = QHBoxLayout(self)
         lay.setContentsMargins(9, 7, 8, 7)
         lay.setSpacing(9)
+        self._custom_avatar: Any = None
         self._avatar = QLabel()
         self._avatar.setFixedSize(38, 38)
         self._avatar.setStyleSheet("background: transparent; border: none;")
@@ -132,7 +133,30 @@ class UserChip(QFrame):
         self._mr.setText(f"MR {int(mr)}" if mr else "MR —")
         self._mr.setVisible(bool(mr))
         self._sub.setText(sub or "нет данных")
-        self._avatar.setPixmap(avatar_pixmap(name[:1], 38, online=online))
+        if self._custom_avatar is not None:
+            self._apply_avatar(self._custom_avatar)
+        else:
+            self._avatar.setPixmap(avatar_pixmap(name[:1], 38, online=online))
+
+    def _apply_avatar(self, pm: Any) -> None:
+        try:
+            self._avatar.setPixmap(
+                pm.scaled(
+                    38,
+                    38,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+        except Exception:
+            pass
+
+    def set_avatar_pixmap(self, pm: Any) -> None:
+        """Use the real Warframe glyph (loaded by ui.avatar) instead of the letter."""
+        if pm is None or pm.isNull():
+            return
+        self._custom_avatar = pm
+        self._apply_avatar(pm)
 
     def text(self) -> str:
         return f"{self._name.text()}\n{self._mr.text()} · {self._sub.text()}"

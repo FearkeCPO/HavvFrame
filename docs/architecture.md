@@ -238,6 +238,10 @@ Warframe / `steamapps\common` / путь к `Warframe.x64.exe`; `WarframeAlready
   `PriceBadges` / `price_headers` / `price_legend` — цветные бейджи цен реликвий
   (золото/серебро/бронза/≈ среднее). Страницы: 1 / 2 / 3 колонки (лимиты 250/160/96), иконки
   30/46/64 px.
+- `ui/avatar.py` — `AvatarLoader`: глиф-аватар из официального DE Public Export в
+  `%LOCALAPPDATA%\HavvFrame\avatar\` (index.json + PNG; fallback WFCD); `assets/ui/currency/` —
+  4 иконки валют (иконки из WARFRAME Wiki, © DE). `InventorySnapshot.mastery_xp` (оценка опыта
+  мастерства) и `avatar_id`.
 - `ui/item_icons.py` — `ItemIconCache`: ленивые иконки Warframe.Market (128px thumb) в
   `%LOCALAPPDATA%\HavvFrame\icons\` (память+диск, воркер, общий лимитер 3 req/s, ключ
   `hash:thumb`), placeholder «◇»; иконки не входят в сборку (арт © Digital Extremes).
@@ -250,7 +254,7 @@ Warframe / `steamapps\common` / путь к `Warframe.x64.exe`; `WarframeAlready
 фикстурах); `tests/vision` — EE.log, DBWIN, state machine, OCR/матчинг, раскладки 1080p/4K/16:10/
 21:9/UI scale/1–4 карточки, capture, HUD; `tests/market` — Market-клиент (мок HTTP) + opt-in live;
 `tests/app` — конфиг, single-instance, selfcheck, UI smoke, лаунчер, layout propagation.
-Итог v0.3.5 (локально, с research-фикстурами и Tesseract): **557 passed, 1 skipped**; чистый
+Итог v0.3.6 (локально, с research-фикстурами и Tesseract): **557 passed, 1 skipped**; чистый
 клон без `research/` и `assets/tesseract`: **547 passed, 11 skipped** (live-тесты и Tesseract-
 тесты пропускаются; перепроверено перед релизом).
 CI: `.github/workflows/ci.yml`

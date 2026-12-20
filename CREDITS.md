@@ -47,3 +47,21 @@ HavvFrame не использует их логотипы и не претенд
 пользователя (`%LOCALAPPDATA%\HavvFrame\icons\`) с тем же ограничением 3 запроса/сек, что и цены.
 Права на арт принадлежат Digital Extremes; лицензия HavvFrame (MIT) на них не распространяется.
 Иконки используются только для узнаваемости предметов в некоммерческом фан-инструменте.
+
+
+## Иконки валют (Платина, Кредиты, Дукаты, Эндо)
+
+Четыре маленькие иконки валют в профиле (`assets/ui/currency/*.png`, 64×64) взяты из медиа
+**WARFRAME Wiki** (файлы `Platinum64.png`, `IconCredits.png`, `OrokinDucats.png`, `Endo64.png`;
+wiki.warframe.com). Это оригинальный арт Digital Extremes; лицензия MIT HavvFrame на него не
+распространяется, файлы помечены на вики как используемые с разрешения ({{Permission}}).
+Используются только для наглядности в некоммерческом фан-инструменте.
+
+## Аватар игрока (глиф Warframe)
+
+Аватар в профиле — глиф, выбранный игроком в Warframe. Он загружается по официальному
+**Public Export** Digital Extremes (`content.warframe.com/PublicExport`: `index_en.txt.lzma` →
+`ExportManifest.json` → `textureLocation` → PNG) по внутреннему id из данных AlecaFrame
+(`ActiveAvatarImageType`) и кэшируется локально в `%LOCALAPPDATA%\HavvFrame\avatar\`.
+В репозиторий и сборку картинки аватаров не входят; права — Digital Extremes. Fallback —
+WFCD `warframe-items` (`Glyphs.json` → `cdn.warframestat.us`).

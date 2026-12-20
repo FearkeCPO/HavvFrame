@@ -635,3 +635,25 @@ AlecaFrame»: слева вкладки (Инвентарь, Реликвии, +
   «Player name is …» из хвоста (там реплики сопартийцев: `…replicated. Player name is <ник сопартийца>`).
 - Тесты: +2 (UserChip/иконки; endo). Полный pytest — 559 passed, 1 skipped; чистый клон — 549/11.
 - Скриншоты: ui_sidebar.png, ui_main.png, ui_profile.png.
+
+
+## 24. v0.3.6 (2026-12-20): мастерство, иконки валют, аватар из Warframe
+
+Запрос: «что за прайм коллекция? лучше сделай остаток опыта до нового уровня», «оригинальные
+иконки для эндо платины кредитов», «есть возможность подгружать аватарку из самого варфрейма?».
+- **Мастерство**: «Прайм-коллекция» — это была наша метрика (68 из 237 полных прайм-сетов), не опыт.
+  Теперь в профиле «Ранг мастерства · MR 17 → 18», полоса и «осталось ≈ 87 000 очков мастерства»;
+  прайм-сеты — отдельной строкой. Оценка XP: сумма по XPInfo (rank_from_xp: 100/200 за ранг) +
+  интринсики (1500/ранг) = 723 000 (MR 17 = 722 500..810 000 по формуле 2500·MR², MR 18 = 810 000)
+  → оценка согласуется с MR 17; точного поля в lastData нет, звёздная карта/узлы не учтены (≈, тултип).
+- **Иконки валют**: `assets/ui/currency/{platinum,credits,ducats,endo}.png` (64×64, 23.5 КБ) из
+  WARFRAME Wiki (Platinum64, IconCredits, OrokinDucats→64, Endo64); `icons.currency_pixmap`;
+  spec: `assets/ui` → `assets/ui`; CREDITS/THIRD_PARTY дополнены.
+- **Аватар**: `ui/avatar.py::AvatarLoader` — официальный DE Public Export (index_en.txt.lzma → 
+  ExportManifest.json → textureLocation → PNG), кэш `%LOCALAPPDATA%\HavvFrame\avatar\`, TTL 24 ч,
+  WFCD-fallback; `ActiveAvatarImageType` → `InventorySnapshot.avatar_id` → meta/summary → запрос;
+  `UserChip.set_avatar_pixmap`; ошибки → буква. Живая проверка: глиф Nokko (Cheeky Sprodling)
+  скачался за 1.2 с, в сайдбаре — настоящий аватар.
+- Тесты: `tests/app/test_avatar.py` (4) + currency (1) + service (mastery_xp, avatar_id).
+  Полный pytest — 564 passed, 1 skipped; чистый клон — 554 passed, 11 skipped.
+- Отчёты: docs/dev/currency_icons_research.md, docs/dev/warframe_avatar_research.md.

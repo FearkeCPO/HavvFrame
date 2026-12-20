@@ -53,6 +53,8 @@ META_KEYS: tuple[str, ...] = (
     "platinum",
     "ducats",
     "endo",
+    "mastery_xp",
+    "avatar_id",
     "player_level",
     "unmapped",
 )
@@ -187,10 +189,12 @@ class InventoryService:
                 ]
                 if snapshot.last_sync:
                     meta_rows.append(("last_sync", str(snapshot.last_sync)))
-                for key in ("credits", "platinum", "ducats", "endo", "player_level"):
+                for key in ("credits", "platinum", "ducats", "endo", "mastery_xp", "player_level"):
                     value = getattr(snapshot, key)
                     if value is not None:
                         meta_rows.append((key, str(int(value))))
+                if snapshot.avatar_id:
+                    meta_rows.append(("avatar_id", str(snapshot.avatar_id)))
                 self.db.executemany(
                     "INSERT OR REPLACE INTO inventory_meta (key, value) VALUES (?, ?)", meta_rows
                 )
@@ -270,6 +274,8 @@ class InventoryService:
             platinum=_to_int(meta.get("platinum")),
             ducats=_to_int(meta.get("ducats")),
             endo=_to_int(meta.get("endo")),
+            mastery_xp=_to_int(meta.get("mastery_xp")),
+            avatar_id=meta.get("avatar_id") or None,
             player_level=_to_int(meta.get("player_level")),
             unmapped=0,
         )
@@ -342,6 +348,8 @@ class InventoryService:
                 "platinum": snapshot.platinum,
                 "ducats": snapshot.ducats,
                 "endo": snapshot.endo,
+                "mastery_xp": snapshot.mastery_xp,
+                "avatar_id": snapshot.avatar_id,
                 "player_level": snapshot.player_level,
                 "stacks": len(snapshot.stacks),
                 "equipment": sum(int(v) for v in snapshot.equipment.values()),

@@ -114,3 +114,32 @@ def avatar_pixmap(letter: str, size: int = 42, online: bool = False) -> QPixmap:
         p.drawEllipse(QRectF(s - d - 0.5, s - d - 0.5, d, d))
     p.end()
     return pm
+
+
+_CURRENCY_CACHE: dict[tuple[str, int], "QPixmap"] = {}
+
+
+def currency_pixmap(name: str, size: int = 28) -> "QPixmap":
+    """Original Warframe currency icon (Platinum/Credits/Ducats/Endo) from assets/ui/currency."""
+    key = (str(name), int(size))
+    cached = _CURRENCY_CACHE.get(key)
+    if cached is not None:
+        return cached
+    pm = QPixmap()
+    try:
+        from ..core.paths import assets_dir
+
+        path = assets_dir() / "ui" / "currency" / f"{name}.png"
+        if path.is_file():
+            raw = QPixmap(str(path))
+            if not raw.isNull():
+                pm = raw.scaled(
+                    int(size),
+                    int(size),
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+    except Exception:
+        pm = QPixmap()
+    _CURRENCY_CACHE[key] = pm
+    return pm

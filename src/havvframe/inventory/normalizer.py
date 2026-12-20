@@ -418,6 +418,60 @@ def aggregate_upgrades(raw: Mapping[str, Any]) -> dict[tuple[str, str], int]:
     return out
 
 
+_MASTERY_FRAME_MARKERS = (
+    "/Powersuits/",
+    "/Types/Sentinels/",
+    "/Types/Friendly/",
+    "/Types/Game/",
+    "/Types/Vehicles/",
+    "/Types/NeutralCreatures/",
+)
+
+
+def estimate_mastery_xp(raw: Mapping[str, Any]) -> int | None:
+    """Estimate total Mastery points from the raw save (0.3.6 profile progress).
+
+    Warframe has no "mastery XP" field: it is derived from item ranks (100 per rank
+    for weapons, 200 for Warframes/companions; rank from XP) plus 1,500 per
+    Railjack/Drifter Intrinsics rank.  Star-chart nodes and junctions are not in
+    the AlecaFrame payload, so this is an estimate (the UI shows "≈").
+    """
+    xp_info = raw.get("XPInfo") or []
+    skills = raw.get("PlayerSkills") or {}
+    if not isinstance(xp_info, (list, tuple)) and not isinstance(skills, Mapping):
+        return None
+    if not xp_info and not skills:
+        return None
+    total = 0
+    if isinstance(xp_info, (list, tuple)):
+        for row in xp_info:
+            if not isinstance(row, Mapping):
+                continue
+            path = str(row.get("ItemType") or "")
+            try:
+                xp = int(row.get("XP") or 0)
+            except (TypeError, ValueError):
+                xp = 0
+            if xp <= 0:
+                continue
+            frame_like = any(marker in path for marker in _MASTERY_FRAME_MARKERS)
+            per_rank = 200 if frame_like else 100
+            divisor = 1000 if frame_like else 500
+            rank = min(30, math.isqrt(xp // divisor))
+            total += rank * per_rank
+    intrinsics = 0
+    if isinstance(skills, Mapping):
+        for key, value in skills.items():
+            if (
+                str(key).startswith("LPS_")
+                and isinstance(value, (int, float))
+                and not isinstance(value, bool)
+            ):
+                intrinsics += int(value)
+    total += intrinsics * 1500
+    return int(total)
+
+
 def count_unmapped(snapshot: InventorySnapshot, catalog: Any) -> int:
     """Number of distinct inventory refs unknown to the catalog (needs ``Catalog``)."""
     refs = (
@@ -520,6 +574,8 @@ def normalize_payload(
         snapshot.ducats = None
     snapshot.player_level = _optional_int(raw.get("PlayerLevel"))
     snapshot.endo = _optional_int(raw.get("FusionPoints"))
+    snapshot.mastery_xp = estimate_mastery_xp(raw)
+    snapshot.avatar_id = str(raw.get("ActiveAvatarImageType") or "").strip() or None
 
     if catalog is not None:
         snapshot.unmapped = count_unmapped(snapshot, catalog)

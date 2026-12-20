@@ -16,6 +16,9 @@ datas = [
     (str(ROOT / "assets" / "havvframe_catalog.sqlite"), "assets"),
     (str(ROOT / "assets" / "fixtures" / "reward_user_0324.png"), "assets/fixtures"),
 ]
+_ui_assets = ROOT / "assets" / "ui"
+if _ui_assets.is_dir():
+    datas.append((str(_ui_assets), "assets/ui"))
 # Optional fallback OCR (Tesseract 5 + rus model, ~120 MB, git-ignored): used when
 # the Windows ru-RU OCR language pack is not installed (modified Windows builds).
 _tess = ROOT / "assets" / "tesseract"

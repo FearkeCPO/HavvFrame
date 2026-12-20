@@ -53,7 +53,9 @@ def test_profile_chip_and_popup(new_window):
     assert pop is not None
     assert pop._vals["endo"].text() == "—"
     assert pop._name.text() != ""
-    assert "Прайм-коллекция" in pop._pc.text() or "%" in pop._pc.text()
+    assert "MR" in pop._pc.text()
+    assert pop._prime_line.text().startswith("Прайм-сетов")
+    assert "мастерств" in pop._pc_note.text() or "опыте" in pop._pc_note.text()
     assert pop._vals["platinum"].text() != ""
     pop.hide()
 
@@ -226,3 +228,10 @@ def test_user_chip_avatar_and_nav_icons(qapp):
         pm = nav_icon(kind)
         assert pm is not None and not pm.isNull()
     assert not avatar_pixmap("T", 42, online=True).isNull()
+
+def test_currency_icons_available(qapp):
+    from havvframe.ui.icons import currency_pixmap
+
+    for name in ("platinum", "credits", "ducats", "endo"):
+        pm = currency_pixmap(name, 28)
+        assert pm is not None and not pm.isNull(), name

@@ -82,22 +82,38 @@ class ProfilePopup(QFrame):
         for i, (key, title) in enumerate(tiles):
             tile = QFrame()
             tile.setObjectName("tile")
-            tl = QVBoxLayout(tile)
-            tl.setContentsMargins(12, 8, 12, 8)
-            tl.setSpacing(1)
+            row = QHBoxLayout(tile)
+            row.setContentsMargins(10, 8, 10, 8)
+            row.setSpacing(9)
+            ico = QLabel()
+            ico.setFixedSize(30, 30)
+            ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            ico.setStyleSheet("background: transparent;")
+            try:
+                from .icons import currency_pixmap
+
+                pm = currency_pixmap(key, 28)
+                if pm is not None and not pm.isNull():
+                    ico.setPixmap(pm)
+            except Exception:
+                pass
+            row.addWidget(ico)
+            tv = QVBoxLayout()
+            tv.setSpacing(0)
             cap = QLabel(title)
             cap.setObjectName("tileCaption")
             val = QLabel("—")
             val.setObjectName("tileValue")
-            tl.addWidget(cap)
-            tl.addWidget(val)
+            tv.addWidget(cap)
+            tv.addWidget(val)
+            row.addLayout(tv, 1)
             self._vals[key] = val
             grid.addWidget(tile, i // 2, i % 2)
         lay.addLayout(grid)
 
-        # prime collection progress
+        # mastery progress (0.3.6): estimated Mastery points -> next MR
         pc_row = QHBoxLayout()
-        pc_cap = QLabel("Прайм-коллекция")
+        pc_cap = QLabel("Ранг мастерства")
         pc_cap.setObjectName("tileCaption")
         pc_row.addWidget(pc_cap)
         pc_row.addStretch(1)
@@ -111,6 +127,12 @@ class ProfilePopup(QFrame):
         lay.addWidget(self._pc_bar)
         self._pc_fill = QFrame(self._pc_bar)
         self._pc_fill.setStyleSheet(f"background: {theme.GOLD}; border-radius: 3px;")
+        self._pc_note = QLabel("")
+        self._pc_note.setObjectName("tileCaption")
+        lay.addWidget(self._pc_note)
+        self._prime_line = QLabel("")
+        self._prime_line.setObjectName("tileCaption")
+        lay.addWidget(self._prime_line)
 
         self._stamp = QLabel("")
         self._stamp.setObjectName("tileCaption")
@@ -153,14 +175,34 @@ class ProfilePopup(QFrame):
         self._vals["endo"].setToolTip(
             f"Эндо: {fmt_int(endo)} (FusionPoints из AlecaFrame)" if endo is not None else "Эндо: нет данных"
         )
+        mxp = inv.get("mastery_xp")
+        mr_i = int(lvl) if lvl else 0
+        pct = 0.0
+        if mxp is not None and mr_i > 0:
+            cur = 2500 * mr_i * mr_i
+            nxt = 2500 * (mr_i + 1) * (mr_i + 1)
+            span = max(1, nxt - cur)
+            pct = max(0.0, min(1.0, (int(mxp) - cur) / span))
+            self._pc.setText(f"MR {mr_i} → {mr_i + 1}")
+            remaining = max(0, nxt - int(mxp))
+            self._pc_note.setText(f"осталось ≈ {fmt_int(remaining)} очков мастерства")
+            self._pc_note.setToolTip(
+                "Оценка: ранги предметов (100/200 за ранг) + интринсики (1500 за ранг). "
+                "Звёздная карта и узлы в данных AlecaFrame не учитываются."
+            )
+        elif mxp is not None:
+            self._pc.setText(f"≈ {fmt_int(int(mxp))} очков")
+            self._pc_note.setText("ранг мастерства неизвестен")
+        else:
+            self._pc.setText("MR —")
+            self._pc_note.setText("нет данных об опыте")
+        self._pc_pct = pct * 100.0
+        self._place_fill()
         try:
             done, total = prime_collection(getattr(self._controller, "db", None), inv)
         except Exception:
             done, total = 0, 0
-        pct = int(round(done * 100.0 / total)) if total else 0
-        self._pc_pct = pct
-        self._pc.setText(f"{pct}%  ({done} из {total})")
-        self._place_fill()
+        self._prime_line.setText(f"Прайм-сетов собрано: {done} из {total}")
         ts = inv.get("fetched_at")
         stamp = time.strftime("%d.%m.%Y %H:%M", time.localtime(int(ts))) if ts else "—"
         self._stamp.setText(f"Данные актуальны · обновлено {stamp}")

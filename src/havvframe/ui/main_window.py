@@ -13,7 +13,7 @@ import time
 from typing import Any, Optional
 
 from PySide6.QtCore import QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
+from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut, QPixmap
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -83,6 +83,18 @@ class MainWindow(QWidget):
         for page in self._pages.values():
             self._stack.addWidget(page)
         self._stack.setCurrentWidget(self._inventory_page)
+
+        # Player avatar (Warframe glyph) — official DE Public Export, cached, best effort.
+        self._avatar_loader: Optional[Any] = None
+        self._avatar_requested: Optional[str] = None
+        try:
+            from ..core.paths import app_data_dir
+            from .avatar import AvatarLoader
+
+            self._avatar_loader = AvatarLoader(app_data_dir() / "avatar")
+            self._avatar_loader.avatar_ready.connect(self._on_avatar_ready)
+        except Exception:
+            self._avatar_loader = None
 
         self._shortcut = QShortcut(QKeySequence("Ctrl+Shift+A"), self)
         self._shortcut.activated.connect(self.open_admin_panel)
@@ -316,11 +328,26 @@ class MainWindow(QWidget):
             self._user_chip.set_player(nick, lvl if lvl else None, sub, online=loaded)
         except Exception:
             pass
+        av = inv.get("avatar_id")
+        if av and self._avatar_loader is not None and av != self._avatar_requested:
+            self._avatar_requested = str(av)
+            try:
+                self._avatar_loader.request(av)
+            except Exception:
+                pass
         if self._current == "settings":
             try:
                 self._settings_page.sync_from_config()
             except Exception:
                 pass
+
+    def _on_avatar_ready(self, path: str) -> None:
+        try:
+            pm = QPixmap(str(path))
+            if not pm.isNull():
+                self._user_chip.set_avatar_pixmap(pm)
+        except Exception:
+            pass
 
     def _on_inventory_changed(self, *_args: Any) -> None:
         def _apply() -> None:

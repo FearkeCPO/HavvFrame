@@ -112,8 +112,17 @@ it is assembled into the release zip/setup by `HavvFrame.spec`.
 
 ### Warframe item/relic icons (Warframe.Market static assets)
 
-The user UI (0.3.5+) displays Warframe item/relic icons fetched on demand from
+The user UI (0.3.6+) displays Warframe item/relic icons fetched on demand from
 `https://warframe.market/static/assets/items/images/...` (128px thumbs, WebP/PNG) and caches them in
 `%LOCALAPPDATA%\HavvFrame\icons\`. They are game artwork © Digital Extremes, served by
 Warframe.Market; they are **not** shipped in this repository or in the release bundle and are **not**
 covered by the MIT license. Not affiliated with Digital Extremes or Warframe.Market.
+
+
+### Currency icons & player glyph avatars
+
+Four small currency icons in the profile (`assets/ui/currency/*.png`: Platinum, Credits, Ducats, Endo)
+come from the WARFRAME Wiki (Platinum64.png, IconCredits.png, OrokinDucats.png, Endo64.png) — game
+artwork (c) Digital Extremes, not covered by the MIT license. The player's glyph avatar is downloaded
+on demand via Digital Extremes' official Public Export (`content.warframe.com/PublicExport`) and
+cached in `%LOCALAPPDATA%\HavvFrame\avatar\`; no avatar images are bundled.

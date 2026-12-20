@@ -3,6 +3,31 @@
 Все заметные изменения HavvFrame. Формат — по мотивам [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [0.3.6] — 2026-12-20
+
+Опыт мастерства вместо «Прайм-коллекции», оригинальные иконки валют и настоящий аватар из Warframe.
+
+### Added
+
+- **Ранг мастерства** в профиле: вместо «Прайм-коллекция 29%» — «Ранг мастерства · MR 17 → 18»,
+  полоса прогресса и «осталось ≈ 87 000 очков мастерства». Оценка: ранги предметов из XPInfo
+  (100/200 за ранг) + интринсики Railjack/Drifter (1500 за ранг) → 723 000; порог по формуле
+  2500·MR² (MR 18 = 810 000). Точного поля «mastery XP» в lastData нет, звёздная карта/узлы не
+  учитываются — поэтому «≈» и тултип. `InventorySnapshot.mastery_xp` (+meta/summary).
+  «Прайм-сетов собрано: 68 из 237» — отдельной строкой (это не опыт, а наша метрика сетов).
+- **Оригинальные иконки валют** (Платина, Кредиты, Дукаты, Эндо) в плитках профиля:
+  `assets/ui/currency/*.png` (64×64, 23.5 КБ; WARFRAME Wiki: Platinum64, IconCredits, OrokinDucats,
+  Endo64), `ui/icons.py::currency_pixmap`; `HavvFrame.spec` кладёт `assets/ui` → `assets/ui`.
+- **Аватар из Warframe** (`ui/avatar.py::AvatarLoader`): по `ActiveAvatarImageType` (глиф игрока) —
+  официальный DE Public Export: `index_en.txt.lzma` → `ExportManifest.json` → `textureLocation` → PNG
+  (`content.warframe.com/PublicExport`); кэш `%LOCALAPPDATA%\HavvFrame\avatar\` (index.json + PNG,
+  TTL 24 ч); fallback — WFCD Glyphs.json → cdn.warframestat.us; ошибки/неизвестный глиф → кружок с
+  буквой. `InventorySnapshot.avatar_id` (+meta/summary), аватар подставляется в чип профиля.
+- Тесты: `tests/app/test_avatar.py` (+4: LZMA-индекс/карта, официальная цепочка + кэш, неизвестный
+  глиф, WFCD-fallback), +1 currency icons. Итог: **564 passed, 1 skipped**; чистый клон — 554 passed,
+  11 skipped.
+- Скриншоты: `docs/screenshots/ui_sidebar.png`, `ui_profile.png`, `ui_main.png` обновлены.
+
 ## [0.3.5] — 2026-12-20
 
 Эндо в профиле + свежий вид сайдбара (аватар, иконки разделов, без «безопасного режима»).
@@ -642,3 +667,4 @@ Tesseract 5 с русской моделью (`rus`), включается ав�
 [0.3.3]: #033--2026-12-20
 [0.3.4]: #034--2026-12-20
 [0.3.5]: #035--2026-12-20
+[0.3.6]: #036--2026-12-20

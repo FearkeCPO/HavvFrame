@@ -79,6 +79,8 @@ class InventorySnapshot:
     platinum: Optional[int] = None
     ducats: Optional[int] = None
     endo: Optional[int] = None               # AlecaFrame "FusionPoints"
+    mastery_xp: Optional[int] = None          # estimated total Mastery points (0.3.6)
+    avatar_id: Optional[str] = None          # ActiveAvatarImageType glyph path (0.3.6)
     player_level: Optional[int] = None     # Account mastery rank (AlecaFrame PlayerLevel)
     unmapped: int = 0
 

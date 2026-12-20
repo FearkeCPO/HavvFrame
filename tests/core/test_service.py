@@ -88,9 +88,10 @@ def test_initial_state_is_empty(svc):
 def test_apply_real_payload_persists_all_tables(svc, real_payload):
     db, catalog, service = svc
     # 0.3.5: the public fixture predates Endo parsing — inject FusionPoints (= Endo).
-    real_payload = {**real_payload, "FusionPoints": 24444}
+    real_payload = {**real_payload, "FusionPoints": 24444, "ActiveAvatarImageType": "/Lotus/Types/StoreItems/AvatarImages/Warframes/NokkoBabySecretGlyph"}
     applied = service.apply_raw_payload(real_payload, "alecaframe")
     assert applied.endo == 24444
+    assert applied.avatar_id == "/Lotus/Types/StoreItems/AvatarImages/Warframes/NokkoBabySecretGlyph"
     assert applied.source == "alecaframe"
     assert isinstance(applied.fetched_at, int) and applied.fetched_at > 0
     assert len(applied.stacks) == 1026
@@ -111,7 +112,7 @@ def test_apply_real_payload_persists_all_tables(svc, real_payload):
     assert counts["inventory_mastery"] == 168
     assert counts["inventory_pending"] == 15
     assert counts["inventory_upgrades"] == 956  # 363 Upgrades + 593 RawUpgrades ref rows
-    assert counts["inventory_meta"] == 9  # last_sync, fetched_at, source, credits, platinum, ducats, endo, player_level, unmapped
+    assert counts["inventory_meta"] == 11  # ... + endo, mastery_xp, avatar_id, player_level
 
     meta = {r["key"]: r["value"] for r in db.query("SELECT key, value FROM inventory_meta")}
     assert set(meta) == set(META_KEYS)
@@ -128,6 +129,9 @@ def test_apply_real_payload_persists_all_tables(svc, real_payload):
     if applied.player_level is not None:
         assert int(meta["player_level"]) == applied.player_level
     assert int(meta["endo"]) == 24444
+    assert applied.mastery_xp == 622500  # fixture XPInfo only (no PlayerSkills)
+    assert int(meta["mastery_xp"]) == applied.mastery_xp
+    assert meta["avatar_id"] == applied.avatar_id
 
     # sections column and pending timestamps round-trip through the DB
     bronze = "/Lotus/Types/Game/Projections/T2VoidProjectionStyanaxPrimeBBronze"
@@ -315,7 +319,7 @@ def test_invalid_or_empty_payload_does_not_wipe_existing_state(svc, real_payload
     assert service.summary() == before
     assert service.marks_for_item("__special_kuva").owned_count == 1250
     assert db.query_one("SELECT COUNT(*) AS n FROM inventory_stacks")["n"] == 1026
-    assert db.query_one("SELECT COUNT(*) AS n FROM inventory_meta")["n"] == 8
+    assert db.query_one("SELECT COUNT(*) AS n FROM inventory_meta")["n"] == 9  # + mastery_xp
 
 
 def test_allow_empty_deliberately_stores_empty_snapshot(svc, real_payload):
@@ -431,8 +435,10 @@ def test_fusion_points_become_endo_and_roundtrip(svc):
     db, catalog, service = svc
     payload = make_small()
     payload["FusionPoints"] = 24444
+    payload["ActiveAvatarImageType"] = "/Lotus/Types/StoreItems/AvatarImages/Warframes/NokkoBabySecretGlyph"
     snap = service.apply_raw_payload(payload, "test")
     assert snap.endo == 24444
+    assert snap.avatar_id and snap.avatar_id.endswith("NokkoBabySecretGlyph")
     assert service.summary()["endo"] == 24444
     meta = {r["key"]: r["value"] for r in db.query("SELECT key, value FROM inventory_meta")}
     assert meta["endo"] == "24444"
@@ -440,3 +446,4 @@ def test_fusion_points_become_endo_and_roundtrip(svc):
     fresh = InventoryService(db, catalog)
     assert fresh.load_snapshot().endo == 24444
     assert fresh.summary()["endo"] == 24444
+    assert fresh.summary()["avatar_id"] == snap.avatar_id
