@@ -30,7 +30,7 @@
 - **`HavvFrame-0.1.2-setup.exe`** — установщик (per-user, без прав администратора): ярлыки в
   «Пуск» и на рабочем столе, деинсталляция, опция «Запустить HavvFrame».
 - **`HavvFrame-0.1.2-portable.zip`** — портативная сборка: распаковать в любую папку и запустить
-  `HavvFrame\HavvFrame.exe`.
+  `HavvFrame.exe` из корня архива (рядом лежат `_internal/`, `docs/`, README).
 - `SHA256SUMS.txt` — контрольные суммы (`Get-FileHash <файл> -Algorithm SHA256`).
 
 Python и права администратора **не нужны** — всё упаковано в exe.
