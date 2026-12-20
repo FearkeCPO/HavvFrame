@@ -10,6 +10,7 @@ persisted in AppConfig.item_view_size.
 """
 from __future__ import annotations
 
+import math
 import time
 from typing import Any, Optional
 
@@ -23,6 +24,8 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSlider,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -33,7 +36,7 @@ from .item_icons import key_for as icon_key_for
 from .widgets import SIZE_COLUMNS, SIZE_ICON, SIZE_LIMIT, SizeSelector, columns_for, normalize_size
 
 MAX_ROWS = 250
-_SORTS = [("count", "По количеству"), ("price", "По цене"), ("name", "По названию")]
+_SORTS = [("count", "По количеству"), ("price", "По цене"), ("ratio", "По выгоде (дук./пл.)"), ("name", "По названию")]
 
 
 class InventoryPage(QWidget):
@@ -48,6 +51,17 @@ class InventoryPage(QWidget):
         self._size = normalize_size(getattr(getattr(controller, "config", None), "item_view_size", "small"))
         self._sort_dirty = False
         self._last_rebuild_ts = 0.0
+        try:
+            self._min_ratio = max(1, min(100, int(getattr(getattr(controller, "config", None), "ducat_min_ratio", 10))))
+        except Exception:
+            self._min_ratio = 10
+        self._filter_stats: Optional[dict[str, Any]] = None
+        self._ratio_labels: list[tuple[str, QLabel, int]] = []
+        self._last_unpriced: Optional[int] = None
+        self._ratio_timer = QTimer(self)
+        self._ratio_timer.setSingleShot(True)
+        self._ratio_timer.setInterval(140)
+        self._ratio_timer.timeout.connect(self._rebuild)
         self._all_rows: list[dict[str, Any]] = []
         self._rows: list[dict[str, Any]] = []
         self._price_labels: list[tuple[str, QLabel]] = []
@@ -149,6 +163,57 @@ class InventoryPage(QWidget):
         bottom_row.addWidget(self._size_sel)
         root.addLayout(bottom_row)
 
+        # ducat efficiency filter (0.3.8) — only on «Прайм хлам»:
+        # show items whose ducats-per-platinum ratio is >= threshold (default 10 = community benchmark).
+        self._ratio_bar = QWidget()
+        self._ratio_bar.setObjectName("page")
+        rb = QHBoxLayout(self._ratio_bar)
+        rb.setContentsMargins(0, 0, 0, 0)
+        rb.setSpacing(8)
+        rlab = QLabel("Дукаты за платину:")
+        rlab.setObjectName("field")
+        rlab.setToolTip(
+            "Выгода: сколько дукатов ты получаешь за 1 платину, которую мог бы выручить продажей.\n"
+            "Всё, что ниже порога, выгоднее продать за платину."
+        )
+        rb.addWidget(rlab)
+        self._ratio_slider = QSlider(Qt.Orientation.Horizontal)
+        self._ratio_slider.setRange(0, 100)
+        self._ratio_slider.setValue(self._ratio_pos(self._min_ratio))
+        self._ratio_slider.setFixedWidth(240)
+        self._ratio_slider.setToolTip(
+            "Порог выгодности: дукатов за 1 платину (1..100). Шкала логарифмическая — около 10 "
+            "шаг точнее; точное значение можно ввести в поле справа. Ориентир сообщества — 10."
+        )
+        rb.addWidget(self._ratio_slider)
+        ge = QLabel("≥")
+        ge.setObjectName("field")
+        rb.addWidget(ge)
+        self._ratio_spin = QSpinBox()
+        self._ratio_spin.setRange(1, 100)
+        self._ratio_spin.setValue(self._min_ratio)
+        self._ratio_spin.setFixedWidth(62)
+        self._ratio_spin.setToolTip("Точное значение порога: 1..100 дукатов за 1 платину.")
+        rb.addWidget(self._ratio_spin)
+        unit = QLabel("дук./пл.")
+        unit.setObjectName("field")
+        rb.addWidget(unit)
+        self._ratio_default_btn = QPushButton("ориентир сообщества: 10")
+        self._ratio_default_btn.setObjectName("chip")
+        self._ratio_default_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ratio_default_btn.setToolTip(
+            "10 дукатов за 1 платину — ориентир сообщества: WFinfo (10:1), "
+            "WarframeRelics Ducat Calculator (default 10), iGuideSmart (≥10 — в дукаты).\n"
+            "Нажми, чтобы вернуть порог 10."
+        )
+        self._ratio_default_btn.clicked.connect(lambda: self._apply_ratio(10))
+        rb.addWidget(self._ratio_default_btn)
+        rb.addStretch(1)
+        root.addWidget(self._ratio_bar)
+        self._ratio_bar.setVisible(self._tab == "prime")
+        self._ratio_slider.valueChanged.connect(self._on_ratio_slider)
+        self._ratio_spin.valueChanged.connect(self._on_ratio_spin)
+
         # list ---------------------------------------------------------------
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
@@ -237,6 +302,18 @@ class InventoryPage(QWidget):
         if key == self._tab:
             return
         self._tab = key
+        try:
+            self._ratio_bar.setVisible(key == "prime")
+        except Exception:
+            pass
+        if key != "prime" and self._sort == "ratio":
+            self._sort = "count"
+            try:
+                self._sort_box.blockSignals(True)
+                self._sort_box.setCurrentIndex(0)
+                self._sort_box.blockSignals(False)
+            except Exception:
+                pass
         for k, b in self._tab_buttons.items():
             b.setProperty("active", k == key)
             b.style().unpolish(b)
@@ -256,6 +333,70 @@ class InventoryPage(QWidget):
     def _on_sort(self, _idx: int) -> None:
         self._sort = str(self._sort_box.currentData() or "count")
         self._rebuild()
+
+    # ------------------------------------------------------------------ ducat threshold
+    @staticmethod
+    def _ratio_pos(value: int) -> int:
+        """value (1..100) -> slider position (0..100), logarithmic (finer around 10)."""
+        try:
+            v = max(1, min(100, int(value)))
+        except Exception:
+            v = 10
+        if v <= 1:
+            return 0
+        if v >= 100:
+            return 100
+        return int(round(100.0 * math.log(v) / math.log(100.0)))
+
+    @staticmethod
+    def _ratio_value(pos: int) -> int:
+        """slider position (0..100) -> value (1..100): 0->1, 50->10, 100->100."""
+        try:
+            p = max(0, min(100, int(pos)))
+        except Exception:
+            p = 50
+        return max(1, min(100, int(round(100.0 ** (p / 100.0)))))
+
+    def _on_ratio_slider(self, value: int) -> None:
+        self._apply_ratio(self._ratio_value(int(value)), from_slider=True)
+
+    def _on_ratio_spin(self, value: int) -> None:
+        self._apply_ratio(int(value), from_spin=True)
+
+    def _apply_ratio(self, value: int, *, from_slider: bool = False, from_spin: bool = False) -> None:
+        value = max(1, min(100, int(value)))
+        if value == self._min_ratio:
+            return
+        self._min_ratio = value
+        if not from_slider:
+            try:
+                self._ratio_slider.blockSignals(True)
+                self._ratio_slider.setValue(self._ratio_pos(value))
+                self._ratio_slider.blockSignals(False)
+            except Exception:
+                pass
+        if not from_spin:
+            try:
+                self._ratio_spin.blockSignals(True)
+                self._ratio_spin.setValue(value)
+                self._ratio_spin.blockSignals(False)
+            except Exception:
+                pass
+        self._save_ratio(value)
+        if self.isVisible():
+            self._ratio_timer.start()  # debounce: don't rebuild on every slider step
+        else:
+            self._rebuild()
+
+    def _save_ratio(self, value: int) -> None:
+        try:
+            fn = getattr(self._controller, "set_ducat_min_ratio", None)
+            if callable(fn):
+                fn(value)
+            elif getattr(self._controller, "config", None) is not None:
+                self._controller.config.ducat_min_ratio = value
+        except Exception:
+            pass
 
     def _price(self, item_id: Optional[str]) -> Optional[int]:
         if not item_id:
@@ -284,19 +425,112 @@ class InventoryPage(QWidget):
             return None
         return int(q.platinum)
 
+    @staticmethod
+    def _quote_unit(q: Any) -> Optional[float]:
+        """Platinum per single item (unit_price, or platinum / per_trade)."""
+        if q is None:
+            return None
+        try:
+            up = getattr(q, "unit_price", None)
+            if up is not None and float(up) > 0:
+                return float(up)
+            plat = getattr(q, "platinum", None)
+            if plat is None:
+                return None
+            per = int(getattr(q, "per_trade", 0) or 0) or 1
+            return float(plat) / per
+        except Exception:
+            return None
+
+    def _unit_price(self, item_id: Optional[str]) -> Optional[float]:
+        if not item_id:
+            return None
+        try:
+            q = self._controller.market.cached_quote(item_id)
+        except Exception:
+            q = None
+        return self._quote_unit(q)
+
+    def _peek_unit(self, item_id: Optional[str]) -> Optional[float]:
+        if not item_id:
+            return None
+        market = getattr(self._controller, "market", None)
+        fn = getattr(market, "peek_quote", None)
+        if fn is None:
+            return None
+        try:
+            q = fn(item_id)
+        except Exception:
+            return None
+        return self._quote_unit(q)
+
+    def _ratio(self, row: dict[str, Any]) -> Optional[float]:
+        """Ducats per 1 platinum; None when ducats or the price are unknown."""
+        try:
+            duc = int(row.get("ducats") or 0)
+        except (TypeError, ValueError):
+            return None
+        if duc <= 0:
+            return None
+        unit = self._unit_price(row.get("id"))
+        if not unit or unit <= 0:
+            return None
+        return duc / unit
+
+    def _ratio_filter_active(self) -> bool:
+        return self._tab == "prime" and self._min_ratio >= 1
+
+    def _count_unpriced(self) -> int:
+        n = 0
+        for r in self._all_rows:
+            if int(r.get("ducats") or 0) > 0 and self._peek_unit(r.get("id")) is None:
+                n += 1
+        return n
+
     def _sorted_rows(self) -> list[dict[str, Any]]:
         rows = self._all_rows
         if self._query:
             rows = [r for r in rows if self._query in (r.get("ru_name") or "").casefold()]
         rows = list(rows)
-        if self._sort == "name":
+        unknown: list[dict[str, Any]] = []
+        self._filter_stats = None
+        if self._ratio_filter_active():
+            passing: list[dict[str, Any]] = []
+            unpriced: list[dict[str, Any]] = []
+            below = 0
+            for r in rows:
+                rv = self._ratio(r)
+                if rv is None:
+                    unpriced.append(r)
+                elif rv >= self._min_ratio:
+                    passing.append(r)
+                else:
+                    below += 1
+            rows = passing
+            unknown = unpriced
+            self._filter_stats = {
+                "threshold": self._min_ratio,
+                "passing": len(passing),
+                "unknown": len(unpriced),
+                "below": below,
+            }
+        sort = self._sort
+        if sort == "ratio" and self._tab != "prime":
+            sort = "count"
+        if sort == "name":
             rows.sort(key=lambda r: (r.get("ru_name") or ""))
-        elif self._sort == "price":
+        elif sort == "price":
             rows.sort(key=lambda r: (-(self._price(r.get("id")) or -1), -(r.get("count") or 0)))
-            # unknown prices last
             rows.sort(key=lambda r: 0 if self._price(r.get("id")) is not None else 1)
+        elif sort == "ratio":
+            rows.sort(key=lambda r: (-(self._ratio(r) or -1.0), -(r.get("count") or 0), r.get("ru_name") or ""))
+            rows.sort(key=lambda r: 0 if self._ratio(r) is not None else 1)
         else:
             rows.sort(key=lambda r: (-(r.get("count") or 0), r.get("ru_name") or ""))
+        if unknown:
+            # rows without a known price cannot be judged — keep them visible at the end
+            unknown.sort(key=lambda r: (-(r.get("count") or 0), r.get("ru_name") or ""))
+            rows = rows + unknown
         return rows
 
     # ------------------------------------------------------------------ render
@@ -310,9 +544,11 @@ class InventoryPage(QWidget):
     def _rebuild(self) -> None:
         self._clear_body()
         self._price_labels = []
+        self._ratio_labels = []
         self._icon_labels = {}
         self._sort_dirty = False
         self._rows = self._sorted_rows()
+        self._last_unpriced = (self._filter_stats or {}).get("unknown")
         limit = int(SIZE_LIMIT.get(self._size, MAX_ROWS))
         shown = self._rows[:limit]
         if self._size == "small":
@@ -331,31 +567,63 @@ class InventoryPage(QWidget):
             wrapper.setObjectName("page")
             wrapper.setLayout(grid)
             self._list_layout.addWidget(wrapper)
+        stats = self._filter_stats
         if not shown:
-            empty = QLabel("Ничего не найдено. Обнови инвентарь или измени фильтр.")
+            if self._query and stats is None:
+                msg = f"Ничего не найдено по запросу «{self._query}». Обнови инвентарь или измени поиск."
+            elif stats is not None:
+                msg = (
+                    f"При пороге ≥ {stats['threshold']} дук./пл ничего нет. "
+                    "Сдвинь ползунок ниже или обнови цены."
+                )
+            else:
+                msg = "Ничего не найдено. Обнови инвентарь или измени фильтр."
+            empty = QLabel(msg)
             empty.setObjectName("dim")
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
             empty.setMinimumHeight(120)
             self._list_layout.addWidget(empty)
         elif len(self._rows) > len(shown):
-            more = QLabel(
-                f"Показано {len(shown)} из {len(self._rows)} — уточни поиск или увеличь размер блоков, "
-                "чтобы увидеть остальные."
-            )
+            if stats is not None or self._query:
+                hint = "уточни поиск или сдвинь порог" if stats is not None else "уточни поиск"
+                more = QLabel(
+                    f"Показано {len(shown)} из {len(self._rows)} — {hint} или увеличь размер блоков, "
+                    "чтобы увидеть остальные."
+                )
+            else:
+                more = QLabel(
+                    f"Показано {len(shown)} из {len(self._rows)} — уточни поиск или увеличь размер блоков, "
+                    "чтобы увидеть остальные."
+                )
             more.setObjectName("muted")
             more.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self._list_layout.addWidget(more)
         self._list_layout.addStretch(1)
         total = len(self._all_rows)
         tab_title = dict(INVENTORY_TABS)[self._tab]
-        if len(self._rows) > len(shown):
+        if stats is not None:
+            bits = [f"≥ {stats['threshold']} дук./пл — {stats['passing']} из {total}"]
+            if self._query:
+                bits.append(f"поиск: «{self._query}»")
+            if stats.get("unknown"):
+                bits.append(f"без цены: {stats['unknown']}")
+            if stats.get("below"):
+                bits.append(f"скрыто порогом: {stats['below']}")
+            if len(shown) < len(self._rows):
+                bits.insert(0, f"показано {len(shown)}")
+            self._count_label.setText(" · ".join(bits) + f" · {tab_title}")
+        elif len(self._rows) > len(shown):
             self._count_label.setText(f"показано {len(shown)} из {len(self._rows)} · {tab_title}")
         elif len(self._rows) != total:
             self._count_label.setText(f"{len(self._rows)} из {total} · {tab_title}")
         else:
             self._count_label.setText(f"{total} шт. · {tab_title}")
         self._last_rebuild_ts = time.monotonic()
-        self._prefetch_prices(shown)
+        if self._ratio_filter_active():
+            # hidden rows are waiting for prices too — prefetch the whole tab, not just `shown`
+            self._prefetch_prices(self._all_rows)
+        else:
+            self._prefetch_prices(shown)
         try:
             self._list_layout.activate()
             self._scroll.widget().updateGeometry()
@@ -451,6 +719,14 @@ class InventoryPage(QWidget):
         duc = row.get("ducats")
         if duc:
             lay.addWidget(self._make_ducats_widget(int(duc)))
+            unit = self._unit_price(row.get("id"))
+            rv = (int(duc) / unit) if (unit and unit > 0) else None
+            rl = QLabel("")
+            rl.setFixedWidth(52)
+            rl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self._ratio_labels.append((str(row.get("id") or ""), rl, int(duc)))
+            self._paint_ratio(rl, rv, duc=int(duc), unit=unit)
+            lay.addWidget(rl)
 
         pw = self._make_price_widget(row)
         pw.setFixedWidth(64)
@@ -488,6 +764,12 @@ class InventoryPage(QWidget):
         duc = row.get("ducats")
         if duc:
             meta_row.addWidget(self._make_ducats_widget(int(duc), card=True))
+            unit = self._unit_price(row.get("id"))
+            rv = (int(duc) / unit) if (unit and unit > 0) else None
+            rl = QLabel("")
+            self._ratio_labels.append((str(row.get("id") or ""), rl, int(duc)))
+            self._paint_ratio(rl, rv, duc=int(duc), unit=unit)
+            meta_row.addWidget(rl)
         meta_row.addStretch(1)
         texts.addLayout(meta_row)
         texts.addStretch(1)
@@ -496,6 +778,48 @@ class InventoryPage(QWidget):
         lay.addLayout(top)
         card.setToolTip(row.get("ru_name") or "")
         return card
+
+    @staticmethod
+    def _fmt_num(value: float, digits: int = 1) -> str:
+        return f"{value:.{digits}f}".replace(".", ",")
+
+    @classmethod
+    def _ratio_text(cls, rv: Optional[float]) -> str:
+        if rv is None:
+            return "—"
+        txt = cls._fmt_num(rv, 1)
+        if txt.endswith(",0"):
+            txt = txt[:-2]
+        return "×" + txt
+
+    def _paint_ratio(
+        self,
+        label: QLabel,
+        rv: Optional[float],
+        *,
+        duc: int = 0,
+        unit: Optional[float] = None,
+    ) -> None:
+        """Colour-coded ducats-per-platinum badge («×7,5»); green = passes the threshold."""
+        label.setText(self._ratio_text(rv))
+        if rv is None:
+            label.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-weight: 600;")
+            label.setToolTip("Цена ещё не загружена — выгода неизвестна")
+            return
+        if rv >= self._min_ratio:
+            color = theme.GREEN
+        elif rv >= 10:
+            color = theme.GOLD_BRIGHT
+        else:
+            color = theme.TEXT_DIM
+        label.setStyleSheet(f"color: {color}; font-weight: 600;")
+        extra = ""
+        if duc and unit and unit > 0:
+            u = f"{unit:g}".replace(".", ",")
+            extra = f" ({duc} дук. / {u} плат)"
+        label.setToolTip(
+            f"Выгода: {self._fmt_num(rv)} дук. за 1 плат.{extra} · порог {self._min_ratio} дук./пл"
+        )
 
     @staticmethod
     def _paint_price(label: QLabel, platinum: Optional[int], *, card: bool = False) -> None:
@@ -559,9 +883,22 @@ class InventoryPage(QWidget):
             if label.text() != want:
                 self._paint_price(label, p, card=(self._size != "small"))
                 changed = True
-        if changed and self._sort == "price":
+        for item_id, label, duc in self._ratio_labels:
+            unit = self._peek_unit(item_id)
+            rv = (duc / unit) if (duc and unit and unit > 0) else None
+            if label.text() != self._ratio_text(rv):
+                self._paint_ratio(label, rv, duc=duc, unit=unit)
+                changed = True
+        filter_active = self._ratio_filter_active()
+        if filter_active:
+            # hidden rows wait for their price too — watch the unpriced count and re-filter
+            unpriced = self._count_unpriced()
+            if unpriced != self._last_unpriced:
+                self._last_unpriced = unpriced
+                self._sort_dirty = True
+        if changed and (self._sort == "price" or filter_active):
             self._sort_dirty = True
-        if self._sort == "price" and self._sort_dirty:
+        if self._sort_dirty and (self._sort == "price" or filter_active):
             market = getattr(self._controller, "market", None)
             try:
                 pending = int(market._queue.qsize())

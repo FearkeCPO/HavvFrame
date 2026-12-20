@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -60,6 +61,7 @@ class RelicsPage(QWidget):
         self._mode = "all"
         self._era = "all"
         self._sort = "default"
+        self._query = ""
         self._relics: list[dict[str, Any]] = []
         self._stale = True
         self._sort_dirty = False
@@ -123,6 +125,21 @@ class RelicsPage(QWidget):
         line.setFixedHeight(1)
         line.setStyleSheet(f"background: {theme.BORDER_SOFT}; border: none;")
         root.addWidget(line)
+
+        # search (0.3.8): relic name / era / reward name ----------------------
+        search_row = QHBoxLayout()
+        search_row.setSpacing(8)
+        self._search = QLineEdit()
+        self._search.setObjectName("search")
+        self._search.setPlaceholderText("Поиск реликвии или награды: Axi A1 · Акси · Бёрстон…")
+        self._search.setClearButtonEnabled(True)
+        self._search.setToolTip(
+            "Ищи по названию реликвии (например, Axi A1), эре (Акси) или награде (Бёрстон) — "
+            "найденные реликвии показывают свой состав."
+        )
+        self._search.textChanged.connect(self._on_search)
+        search_row.addWidget(self._search, 1)
+        root.addLayout(search_row)
 
         # era chips ----------------------------------------------------------
         era_row = QHBoxLayout()
@@ -226,6 +243,35 @@ class RelicsPage(QWidget):
         self._sort = str(self._sort_box.currentData() or "default")
         self._rebuild()
 
+    def _on_search(self, text: str) -> None:
+        self._query = (text or "").strip().casefold()
+        self._rebuild()
+
+    def _matches(self, r: dict[str, Any], tokens: list[str]) -> bool:
+        hay = " ".join(
+            [
+                str(r.get("base_name") or ""),
+                str(r.get("era") or ""),
+                str(ERA_RU.get(r.get("era") or "", "")),
+                str(r.get("code") or ""),
+            ]
+            + [str(rw.get("ru_name") or "") for rw in (r.get("rewards") or [])]
+        ).casefold().replace("ё", "е")
+        return all(tok in hay for tok in tokens)
+
+    def _reward_line(self, r: dict[str, Any]) -> str:
+        """Короткий состав реликвии: «Золото: … · Серебро: … · Бронза: …» (0.3.8 search)."""
+        groups: dict[str, list[str]] = {}
+        for rw in r.get("rewards") or []:
+            key = str(rw.get("rarity") or "")
+            groups.setdefault(key, []).append(str(rw.get("ru_name") or "—"))
+        parts: list[str] = []
+        for key in ("Rare", "Uncommon", "Common"):
+            names = groups.get(key) or []
+            if names:
+                parts.append(f"{RARITY_RU.get(key, key)}: {', '.join(names)}")
+        return " · ".join(parts)
+
     def _on_size(self, key: str) -> None:
         self._size = normalize_size(key)
         try:
@@ -326,19 +372,25 @@ class RelicsPage(QWidget):
             rows = [r for r in rows if int(r.get("owned") or 0) > 0]
         if self._era != "all":
             rows = [r for r in rows if r.get("era") == self._era]
+        if self._query:
+            tokens = [tok for tok in self._query.replace("ё", "е").split() if tok]
+            rows = [r for r in rows if self._matches(r, tokens)]
         return list(rows)
 
     def _sorted(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         era_idx = {e: i for i, e in enumerate(ERA_ORDER)}
         if self._sort == "default":
             rows.sort(key=lambda r: (-int(r.get("owned") or 0), era_idx.get(r.get("era"), 99), r.get("code") or ""))
-            return rows
+        else:
+            def key(r: dict[str, Any]) -> tuple[int, float]:
+                val = self._price_of(r).get(self._sort)
+                return (0 if val is not None else 1, -(val or 0.0))
 
-        def key(r: dict[str, Any]) -> tuple[int, float]:
-            val = self._price_of(r).get(self._sort)
-            return (0 if val is not None else 1, -(val or 0.0))
-
-        rows.sort(key=key)
+            rows.sort(key=key)
+        if self._query:
+            # exact relic name ("Axi A1") first, then the rest
+            exact = self._query
+            rows.sort(key=lambda r: 0 if (r.get("base_name") or "").casefold() == exact else 1)
         return rows
 
     # ------------------------------------------------------------------ render
@@ -382,22 +434,40 @@ class RelicsPage(QWidget):
             wrapper.setLayout(grid)
             self._list_layout.addWidget(wrapper)
         if not shown:
-            empty = QLabel("Здесь пусто. Загрузи инвентарь (кэш AlecaFrame) или выбери другую эру.")
+            if self._query:
+                msg = (
+                    f"Ничего не найдено по запросу «{self._query}». "
+                    "Попробуй «Axi A1», «Акси» или название награды (например, «Бёрстон»)."
+                )
+            else:
+                msg = "Здесь пусто. Загрузи инвентарь (кэш AlecaFrame) или выбери другую эру."
+            empty = QLabel(msg)
             empty.setObjectName("dim")
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
             empty.setMinimumHeight(120)
             self._list_layout.addWidget(empty)
         elif len(rows) > len(shown):
-            more = QLabel(
-                f"Показано {len(shown)} из {len(rows)} — выбери эру, включи сортировку по цене "
-                "или увеличь размер блоков."
-            )
+            if self._query:
+                more_text = (
+                    f"Показано {len(shown)} из {len(rows)} — уточни поиск или увеличь размер блоков."
+                )
+            else:
+                more_text = (
+                    f"Показано {len(shown)} из {len(rows)} — выбери эру, включи сортировку по цене "
+                    "или увеличь размер блоков."
+                )
+            more = QLabel(more_text)
             more.setObjectName("muted")
             more.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self._list_layout.addWidget(more)
         self._list_layout.addStretch(1)
         total = len(self._relics)
-        if len(rows) > len(shown):
+        if self._query:
+            if len(rows) > len(shown):
+                self._count_label.setText(f"показано {len(shown)} из {len(rows)} · поиск")
+            else:
+                self._count_label.setText(f"найдено {len(rows)} · всего в игре {total}")
+        elif len(rows) > len(shown):
             self._count_label.setText(f"показано {len(shown)} из {len(rows)}")
         else:
             self._count_label.setText(f"{len(rows)} шт. · всего в игре {total}")
@@ -406,7 +476,7 @@ class RelicsPage(QWidget):
         # «Мои реликвии» (few rows) or a price-based sort.  Opening the page on
         # «Все реликвии» must not flood the shared 3 req/s market queue with 300
         # reward items (that starved the icon downloads and price prefetch).
-        if self.isVisible() and (self._mode == "mine" or self._sort != "default"):
+        if self.isVisible() and (self._mode == "mine" or self._sort != "default" or self._query):
             self._prefetch_prices(rows)
         try:
             self._list_layout.activate()
@@ -428,7 +498,17 @@ class RelicsPage(QWidget):
         name = QLabel(r.get("base_name") or "—")
         name.setMinimumWidth(120)
         name.setStyleSheet(f"color: {theme.TEXT}; font-weight: 600;")
-        lay.addWidget(name)
+        if self._query:
+            nv = QVBoxLayout()
+            nv.setSpacing(1)
+            nv.addWidget(name)
+            rw_lbl = QLabel(self._reward_line(r))
+            rw_lbl.setWordWrap(True)
+            rw_lbl.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11px;")
+            nv.addWidget(rw_lbl)
+            lay.addLayout(nv, 1)
+        else:
+            lay.addWidget(name)
 
         era = QLabel(ERA_RU.get(r.get("era") or "", r.get("era") or ""))
         era.setFixedWidth(64)
@@ -438,6 +518,8 @@ class RelicsPage(QWidget):
         if r.get("vaulted"):
             v = QLabel("хранилище")
             v.setObjectName("badge")
+            v.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            v.setMaximumHeight(22)
             lay.addWidget(v)
 
         owned = int(r.get("owned") or 0)
@@ -446,7 +528,8 @@ class RelicsPage(QWidget):
         own.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         own.setStyleSheet(f"color: {theme.GOLD if owned else theme.TEXT_MUTED}; font-weight: 600;")
         lay.addWidget(own)
-        lay.addStretch(1)
+        if not self._query:
+            lay.addStretch(1)
 
         badges = PriceBadges()
         base = r.get("base_name") or ""
@@ -492,6 +575,11 @@ class RelicsPage(QWidget):
         row.addWidget(badges)
         row.addStretch(1)
         lay.addLayout(row)
+        if self._query:
+            rw_lbl = QLabel(self._reward_line(r))
+            rw_lbl.setWordWrap(True)
+            rw_lbl.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: {12 if big else 11}px;")
+            lay.addWidget(rw_lbl)
         card.setToolTip(self._tooltip(r))
         return card
 

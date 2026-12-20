@@ -424,3 +424,18 @@ def test_status_version_and_defaults(make_app):
     assert st["hud_offset"] == {"x": 0, "y": 0}
     assert st["game_dir_configured"] is False
     assert "ee_log" in st and "aleca" in st
+
+
+# --------------------------------------------------------------------------- 0.3.8: ducat threshold
+def test_set_ducat_min_ratio_persists_and_clamps(make_app, temp_data_dir):
+    app = make_app()
+    assert app.config.ducat_min_ratio == 10
+    app.set_ducat_min_ratio(11)
+    assert app.config.ducat_min_ratio == 11
+    assert load_config().ducat_min_ratio == 11  # written to config.json
+    app.set_ducat_min_ratio(1000)
+    assert app.config.ducat_min_ratio == 100
+    app.set_ducat_min_ratio(0)
+    assert app.config.ducat_min_ratio == 1
+    app.set_ducat_min_ratio("бред")
+    assert app.config.ducat_min_ratio == 10

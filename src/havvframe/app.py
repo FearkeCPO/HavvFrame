@@ -1059,6 +1059,18 @@ class HavvFrameApp(QObject):
         self.config.item_view_size = value
         self._persist_config()
 
+    def set_ducat_min_ratio(self, value: int) -> None:
+        """Persist the «Прайм хлам» ducats-per-platinum threshold (1..100; 10 = community default)."""
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            n = 10
+        n = max(1, min(100, n))
+        if getattr(self.config, "ducat_min_ratio", 10) == n:
+            return
+        self.config.ducat_min_ratio = n
+        self._persist_config()
+
     def set_crossplay(self, enabled: bool) -> None:
         enabled = bool(enabled)
         if self.config.crossplay == enabled:

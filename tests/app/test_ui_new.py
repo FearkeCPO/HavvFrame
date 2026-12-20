@@ -235,3 +235,199 @@ def test_currency_icons_available(qapp):
     for name in ("platinum", "credits", "ducats", "endo"):
         pm = currency_pixmap(name, 28)
         assert pm is not None and not pm.isNull(), name
+
+
+# --------------------------------------------------------------------------- 0.3.8: ducat ratio + relic search
+class _Q:
+    def __init__(self, platinum, per_trade=1):
+        self.platinum = platinum
+        self.per_trade = per_trade
+        self.unit_price = (platinum / per_trade) if platinum is not None else None
+        self.stale = False
+
+
+class _M:
+    def __init__(self, quotes):
+        self.quotes = quotes
+
+    def cached_quote(self, item_id):
+        return self.quotes.get(item_id)
+
+    def peek_quote(self, item_id):
+        return self.quotes.get(item_id)
+
+    def prefetch(self, items):
+        pass
+
+    def warm_cache_from_store(self):
+        pass
+
+
+def _ratio_rows():
+    return [
+        {"id": "a", "ru_name": "Предмет A", "count": 1, "ducats": 15, "slug": "a"},
+        {"id": "b", "ru_name": "Предмет B", "count": 2, "ducats": 45, "slug": "b"},
+        {"id": "c", "ru_name": "Предмет C", "count": 1, "ducats": 100, "slug": "c"},
+        {"id": "d", "ru_name": "Предмет D", "count": 1, "ducats": 25, "slug": "d"},  # price unknown
+    ]
+
+
+def test_ratio_slider_mapping_and_badge_text(qapp):
+    from havvframe.ui.pages_inventory import InventoryPage
+
+    assert InventoryPage._ratio_value(0) == 1
+    assert InventoryPage._ratio_value(50) == 10
+    assert InventoryPage._ratio_value(100) == 100
+    assert InventoryPage._ratio_pos(1) == 0 and InventoryPage._ratio_pos(10) == 50
+    assert InventoryPage._ratio_pos(100) == 100
+    # near 10 the scale is finer: 9 -> 48, 11 -> 52
+    assert InventoryPage._ratio_value(48) == 9 and InventoryPage._ratio_value(52) == 11
+    assert InventoryPage._ratio_text(7.5) == "×7,5"
+    assert InventoryPage._ratio_text(15.0) == "×15"
+    assert InventoryPage._ratio_text(100.0) == "×100"
+    assert InventoryPage._ratio_text(None) == "—"
+
+
+def test_inventory_ducat_ratio_filter_and_threshold(new_window):
+    w = new_window
+    page = w._inventory_page
+    page._controller.market = _M({"a": _Q(2), "b": _Q(4), "c": _Q(2)})
+    page._all_rows = _ratio_rows()
+    page._query = ""
+    page._tab = "prime"
+    assert page._min_ratio == 10  # community benchmark by default
+
+    page._rebuild()
+    names = [r["ru_name"] for r in page._rows]
+    assert names == ["Предмет B", "Предмет C", "Предмет D"]  # 7.5 hidden; unknown price kept last
+    assert page._filter_stats == {"threshold": 10, "passing": 2, "unknown": 1, "below": 1}
+    assert "≥ 10 дук./пл" in page._count_label.text()
+    assert "без цены: 1" in page._count_label.text()
+    assert "скрыто порогом: 1" in page._count_label.text()
+    green = [lab.text() for _, lab, _ in page._ratio_labels]
+    assert green == ["×11,2", "×50", "—"]
+
+    # spinbox path → 7 → «Предмет A» (×7,5) joins
+    page._ratio_spin.setValue(7)
+    assert page._min_ratio == 7
+    assert page._ratio_slider.value() == page._ratio_pos(7)
+    assert w._controller.config.ducat_min_ratio == 7
+    page._rebuild()
+    assert "Предмет A" in [r["ru_name"] for r in page._rows]
+
+    # slider path → 11 → A (7.5) fails, B (11.25) and C (100) pass
+    page._ratio_slider.setValue(page._ratio_pos(11))
+    assert page._min_ratio == 11
+    assert page._ratio_spin.value() == 11
+    page._rebuild()
+    assert [r["ru_name"] for r in page._rows] == ["Предмет B", "Предмет C", "Предмет D"]
+    # 12 → B (11.25) fails too, C (100) stays
+    page._apply_ratio(12)
+    page._rebuild()
+    assert [r["ru_name"] for r in page._rows] == ["Предмет C", "Предмет D"]
+
+    # 100: only the unpriced row remains; the count explains the empty result
+    page._apply_ratio(100)
+    page._rebuild()
+    assert page._min_ratio == 100
+    assert [r["ru_name"] for r in page._rows] == ["Предмет D"]
+    assert "≥ 100 дук./пл — 0 из 4" in page._count_label.text()
+
+    # 1: everything priced passes
+    page._apply_ratio(1)
+    page._rebuild()
+    # default sort is by count: B (2 шт.) first, then by name
+    assert [r["ru_name"] for r in page._rows] == ["Предмет B", "Предмет A", "Предмет C", "Предмет D"]
+
+    # sort by ratio (desc; unknown last)
+    page._sort = "ratio"
+    page._rebuild()
+    assert [r["ru_name"] for r in page._rows] == ["Предмет C", "Предмет B", "Предмет A", "Предмет D"]
+    # ...and restore
+    page._sort = "count"
+    page._apply_ratio(10)
+    page._rebuild()
+
+
+def test_inventory_ratio_filter_off_on_other_tabs(new_window):
+    w = new_window
+    page = w._inventory_page
+    page._controller.market = _M({"a": _Q(2), "b": _Q(4), "c": _Q(1)})
+    assert page._ratio_bar.isHidden() is False  # prime tab at start
+    page.set_tab("mods")  # reload() has no db here -> rows are empty, that's fine
+    assert page._ratio_bar.isHidden() is True
+    page._all_rows = _ratio_rows()
+    page._rebuild()
+    assert page._filter_stats is None
+    assert len(page._rows) == 4
+    page.set_tab("prime")
+    assert page._ratio_bar.isHidden() is False
+    assert page._filter_stats is not None
+
+
+def test_relics_search_by_name_era_and_reward(new_window):
+    w = new_window
+    page = w._relics_page
+    page._relics = [
+        {
+            "base_name": "Axi A1", "era": "Axi", "code": "A1", "owned": 0, "vaulted": True,
+            "rewards": [
+                {"rarity": "Rare", "ru_name": "Никана Прайм (Чертеж)"},
+                {"rarity": "Uncommon", "ru_name": "Акстилетто Прайм: Ствол"},
+                {"rarity": "Common", "ru_name": "Брэйтон Прайм: Приклад"},
+            ],
+        },
+        {
+            "base_name": "Axi A10", "era": "Axi", "code": "A10", "owned": 1, "vaulted": False,
+            "rewards": [{"rarity": "Rare", "ru_name": "Аксомати Прайм: Связь"}],
+        },
+        {
+            "base_name": "Meso B1", "era": "Meso", "code": "B1", "owned": 0, "vaulted": False,
+            "rewards": [{"rarity": "Rare", "ru_name": "Кува Прайм: Чертеж"}],
+        },
+    ]
+    line = page._reward_line(page._relics[0])
+    assert "Золото: Никана Прайм (Чертеж)" in line
+    assert "Серебро: Акстилетто Прайм: Ствол" in line
+    assert "Бронза: Брэйтон Прайм: Приклад" in line
+
+    page._search.setText("axi a1")
+    assert page._query == "axi a1"
+    got = [r["base_name"] for r in page._filtered()]
+    assert got[0] == "Axi A1" and "Axi A10" in got and "Meso B1" not in got
+    assert "найдено 2" in page._count_label.text()
+
+    page._search.setText("акси")
+    assert sorted(r["base_name"] for r in page._filtered()) == ["Axi A1", "Axi A10"]
+
+    page._search.setText("никана")
+    assert [r["base_name"] for r in page._filtered()] == ["Axi A1"]
+    page._search.setText("брэйтон")
+    assert [r["base_name"] for r in page._filtered()] == ["Axi A1"]
+
+    page._search.setText("нетакого")
+    page._rebuild()
+    assert page._filtered() == []
+    assert "найдено 0" in page._count_label.text()
+
+    page._search.setText("")
+    assert len(page._filtered()) == 3
+    assert "шт. · всего в игре 3" in page._count_label.text()
+
+
+def test_relics_search_respects_era_and_mode(new_window):
+    w = new_window
+    page = w._relics_page
+    page._relics = [
+        {"base_name": "Axi A1", "era": "Axi", "code": "A1", "owned": 0, "rewards": []},
+        {"base_name": "Meso B1", "era": "Meso", "code": "B1", "owned": 0, "rewards": []},
+    ]
+    page._search.setText("a1")
+    assert [r["base_name"] for r in page._filtered()] == ["Axi A1"]
+    page.set_era("Meso")
+    assert page._filtered() == []
+    page.set_era("all")
+    page.set_mode("mine")
+    assert page._filtered() == []
+    page.set_mode("all")
+    page._search.setText("")

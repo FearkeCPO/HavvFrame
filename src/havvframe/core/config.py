@@ -42,6 +42,8 @@ class AppConfig:
     hud_offset_y: int = 0
     #: User UI item block size: small (list) | medium (2 columns) | large (3 columns).
     item_view_size: str = "small"
+    #: 0.3.8 «Прайм хлам»: min ducats-per-platinum ratio (1..100; 10 = community benchmark).
+    ducat_min_ratio: int = 10
 
 
 def _coerce_bool(value: Any, default: bool) -> bool:
