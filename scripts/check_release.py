@@ -66,7 +66,8 @@ ALLOWED_USER_NAMES = {"Alice", "Public", "Default", "<user>", "user", "username"
 #: Public copyright contacts in the bundled OFL font licences — licence text, not user PII.
 #: (собираем без литерального «@», чтобы этот файл не флажил сам себя в PII-скане)
 _AT = chr(64)
-ALLOWED_EMAILS = {"oleg" + _AT + "pospelov.com", "lemonad" + _AT + "jovanny.ru"}
+ALLOWED_EMAILS = {"oleg" + _AT + "pospelov.com", "lemonad" + _AT + "jovanny.ru",
+                  "denis.masharov" + _AT + "gmail.com"}  # OFL-Forum
 #: Synthetic / documented drive paths allowed in tests/docs. Everything else is a warning.
 #: Written with forward slashes then normalised, so this audit file does not flag itself.
 ALLOWED_DRIVE_PREFIXES = tuple(p.replace("/", "\\") for p in (
