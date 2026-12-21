@@ -1712,8 +1712,10 @@ Releases) отложена — публичного URL репозитория �
 - **Доки:** `docs/DESIGN.md` переписан под Warframe UI (токены/типографика/компоненты/раскладка/
   «что убрано из 0.7.x»/0.8.1); README (галерея + возможности), CHANGELOG, THIRD_PARTY (шрифты),
   PUBLISHING, architecture, `scripts/check_release.py` (комментарий про шрифты) — 0.8.0.
-- **Сборка/артефакты 0.8.0** (`HavvFrame-0.8.0-setup.exe`, `HavvFrame-0.8.0-portable.zip`,
-  `SHA256SUMS.txt`) — после docs-этапа, делает lead.
+- **Артефакты 0.8.0**: `HavvFrame-0.8.0-portable.zip` (168,47 МБ, SHA-256 `7d54d2c8786c460f6f7b23afb432bdf25ff9f9531a4cbf2a1252a261db7b303e`);
+  `HavvFrame-0.8.0-setup.exe` (122,44 МБ, SHA-256 `b732b09dddd5f4ed31d412adc0b3a2d922a039182b739ddbc69d024bb8ca1225`);
+  `dist/SHA256SUMS.txt`; stage-аудит `check_release.py --scan-dir build/release_stage/HavvFrame` — OK;
+  `release.ps1 -Version 0.8.0` — успешно; 0.7.1-ассеты → `research/archive/0.7.1/`; тег `v0.8.0`.
 
 ### Must-fix UX-раунда 2
 
