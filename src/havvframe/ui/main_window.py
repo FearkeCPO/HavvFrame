@@ -30,6 +30,7 @@ from .pages_inventory import InventoryPage
 from .pages_market import MarketPage
 from .pages_misc import AboutPage, ProfilePopup, SettingsPage
 from .pages_relics import RelicsPage
+from .pages_report import ReportPage
 from .theme import QSS, fmt_compact
 from .widgets import UserChip
 
@@ -85,10 +86,12 @@ class MainWindow(QWidget):
         self._settings_page = SettingsPage(controller, self)
         self._about_page = AboutPage(controller, self)
         self._market_page = MarketPage(controller, self)
+        self._report_page = ReportPage(controller, self)
         self._pages: dict[str, QWidget] = {
             "inventory": self._inventory_page,
             "relics": self._relics_page,
             "market": self._market_page,
+            "report": self._report_page,
             "settings": self._settings_page,
             "about": self._about_page,
         }
@@ -187,6 +190,7 @@ class MainWindow(QWidget):
         self._nav_kinds = {
             "inventory": "inventory",
             "relics": "relics",
+            "report": "report",
             "settings": "settings",
             "about": "about",
         }
@@ -219,6 +223,8 @@ class MainWindow(QWidget):
         self._market_card = MarketNavCard()
         self._market_card.clicked.connect(lambda: self.show_page("market"))
         lay.addWidget(self._market_card)
+        # 0.6.6: «Отчётность» — платиновые показатели (день / неделя / месяц).
+        lay.addWidget(_nav_button("report", "Отчётность"))
         lay.addSpacing(6)
 
         sec = QLabel("КОЛЛЕКЦИЯ")
@@ -342,7 +348,7 @@ class MainWindow(QWidget):
                     widget.reload()
                 except Exception:
                     pass
-        elif key == "market":
+        elif key in ("market", "report"):
             on_show = getattr(widget, "on_show", None)
             if callable(on_show):
                 try:

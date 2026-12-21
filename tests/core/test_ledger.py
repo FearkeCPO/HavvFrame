@@ -299,3 +299,44 @@ def test_ledger_plat_tx(tmp_path, catalog_path):
         assert tx[0]["qty"] == 2 and tx[0]["unit_price"] == 7
     finally:
         db.close()
+
+
+def test_platinum_report_buckets(tmp_path, catalog_path):
+    """0.6.6: platinum_report — сегодня / неделя / месяц / по дням / последние."""
+    import time as _time
+
+    db = _make_db(tmp_path, catalog_path)
+    try:
+        led = InventoryLedger(db)
+        # 2026-12-23 — среда; неделя с понедельника 21.12, месяц с 01.12
+        now = _time.mktime((2026, 12, 23, 15, 0, 0, 0, 0, -1))
+        led.add_plat(14, "prime_junk", "X", 2, 7, ts=now - 3600)           # сегодня
+        led.add_plat(30, "trade", "Y", 1, 30, ts=now - 1800)              # сегодня
+        led.add_plat(-20, "purchase", "Z", 1, 20, ts=now - 600)           # сегодня (расход)
+        led.add_plat(40, "trade", "W", 1, 40, ts=now - 2 * 86400)         # пн этой недели
+        led.add_plat(10, "prime_junk", "V", 1, 10, ts=now - 10 * 86400)   # этот месяц (13.12)
+        led.add_plat(99, "trade", "U", 1, 99, ts=now - 40 * 86400)        # прошлый месяц
+        rep = led.platinum_report(now=now, days=14)
+        assert rep["has_data"] is True
+        t = rep["today"]
+        assert (t["earned"], t["spent"], t["net"], t["count"]) == (44, 20, 24, 3)
+        assert t["categories"] == {"prime_junk": 14, "trade": 30}
+        w = rep["week"]
+        assert (w["earned"], w["spent"], w["count"]) == (84, 20, 4)
+        m = rep["month"]
+        assert (m["earned"], m["spent"], m["count"]) == (94, 20, 5)
+        assert rep["all_time"]["earned"] == 193
+        # по дням: 14 точек, последняя — сегодня
+        assert len(rep["series"]) == 14
+        assert rep["series"][-1]["day"] == "23.12" and rep["series"][-1]["earned"] == 44
+        assert rep["series"][-3]["day"] == "21.12" and rep["series"][-3]["earned"] == 40
+        # последние — свежие первыми
+        assert rep["recent"][0]["delta"] == -20 and rep["recent"][0]["item"] == "Z"
+        # топ предметов за месяц
+        top = {x["name"]: x for x in m["top"]}
+        assert top["W"]["total"] == 40 and top["X"]["qty"] == 2 and top["X"]["count"] == 1
+        # пустой отчёт
+        empty = InventoryLedger(_make_db(tmp_path / "e", catalog_path)).platinum_report(now=now)
+        assert empty["has_data"] is False and empty["today"]["earned"] == 0
+    finally:
+        db.close()

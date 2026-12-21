@@ -1484,3 +1484,19 @@ WFM); на скриншоте дважды написано количество
   в state (событие sale всё равно пишется, платина — всегда).
 - Тесты: +3 → 709 passed, 1 skipped; чистый клон — 699 passed, 11 skipped. UI-тест кнопок обновлён.
 - Скриншот: ui_market_orders.png.
+
+
+## 53. v0.6.6 (2026-12-21): «Отчётность» — платиновые показатели (день / неделя / месяц)
+
+Запрос: «Во вкладке „Торговля“ добавь новый слот „Отчётность“, где будут всякие показатели
+(дневная платина, недельная, месяц)».
+- `inventory/ledger.py::platinum_report(now=None, days=14)` — агрегаты `ledger_plat`: today/week/month/
+  all_time (earned/spent/net/count/categories/top), series (14 дней), recent (20), has_data.
+  День — локальные сутки, неделя — с пн, месяц — с 1-го.
+- `ui/pages_report.py::ReportPage`: 3 карточки-периода, «По дням · 14 дней» (бары), «Топ предметов ·
+  месяц», «Последние операции», «↻ Обновить», пустые состояния.
+- `main_window`: импорт, `self._report_page`, `_pages["report"]`, `_nav_kinds["report"]`,
+  `_nav_button("report", "Отчётность")` под Market-карточкой в секции ТОРГОВЛЯ, `show_page` →
+  `on_show` для market/report. `icons.nav_icon("report")` — столбики. `app.platinum_report()`.
+- Тесты: +2 → 711 passed, 1 skipped; чистый клон — 701 passed, 11 skipped.
+- Скриншот: ui_report.png (демо-данные).

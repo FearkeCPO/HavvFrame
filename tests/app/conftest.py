@@ -223,6 +223,15 @@ class FakeController:
         self.calls.append(("manual_set_qty", str(ref), int(qty)))
         return True
 
+    def platinum_report(self) -> dict[str, Any]:
+        data = getattr(self, "platinum_report_data", None)
+        if isinstance(data, dict):
+            return data
+        zero = {"from": 0, "to": 0, "earned": 0, "spent": 0, "net": 0, "count": 0,
+                "categories": {}, "top": []}
+        return {"ts": 0, "today": dict(zero), "week": dict(zero), "month": dict(zero),
+                "all_time": dict(zero), "series": [], "recent": [], "has_data": False}
+
     def inventory_health(self) -> dict[str, Any]:
         base = {
             "mode": self.inventory_mode(),

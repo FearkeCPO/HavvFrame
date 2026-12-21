@@ -1055,6 +1055,13 @@ class HavvFrameApp(QObject):
             st["recent"] = []
         return st
 
+    def platinum_report(self) -> dict[str, Any]:
+        """0.6.6: сводка по платине для страницы «Отчётность» (день/неделя/месяц)."""
+        try:
+            return self.ledger.platinum_report()
+        except Exception:  # noqa: BLE001
+            return {}
+
     def _aleca_age_s(self) -> Optional[float]:
         try:
             p = self._aleca_file

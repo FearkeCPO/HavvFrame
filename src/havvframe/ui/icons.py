@@ -72,6 +72,11 @@ def nav_icon(kind: str, color: str = "#c9b88f", size: int = 18) -> QPixmap:
             x2 = 9 * u + 7.6 * u * math.cos(ang)
             y2 = 9 * u + 7.6 * u * math.sin(ang)
             p.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+    elif kind == "report":
+        # 0.6.6: столбики — «Отчётность».
+        for x, h in ((3.4, 4.6), (8.4, 8.4), (13.4, 12.2)):
+            p.drawLine(QPointF(x * u, 15.6 * u), QPointF(x * u, (15.6 - h) * u))
+        p.drawLine(QPointF(2.0 * u, 16.2 * u), QPointF(16.0 * u, 16.2 * u))
     elif kind == "about":
         p.drawEllipse(QPointF(9 * u, 9 * u), 7.0 * u, 7.0 * u)
         f = QFont("Segoe UI", int(round(8.5 * u)))

@@ -466,6 +466,108 @@ class InventoryLedger:
         except Exception:  # noqa: BLE001
             return []
 
+    # ------------------------------------------------------------------ 0.6.6: отчётность по платине
+    def platinum_report(
+        self,
+        now: Optional[float] = None,
+        *,
+        days: int = 14,
+    ) -> dict[str, Any]:
+        """0.6.6: сводка по платине из ``ledger_plat``: сегодня / неделя / месяц / по дням / последние.
+
+        День — локальные сутки (00:00 → сейчас), неделя — с понедельника 00:00, месяц — с 1-го числа.
+        """
+        import datetime as _dt
+
+        ts_now = float(self._clock() if now is None else now)
+        loc = time.localtime(ts_now)
+        try:
+            d = _dt.date(loc.tm_year, loc.tm_mon, loc.tm_mday)
+            day_start = time.mktime((d.year, d.month, d.day, 0, 0, 0, 0, 0, -1))
+            wk = d - _dt.timedelta(days=d.weekday())
+            week_start = time.mktime((wk.year, wk.month, wk.day, 0, 0, 0, 0, 0, -1))
+            month_start = time.mktime((loc.tm_year, loc.tm_mon, 1, 0, 0, 0, 0, 0, -1))
+        except Exception:  # noqa: BLE001
+            day_start = ts_now - (ts_now % 86400)
+            week_start = day_start - 6 * 86400
+            month_start = day_start
+
+        try:
+            rows = self.db.query(
+                "SELECT id, ts, delta, category, item, qty, unit_price, source, note "
+                "FROM ledger_plat ORDER BY ts DESC, id DESC"
+            )
+        except Exception:  # noqa: BLE001
+            rows = []
+        tx = [dict(r) for r in rows]
+
+        def _agg(from_ts: float, to_ts: float) -> dict[str, Any]:
+            sel = [r for r in tx if from_ts <= float(r.get("ts") or 0) < to_ts]
+            earned = sum(int(r["delta"]) for r in sel if int(r.get("delta") or 0) > 0)
+            spent = -sum(int(r["delta"]) for r in sel if int(r.get("delta") or 0) < 0)
+            cats: dict[str, int] = {}
+            items: dict[str, dict[str, Any]] = {}
+            for r in sel:
+                dlt = int(r.get("delta") or 0)
+                if dlt <= 0:
+                    continue
+                cat = str(r.get("category") or "other")
+                cats[cat] = cats.get(cat, 0) + dlt
+                name = str(r.get("item") or "?")
+                it = items.setdefault(name, {"name": name, "total": 0, "qty": 0, "count": 0})
+                it["total"] += dlt
+                it["qty"] += int(r.get("qty") or 0)
+                it["count"] += 1
+            top = sorted(items.values(), key=lambda x: (-x["total"], x["name"]))[:5]
+            return {
+                "from": from_ts,
+                "to": to_ts,
+                "earned": earned,
+                "spent": spent,
+                "net": earned - spent,
+                "count": len(sel),
+                "categories": cats,
+                "top": top,
+            }
+
+        today = _agg(day_start, ts_now + 1.0)
+        week = _agg(week_start, ts_now + 1.0)
+        month = _agg(month_start, ts_now + 1.0)
+        alltime = _agg(0.0, ts_now + 1.0)
+
+        try:
+            nd = max(1, min(90, int(days)))
+        except (TypeError, ValueError):
+            nd = 14
+        series: list[dict[str, Any]] = []
+        for i in range(nd - 1, -1, -1):
+            dd = d - _dt.timedelta(days=i)
+            nxt = dd + _dt.timedelta(days=1)
+            start = time.mktime((dd.year, dd.month, dd.day, 0, 0, 0, 0, 0, -1))
+            end = time.mktime((nxt.year, nxt.month, nxt.day, 0, 0, 0, 0, 0, -1))
+            sel = [r for r in tx if start <= float(r.get("ts") or 0) < end]
+            earned = sum(int(r["delta"]) for r in sel if int(r.get("delta") or 0) > 0)
+            spent = -sum(int(r["delta"]) for r in sel if int(r.get("delta") or 0) < 0)
+            series.append(
+                {
+                    "day": dd.strftime("%d.%m"),
+                    "ts": start,
+                    "earned": earned,
+                    "spent": spent,
+                }
+            )
+
+        return {
+            "ts": ts_now,
+            "today": today,
+            "week": week,
+            "month": month,
+            "all_time": alltime,
+            "series": series,
+            "recent": tx[:20],
+            "has_data": bool(tx),
+        }
+
     def events(self, limit: int = 20) -> list[dict[str, Any]]:
         try:
             limited = max(1, min(200, int(limit)))

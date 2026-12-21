@@ -1868,3 +1868,48 @@ def test_settings_reconcile_and_manual_edit(new_window):
     page._btn_manual_apply.click()
     assert ("manual_set_qty", "/Lotus/Types/Items/MiscItems/Kuva", 10) in ctrl.calls
     assert page._manual_search.text() == ""
+
+
+# --------------------------------------------------------------------------- 0.6.6: «Отчётность»
+def test_report_page_platinum_metrics(new_window):
+    w = new_window
+    ctrl = w._controller
+    ctrl.platinum_report_data = {
+        "ts": 1_700_000_000,
+        "today": {"earned": 14, "spent": 0, "net": 14, "count": 1,
+                  "categories": {"prime_junk": 14}, "top": []},
+        "week": {"earned": 84, "spent": 0, "net": 84, "count": 3,
+                 "categories": {"prime_junk": 14, "trade": 70}, "top": []},
+        "month": {"earned": 120, "spent": 20, "net": 100, "count": 5,
+                  "categories": {"prime_junk": 40, "trade": 80},
+                  "top": [{"name": "Джайра Прайм: Система (Чертеж)", "total": 60, "qty": 4, "count": 3}]},
+        "all_time": {"earned": 200, "spent": 20, "net": 180, "count": 8, "categories": {}, "top": []},
+        "series": [{"day": "20.12", "ts": 0, "earned": 0, "spent": 0},
+                   {"day": "21.12", "ts": 0, "earned": 14, "spent": 0}],
+        "recent": [{"ts": 1_700_000_000, "delta": 14, "category": "prime_junk",
+                    "item": "Джайра Прайм: Система (Чертеж)", "qty": 2, "unit_price": 7, "note": ""}],
+        "has_data": True,
+    }
+    w.show_page("report")
+    page = w._report_page
+    assert w._current == "report"
+    assert w._nav_buttons["report"].text() == "Отчётность"
+    assert w._stack.currentWidget() is page
+    assert page._period_cards["today"][0].text() == "+14 пл."
+    assert page._period_cards["week"][0].text() == "+84 пл."
+    assert page._period_cards["month"][0].text() == "+120 пл."
+    assert "Потрачено: 20 пл." in page._period_cards["month"][1].text()
+    assert "прайм-хлам 40" in page._period_cards["month"][2].text()
+    assert "в среднем" in page._period_cards["week"][2].text()
+    assert page._days_box.count() == 2
+    assert "Джайра" in page._top_label.text() and "60" in page._top_label.text()
+    assert "×2" in page._recent_label.text() and "+14" in page._recent_label.text()
+
+    # пустое состояние
+    ctrl.platinum_report_data = None
+    page.refresh()
+    assert page._period_cards["today"][0].text() == "0 пл."
+    assert "пока" in page._top_label.text() and "пока" in page._recent_label.text()
+    assert page._days_box.count() == 1  # «пока нет продаж за 14 дней»
+    # кнопка «Обновить» не падает
+    page._btn_refresh.click()
