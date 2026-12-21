@@ -71,6 +71,12 @@ QPushButton#ghost {{
     padding: 7px 12px; color: {TEXT_DIM};
 }}
 QPushButton#ghost:hover {{ background: {BG_HOVER}; color: {TEXT}; border-color: {GOLD_DIM}; }}
+QPushButton#sellBtn {{
+    background: transparent; border: 1px solid {BORDER}; border-radius: 7px;
+    padding: 3px 8px; color: {TEXT_DIM}; font-size: 11.5px;
+}}
+QPushButton#sellBtn:hover {{ background: {BG_HOVER}; color: {GOLD_BRIGHT}; border-color: {GOLD_DIM}; }}
+QPushButton#sellBtn:pressed {{ color: {GOLD_BRIGHT}; }}
 QPushButton#chip {{
     background: transparent; border: 1px solid {BORDER}; border-radius: 14px;
     padding: 5px 13px; color: {TEXT_DIM}; font-size: 12.5px;

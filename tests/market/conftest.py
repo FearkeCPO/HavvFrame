@@ -83,6 +83,30 @@ class FakeSession:
             return nxt(url, headers, timeout)
         return nxt
 
+    def patch(self, url: str, json: Any = None, headers: Optional[dict] = None, timeout: Any = None) -> Any:
+        return self._record("PATCH", url, json, headers, timeout)
+
+    def delete(self, url: str, headers: Optional[dict] = None, timeout: Any = None) -> Any:
+        return self._record("DELETE", url, None, headers, timeout)
+
+    def _record(self, method: str, url: str, json: Any, headers: Optional[dict], timeout: Any) -> Any:
+        with self._lock:
+            self.calls.append(
+                {"method": method, "url": url, "json": json, "headers": dict(headers or {}), "timeout": timeout}
+            )
+            if self.responses:
+                nxt = self.responses.pop(0)
+                self._last = nxt
+            elif self._last is not None:
+                nxt = self._last
+            else:
+                raise AssertionError(f"unexpected HTTP call: {url}")
+        if isinstance(nxt, BaseException):
+            raise nxt
+        if callable(nxt) and not isinstance(nxt, FakeResponse):
+            return nxt(url, headers, timeout)
+        return nxt
+
     def close(self) -> None:
         self.closed = True
 

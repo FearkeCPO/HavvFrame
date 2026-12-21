@@ -228,3 +228,109 @@ def test_signout_posts_and_forgets_token(tmp_path):
     again = MarketAccount(store=store, session=FakeSession([]))
     assert again.is_logged_in is False
     assert again.device_id == "dev-1"  # the device id is kept across logouts
+
+
+# --------------------------------------------------------------------------- 0.4.3: write ops
+def _write_account(tmp_path, responses):
+    store = TokenStore(tmp_path / "a.dat")
+    store.save({"token": "tok-1", "user": {"ingame_name": "Tenno"}, "device_id": "dev-1"})
+    session = FakeSession(responses)
+    return MarketAccount(store=store, session=session), session
+
+
+def test_create_sell_order_posts_v2_order_and_returns_data(tmp_path):
+    order = {"id": "ord1", "itemId": "i1", "type": "sell", "platinum": 8, "quantity": 2, "visible": True}
+    acc, session = _write_account(tmp_path, [FakeResponse(201, {"data": order})])
+    got = acc.create_sell_order("i1", 8, 2)
+    assert got == order
+    call = session.calls[0]
+    assert call["method"] == "POST" and call["url"].endswith("/v2/order")
+    assert call["headers"]["Authorization"] == "Bearer tok-1"
+    assert call["json"] == {
+        "itemId": "i1", "type": "sell", "platinum": 8, "quantity": 2, "visible": True,
+    }
+
+
+def test_create_sell_order_optional_rank_and_per_trade(tmp_path):
+    acc, session = _write_account(tmp_path, [FakeResponse(201, {"data": {"id": "o"}})])
+    acc.create_sell_order("i1", 60, 12, rank=5, per_trade=6)
+    body = session.calls[0]["json"]
+    assert body["rank"] == 5 and body["perTrade"] == 6 and body["visible"] is True
+    # per_trade=1 is not sent (not a bulk order)
+    acc, session = _write_account(tmp_path / "b", [FakeResponse(201, {"data": {"id": "o"}})])
+    acc.create_sell_order("i1", 8, 1, per_trade=1)
+    assert "perTrade" not in session.calls[0]["json"]
+
+
+def test_create_sell_order_errors_are_mapped(tmp_path):
+    acc, _s = _write_account(tmp_path, [FakeResponse(400, {"error": {"inputs": {"platinum": "app.field.tooSmall"}}})])
+    with pytest.raises(MarketAccountError) as ei:
+        acc.create_sell_order("i1", 0, 1)
+    assert "Слишком маленькое" in str(ei.value)
+    assert ei.value.code == "app.field.tooSmall"
+
+    acc, _s = _write_account(tmp_path / "b", [FakeResponse(400, {"error": {"request": ["app.order.error.exceededOrderLimit"]}})])
+    with pytest.raises(MarketAccountError) as ei:
+        acc.create_sell_order("i1", 8, 1)
+    assert "лимит ордеров" in str(ei.value)
+
+    acc, _s = _write_account(tmp_path / "c", [FakeResponse(400, {"error": {"request": ["app.auth.user.notVerified"]}})])
+    with pytest.raises(MarketAccountError) as ei:
+        acc.create_sell_order("i1", 8, 1)
+    assert "подтверждён" in str(ei.value)
+
+    acc, _s = _write_account(tmp_path / "d", [FakeResponse(401, {"error": {"request": ["app.jwt.invalid"]}})])
+    with pytest.raises(MarketAccountError) as ei:
+        acc.create_sell_order("i1", 8, 1)
+    assert "Сессия истекла" in str(ei.value)
+
+
+def test_create_sell_order_requires_login(tmp_path):
+    acc, session = _account(tmp_path, [])
+    with pytest.raises(MarketAccountError) as ei:
+        acc.create_sell_order("i1", 8, 1)
+    assert ei.value.code == "not_logged_in"
+    assert session.calls == []
+
+
+def test_update_order_patches_price_quantity_visible(tmp_path):
+    acc, session = _write_account(tmp_path, [FakeResponse(200, {"data": {"id": "ord1", "platinum": 7}})])
+    got = acc.update_order("ord1", platinum=7, quantity=2, visible=False)
+    assert got["platinum"] == 7
+    call = session.calls[0]
+    assert call["method"] == "PATCH" and call["url"].endswith("/v2/order/ord1")
+    assert call["json"] == {"platinum": 7, "quantity": 2, "visible": False}
+
+
+def test_set_order_visible_sends_patch(tmp_path):
+    acc, session = _write_account(tmp_path, [FakeResponse(200, {"data": {"id": "ord1", "visible": False}})])
+    acc.set_order_visible("ord1", False)
+    assert session.calls[0]["method"] == "PATCH"
+    assert session.calls[0]["json"] == {"visible": False}
+
+
+def test_delete_order_deletes_and_treats_404_as_gone(tmp_path):
+    acc, session = _write_account(tmp_path, [FakeResponse(200, {"data": {"id": "ord1"}})])
+    assert acc.delete_order("ord1")["id"] == "ord1"
+    call = session.calls[0]
+    assert call["method"] == "DELETE" and call["url"].endswith("/v2/order/ord1")
+
+    acc, _s = _write_account(tmp_path / "b", [FakeResponse(404, {"error": {"request": ["app.order.notFound"]}})])
+    assert acc.delete_order("ord1") == {"already_gone": True, "id": "ord1"}
+
+
+def test_delete_order_other_errors_raise(tmp_path):
+    acc, _s = _write_account(tmp_path, [FakeResponse(500, {"error": {"request": ["app.errors.forbidden"]}})])
+    with pytest.raises(MarketAccountError):
+        acc.delete_order("ord1")
+
+
+def test_error_helpers_tolerate_shapes():
+    from havvframe.market.account import error_codes, error_message
+
+    assert error_codes({"error": {"request": ["app.order.notFound"]}}) == ["app.order.notFound"]
+    assert error_codes({"error": {"inputs": {"platinum": "app.field.tooSmall"}}}) == ["app.field.tooSmall"]
+    assert error_codes({"error": "app.errors.forbidden"}) == ["app.errors.forbidden"]
+    assert error_codes(None) == [] and error_codes({"data": 1}) == []
+    assert "Сессия истекла" in error_message({"error": {"request": ["app.errors.unauthorized"]}})
+    assert error_message({"error": {"request": ["app.unknown.code"]}}) == ""

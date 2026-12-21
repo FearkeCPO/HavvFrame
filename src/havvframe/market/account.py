@@ -33,6 +33,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
+from urllib.parse import quote as urlquote
 
 import requests
 
@@ -48,6 +49,8 @@ __all__ = [
     "dpapi_available",
     "dpapi_protect",
     "dpapi_unprotect",
+    "error_codes",
+    "error_message",
     "parse_orders",
 ]
 
@@ -289,6 +292,82 @@ def order_type(order: Mapping[str, Any]) -> str:
 def order_is_visible(order: Mapping[str, Any]) -> bool:
     value = order.get("visible")
     return True if value is None else bool(value)
+
+
+#: Human messages for the Warframe.Market error codes we may get on write calls.
+_ERROR_TEXT: dict[str, str] = {
+    "app.order.error.exceededOrderLimit": "Достигнут лимит ордеров (100; больше — с подпиской Patreon).",
+    "app.order.error.exceededOrderLimitSameItem": "Уже есть 3 видимых ордера на этот предмет — больше нельзя.",
+    "app.order.error.exceededOrderLimitSamePrice": "Ордер с такой ценой уже существует.",
+    "app.order.error.exceededOrderLimitSameItemSamePrice": "Ордер с такой ценой уже существует.",
+    "app.auth.user.notVerified": "Аккаунт не подтверждён (verified) — выставлять ордера нельзя.",
+    "app.auth.user.banned": "Аккаунт заблокирован.",
+    "app.errors.banned": "Аккаунт заблокирован.",
+    "app.errors.unauthorized": "Сессия истекла — войди заново.",
+    "app.errors.forbidden": "Действие запрещено.",
+    "app.jwt.invalid": "Сессия истекла — войди заново.",
+    "app.jwt.token": "Сессия истекла — войди заново.",
+    "app.post_order.item_not_exist": "Предмет не найден на Warframe.Market.",
+    "app.post_order.item_not_tradable": "Этот предмет нельзя продать на Warframe.Market.",
+    "app.edit_order.order_not_exist": "Ордер не найден (возможно, уже снят).",
+    "app.order.notFound": "Ордер не найден (возможно, уже снят).",
+    "app.edit_order.already_existing_no_duplicates": "Такой ордер уже существует.",
+    "app.field.required": "Не заполнено обязательное поле.",
+    "app.field.notAllowed": "Поле недопустимо для этого предмета.",
+    "app.field.tooSmall": "Слишком маленькое значение.",
+    "app.field.tooBig": "Слишком большое значение.",
+    "app.field.invalid": "Некорректное значение поля.",
+    "app.form.quantityShouldBeDivisibleByPerTrade": "Количество должно делиться на размер пачки.",
+}
+
+
+def _flatten_codes(value: Any) -> list[str]:
+    """Collect error-code strings from a v2 ``error.request`` / ``error.inputs`` value."""
+    out: list[str] = []
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, Mapping):
+        for v in value.values():
+            out.extend(_flatten_codes(v))
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            out.extend(_flatten_codes(v))
+    return out
+
+
+def error_codes(payload: Any) -> list[str]:
+    """All ``app.*`` error codes from a v2 error payload (tolerant to shapes)."""
+    if not isinstance(payload, Mapping):
+        return []
+    err = payload.get("error")
+    out: list[str] = []
+    if isinstance(err, Mapping):
+        out.extend(_flatten_codes(err.get("request")))
+        out.extend(_flatten_codes(err.get("inputs")))
+        if not out:
+            out.extend(_flatten_codes(err))
+    elif isinstance(err, str):
+        out.extend(_flatten_codes(err))
+    return out
+
+
+def error_message(payload: Any) -> str:
+    """Human-readable message for a v2 error payload ('' when nothing is known)."""
+    parts: list[str] = []
+    for code in error_codes(payload):
+        text = _ERROR_TEXT.get(code)
+        if text and text not in parts:
+            parts.append(text)
+    return " ".join(parts[:3])
+
+
+def _order_data(payload: Any) -> dict[str, Any]:
+    """``{data: Order}`` -> Order dict (tolerant)."""
+    if isinstance(payload, Mapping):
+        data = payload.get("data")
+        if isinstance(data, Mapping):
+            return dict(data)
+    return {}
 
 
 # ---------------------------------------------------------------------------
@@ -556,6 +635,107 @@ class MarketAccount:
         if not (200 <= status < 300):
             raise self._fail(resp)
         return parse_orders(self._json(resp))
+
+    # ------------------------------------------------------------------ write: sell orders (0.4.3)
+    def _require_login(self) -> None:
+        if not self._token:
+            raise MarketAccountError("Вход не выполнен.", code="not_logged_in")
+
+    def _write(self, method: str, path: str, body: Any = None) -> dict[str, Any]:
+        """Authenticated mutation (POST/PATCH/DELETE) on ``/v2`` -> response ``data``.
+
+        No automatic retry: a timeout on a write is ambiguous (the order may or may
+        not exist) — the caller re-reads ``/v2/orders/my`` and reconciles.
+        """
+        self._require_login()
+        resp = self._send(method, path, auth="bearer", body=body)
+        status = self._status(resp)
+        payload = self._json(resp)
+        if not (200 <= status < 300):
+            message = error_message(payload)
+            codes = error_codes(payload)
+            if message:
+                raise MarketAccountError(message, code=codes[0] if codes else "order_error")
+            raise self._fail(resp)
+        data = _order_data(payload)
+        return data if data else (dict(payload) if isinstance(payload, Mapping) else {})
+
+    def create_sell_order(
+        self,
+        item_id: str,
+        platinum: int,
+        quantity: int,
+        *,
+        visible: bool = True,
+        rank: Optional[int] = None,
+        per_trade: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """``POST /v2/order`` — list one item for sale (0.4.3).
+
+        ``platinum`` is the price **per trade** (a batch of ``per_trade`` items; for
+        non-bulk items it is the per-item price).  ``visible=True`` is sent explicitly:
+        Warframe.Market creates hidden orders by default.
+        """
+        body: dict[str, Any] = {
+            "itemId": str(item_id),
+            "type": "sell",
+            "platinum": int(platinum),
+            "quantity": int(quantity),
+            "visible": bool(visible),
+        }
+        if rank is not None:
+            body["rank"] = int(rank)
+        if per_trade is not None and int(per_trade) > 1:
+            body["perTrade"] = int(per_trade)
+        return self._write("POST", "/v2/order", body)
+
+    def update_order(
+        self,
+        order_id: str,
+        *,
+        platinum: Optional[int] = None,
+        quantity: Optional[int] = None,
+        visible: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        """``PATCH /v2/order/{id}`` — change price / quantity / visibility (0.4.3)."""
+        body: dict[str, Any] = {}
+        if platinum is not None:
+            body["platinum"] = int(platinum)
+        if quantity is not None:
+            body["quantity"] = int(quantity)
+        if visible is not None:
+            body["visible"] = bool(visible)
+        if not body:
+            raise MarketAccountError("Нечего менять в ордере.", code="input")
+        return self._write("PATCH", f"/v2/order/{urlquote(str(order_id), safe='')}", body)
+
+    def set_order_visible(self, order_id: str, visible: bool) -> dict[str, Any]:
+        """Hide / show one order (``PATCH {visible: bool}``)."""
+        return self.update_order(order_id, visible=bool(visible))
+
+    def delete_order(self, order_id: str) -> dict[str, Any]:
+        """``DELETE /v2/order/{id}`` — remove the order.
+
+        404 means it is already gone (deleted elsewhere / sold out) — treated as
+        success: ``{"already_gone": True}``.
+        """
+        self._require_login()
+        path = f"/v2/order/{urlquote(str(order_id), safe='')}"
+        resp = self._send("DELETE", path, auth="bearer")
+        status = self._status(resp)
+        payload = self._json(resp)
+        if status == 404:
+            return {"already_gone": True, "id": str(order_id)}
+        if not (200 <= status < 300):
+            message = error_message(payload)
+            codes = error_codes(payload)
+            if message:
+                raise MarketAccountError(message, code=codes[0] if codes else "order_error")
+            raise self._fail(resp)
+        data = _order_data(payload)
+        if data:
+            return data
+        return {"deleted": True, "id": str(order_id)}
 
     def signout(self) -> None:
         """Best-effort ``POST /v1/auth/signout`` + drop the stored token."""

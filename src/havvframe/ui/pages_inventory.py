@@ -60,6 +60,7 @@ class InventoryPage(QWidget):
         self._tab = "prime"
         self._orders_map: dict[str, dict[str, Any]] = {}
         self._account_logged = False
+        self._sell_dialog: Optional[Any] = None
         self._sort = "count"
         self._query = ""
         self._stale = True
@@ -341,6 +342,48 @@ class InventoryPage(QWidget):
             "Подробности — вкладка «Warframe.Market» → «Мои ордера»."
         )
         return mark
+
+    # ------------------------------------------------------------------ sell on Warframe.Market (0.4.3)
+    def _make_sell_button(self, row: dict[str, Any], *, card: bool = False) -> Optional[QPushButton]:
+        """0.4.3: «Продать» button (only «Прайм хлам» for now)."""
+        if self._tab != "prime":
+            return None
+        btn = QPushButton("Продать")
+        btn.setObjectName("sellBtn")
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setFixedSize(70 if card else 72, 26)
+        price = self._price(row.get("id"))
+        tip = "Выставить этот предмет на Warframe.Market"
+        if price:
+            tip += f" — наша цена {price} пл."
+        if self._listed_order(row) is not None:
+            tip += " (ордер уже есть: изменить/скрыть/снять)"
+        btn.setToolTip(tip)
+        btn.clicked.connect(lambda _=False, r=row: self._on_sell_clicked(r))
+        return btn
+
+    def _on_sell_clicked(self, row: dict[str, Any]) -> None:
+        state: dict[str, Any] = {}
+        fn = getattr(self._controller, "market_account_status", None)
+        if callable(fn):
+            try:
+                state = dict(fn() or {})
+            except Exception:
+                state = {}
+        if not state.get("logged_in"):
+            self.my_orders_requested.emit()  # → страница Warframe.Market (вход)
+            return
+        try:
+            from .sell_dialog import SellDialog
+
+            price = self._price(row.get("id"))
+            dlg = SellDialog(self._controller, row, price=price, parent=self.window())
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+            self._sell_dialog = dlg
+        except Exception:  # noqa: BLE001 - the dialog is optional UI
+            self._sell_dialog = None
 
     # ------------------------------------------------------------------ sizing
     def _on_size(self, key: str) -> None:
@@ -889,6 +932,9 @@ class InventoryPage(QWidget):
         pw = self._make_price_widget(row)
         pw.setFixedWidth(64)
         lay.addWidget(pw)
+        sell_btn = self._make_sell_button(row)
+        if sell_btn is not None:
+            lay.addWidget(sell_btn)
         return w
 
     def _make_card(self, row: dict[str, Any]) -> QWidget:
@@ -937,6 +983,9 @@ class InventoryPage(QWidget):
             self._paint_ratio(rl, rv, duc=int(duc), unit=unit)
             meta_row.addWidget(rl)
         meta_row.addStretch(1)
+        sell_btn = self._make_sell_button(row, card=True)
+        if sell_btn is not None:
+            meta_row.addWidget(sell_btn)
         texts.addLayout(meta_row)
         texts.addStretch(1)
         top.addLayout(texts, 1)

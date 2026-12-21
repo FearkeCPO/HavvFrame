@@ -123,6 +123,8 @@ class HavvFrameApp(QObject):
     inventory_changed = Signal(object)
     #: 0.4.0: Warframe.Market account state changed (login/logout/own orders).
     account_changed = Signal()
+    #: 0.4.3: a sell-order action finished (action, ok, message) — for the sell dialog.
+    order_action_done = Signal(str, bool, str)
     #: Emitted on the Qt main thread when a background readiness check finishes.
     selfcheck_done = Signal(object)
 
@@ -1235,6 +1237,17 @@ class HavvFrameApp(QObject):
         """My sell orders (newest first as returned by WFM), read-only copy."""
         return [dict(o) for o in self._my_orders if isinstance(o, dict) and str(o.get("type") or "") == "sell"]
 
+    def my_sell_orders_for(self, item_id: str) -> list[dict[str, Any]]:
+        """0.4.3: ALL my sell orders for one item (visible + hidden)."""
+        iid = str(item_id)
+        return [
+            dict(o)
+            for o in self._my_orders
+            if isinstance(o, dict)
+            and str(o.get("type") or "") == "sell"
+            and str(o.get("itemId") or o.get("item_id") or "") == iid
+        ]
+
     def my_sell_orders_by_item(self) -> dict[str, dict[str, Any]]:
         """item_id -> my sell order (visible preferred) for the inventory badge (0.4.0)."""
         out: dict[str, dict[str, Any]] = {}
@@ -1248,6 +1261,82 @@ class HavvFrameApp(QObject):
             if prev is None or (not bool(prev.get("visible", True)) and bool(o.get("visible", True))):
                 out[item_id] = o
         return out
+
+    # ---- 0.4.3: sell-order write actions (POST/PATCH/DELETE /v2/order...) ----------
+    def _market_order_work(self, action: str, fn: Any) -> None:
+        acc = self.account
+        if acc is None:
+            self.error.emit("Warframe.Market: аккаунт недоступен")
+            self._emit_order_action(action, False, "аккаунт недоступен")
+            return
+
+        def work() -> None:
+            try:
+                result = fn(acc)
+                self._account_result.emit("order_ok", {"action": action, "order": result})
+            except Exception as exc:  # noqa: BLE001 - message is user-facing
+                self._account_result.emit(
+                    "order_err", {"action": action, "message": str(exc) or type(exc).__name__}
+                )
+
+        threading.Thread(target=work, name="havvframe-market-order", daemon=True).start()
+
+    def _emit_order_action(self, action: str, ok: bool, message: str) -> None:
+        try:
+            self.order_action_done.emit(str(action), bool(ok), str(message or ""))
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _order_action_text(action: str) -> str:
+        return {
+            "create": "Warframe.Market: ордер выставлен.",
+            "update": "Warframe.Market: ордер обновлён.",
+            "delete": "Warframe.Market: ордер снят.",
+        }.get(action, "Warframe.Market: готово.")
+
+    def market_create_sell_order(
+        self,
+        item_id: str,
+        platinum: int,
+        quantity: int,
+        *,
+        visible: bool = True,
+        rank: Optional[int] = None,
+        per_trade: Optional[int] = None,
+    ) -> None:
+        """0.4.3: list one item for sale — ``POST /v2/order`` (worker thread)."""
+        self._market_order_work(
+            "create",
+            lambda acc: acc.create_sell_order(
+                item_id,
+                int(platinum),
+                int(quantity),
+                visible=bool(visible),
+                rank=rank,
+                per_trade=per_trade,
+            ),
+        )
+
+    def market_update_order(
+        self,
+        order_id: str,
+        *,
+        platinum: Optional[int] = None,
+        quantity: Optional[int] = None,
+        visible: Optional[bool] = None,
+    ) -> None:
+        """0.4.3: change price/quantity or hide/show one order — ``PATCH /v2/order/{id}``."""
+        self._market_order_work(
+            "update",
+            lambda acc: acc.update_order(
+                order_id, platinum=platinum, quantity=quantity, visible=visible
+            ),
+        )
+
+    def market_delete_order(self, order_id: str) -> None:
+        """0.4.3: remove one order — ``DELETE /v2/order/{id}``."""
+        self._market_order_work("delete", lambda acc: acc.delete_order(order_id))
 
     def _handle_account_result(self, kind: str, data: object) -> None:
         if self._shutdown:
@@ -1263,6 +1352,20 @@ class HavvFrameApp(QObject):
         elif kind == "login_err":
             log.info("market account: sign-in failed")
             self.error.emit(f"Warframe.Market: {data}")
+        elif kind == "order_ok":
+            payload = data if isinstance(data, dict) else {}
+            action = str(payload.get("action") or "")
+            log.info("market account: order action ok (%s)", action)
+            self._emit_order_action(action, True, "")
+            self.notice.emit(self._order_action_text(action))
+            self.refresh_my_orders()
+        elif kind == "order_err":
+            payload = data if isinstance(data, dict) else {}
+            action = str(payload.get("action") or "")
+            message = str(payload.get("message") or "не удалось выполнить действие")
+            log.info("market account: order action failed (%s)", action)
+            self.error.emit(f"Warframe.Market: {message}")
+            self._emit_order_action(action, False, message)
         elif kind == "logout":
             self._account_user = None
             self._my_orders = []

@@ -42,6 +42,12 @@ class _Session:
     def post(self, url: str, json=None, headers=None, timeout=None):
         return self._next("POST", url, json=json, headers=dict(headers or {}), timeout=timeout)
 
+    def patch(self, url: str, json=None, headers=None, timeout=None):
+        return self._next("PATCH", url, json=json, headers=dict(headers or {}), timeout=timeout)
+
+    def delete(self, url: str, headers=None, timeout=None):
+        return self._next("DELETE", url, headers=dict(headers or {}), timeout=timeout)
+
     def close(self) -> None:
         self.closed = True
 
@@ -160,5 +166,109 @@ def test_my_sell_orders_by_item_prefers_a_visible_order(temp_data_dir):
         assert set(mine) == {"i1", "i3"}
         assert mine["i1"]["id"] == "vis"
         assert [o["id"] for o in app.my_sell_orders()] == ["hidden", "vis", "other"]
+    finally:
+        app.shutdown()
+
+
+# --------------------------------------------------------------------------- 0.4.3: sell-order actions
+ORDER = {"id": "ord1", "itemId": "i1", "type": "sell", "platinum": 8, "quantity": 2, "visible": True}
+
+
+def _account_app(temp_data_dir, session):
+    app = _app(temp_data_dir)
+    store = TokenStore(temp_data_dir / "order_account.dat")
+    store.save({"token": "tok-1", "user": {"ingame_name": "Tenno"}, "device_id": "dev-1"})
+    app.account = MarketAccount(store=store, session=session)
+    return app
+
+
+def test_market_create_sell_order_notifies_and_refreshes(wait_until, temp_data_dir, qapp):
+    session = _Session([_Resp(201, {"data": ORDER}), _Resp(200, {"data": [ORDER]})])
+    app = _account_app(temp_data_dir, session)
+    try:
+        actions: list[tuple] = []
+        notices: list[str] = []
+        app.order_action_done.connect(lambda a, ok, m: actions.append((a, ok, m)))
+        app.notice.connect(notices.append)
+
+        app.market_create_sell_order("i1", 8, 2, visible=True)
+
+        assert wait_until(lambda: bool(actions) and app._orders_fetched_at is not None, timeout=5.0)
+        assert actions[0] == ("create", True, "")
+        assert any("ордер выставлен" in n for n in notices)
+        call = session.calls[0]
+        assert call["method"] == "POST" and call["url"].endswith("/v2/order")
+        assert call["json"] == {
+            "itemId": "i1", "type": "sell", "platinum": 8, "quantity": 2, "visible": True,
+        }
+        assert any(c["method"] == "GET" and c["url"].endswith("/v2/orders/my") for c in session.calls)
+        assert [o["id"] for o in app.my_sell_orders_for("i1")] == ["ord1"]
+    finally:
+        app.shutdown()
+
+
+def test_market_order_error_is_reported(wait_until, temp_data_dir, qapp):
+    session = _Session(
+        [_Resp(400, {"error": {"request": ["app.order.error.exceededOrderLimit"]}})]
+    )
+    app = _account_app(temp_data_dir, session)
+    try:
+        errors: list[str] = []
+        actions: list[tuple] = []
+        app.error.connect(errors.append)
+        app.order_action_done.connect(lambda a, ok, m: actions.append((a, ok, m)))
+
+        app.market_create_sell_order("i1", 8, 1)
+
+        assert wait_until(lambda: bool(actions), timeout=5.0)
+        action, ok, message = actions[0]
+        assert action == "create" and ok is False and "лимит ордеров" in message
+        assert any("лимит ордеров" in e for e in errors)
+        assert app._my_orders == []
+    finally:
+        app.shutdown()
+
+
+def test_market_update_and_delete_order(wait_until, temp_data_dir, qapp):
+    session = _Session(
+        [
+            _Resp(200, {"data": {**ORDER, "platinum": 7}}),  # PATCH
+            _Resp(200, {"data": [ORDER]}),                   # GET orders after update
+            _Resp(200, {"data": ORDER}),                     # DELETE
+            _Resp(200, {"data": []}),                        # GET orders after delete
+        ]
+    )
+    app = _account_app(temp_data_dir, session)
+    try:
+        actions: list[tuple] = []
+        app.order_action_done.connect(lambda a, ok, m: actions.append((a, ok, m)))
+
+        app.market_update_order("ord1", platinum=7)
+        assert wait_until(lambda: bool(actions) and app._orders_fetched_at is not None, timeout=5.0)
+        assert actions[-1][0] == "update" and actions[-1][1] is True
+        assert session.calls[0]["method"] == "PATCH"
+        assert session.calls[0]["url"].endswith("/v2/order/ord1")
+        assert session.calls[0]["json"] == {"platinum": 7}
+
+        app.market_delete_order("ord1")
+        assert wait_until(lambda: len(actions) >= 2 and app._my_orders == [], timeout=5.0)
+        assert actions[-1][0] == "delete" and actions[-1][1] is True
+        assert any(c["method"] == "DELETE" for c in session.calls)
+    finally:
+        app.shutdown()
+
+
+def test_my_sell_orders_for_returns_all_for_item(temp_data_dir):
+    app = _app(temp_data_dir)
+    try:
+        app._my_orders = [
+            {"id": "o1", "type": "sell", "itemId": "i1", "platinum": 8, "quantity": 2, "visible": True},
+            {"id": "o2", "type": "sell", "itemId": "i1", "platinum": 9, "quantity": 1, "visible": False},
+            {"id": "o3", "type": "sell", "itemId": "i2", "platinum": 3, "quantity": 1, "visible": True},
+            {"id": "o4", "type": "buy", "itemId": "i1", "platinum": 5, "quantity": 1},
+        ]
+        assert [o["id"] for o in app.my_sell_orders_for("i1")] == ["o1", "o2"]
+        assert app.my_sell_orders_for("nope") == []
+        assert app.my_sell_orders_by_item()["i1"]["id"] == "o1"  # visible preferred
     finally:
         app.shutdown()

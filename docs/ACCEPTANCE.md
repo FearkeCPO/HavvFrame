@@ -982,3 +982,48 @@ docs/dev/reward_hud_incident_2325.md, docs/dev/ocr_timing_forensics.md.
   11 skipped.
 - **Скриншоты**: `ui_sidebar.png` (кроп 2×: ТОРГОВЛЯ/карточка/КОЛЛЕКЦИЯ/СИСТЕМА), обновлены
   ui_inventory_wfm_marks.png, ui_market_login.png, ui_market_orders.png, ui_settings.png.
+
+
+## 37. v0.4.3 (2026-12-21): «Прайм хлам» — кнопка «Продать» (создать / изменить / скрыть / снять ордер)
+
+План: 0.4.3 = «кнопка „Продать“ на одной вещи из „Прайм хлама“: создание sell-ордера по нашей цене
+(`POST /v2/order`), снять/скрыть, обновление бейджа». Разведка: docs/dev/market_api_research.md §3–§4.
+- **`market/account.py`**: `_require_login`, `_write(method, path, body)` (Bearer; 2xx → `data`; ошибка →
+  `MarketAccountError` с сообщением из кодов; **без ретраев** — запись неидемпотентна);
+  `create_sell_order(item_id, platinum, quantity, *, visible=True, rank=None, per_trade=None)` →
+  `POST /v2/order` тело `{itemId, type:"sell", platinum, quantity, visible}` (+`rank`, `perTrade>1` при
+  необходимости); `update_order(id, *, platinum=None, quantity=None, visible=None)` → `PATCH
+  /v2/order/{id}`; `set_order_visible(id, visible)`; `delete_order(id)` → `DELETE /v2/order/{id}`
+  (404 → `{"already_gone": True}`). Хелперы `error_codes`, `error_message`, `_ERROR_TEXT` (exceeded
+  order limit / same item / same price, notVerified, banned, unauthorized/jwt, item_not_exist/not_tradable,
+  order_not_exist, field.*, quantity divisible by perTrade).
+- **`app.py`**: сигнал `order_action_done(action, ok, message)`; `_market_order_work(action, fn)` (поток;
+  `_account_result` kinds `order_ok` / `order_err`); `market_create_sell_order`, `market_update_order`,
+  `market_delete_order`; `my_sell_orders_for(item_id)` (все sell-ордера предмета, вкл. скрытые).
+  `_handle_account_result`: `order_ok` → `order_action_done(action, True, "")` + notice
+  («ордер выставлен/обновлён/снят») + `refresh_my_orders()` (бейджи и список обновляются сами);
+  `order_err` → error + `order_action_done(action, False, msg)`.
+- **`ui/sell_dialog.py::SellDialog`** (QDialog, `_DIALOG_STYLE`): заголовок «Продать — <имя>», подзаголовок
+  «Прайм хлам · в наличии ×N · наша цена: P пл.»; QSpinBox цены (1..900000; default — наша реалистичная
+  цена или цена существующего ордера), QSpinBox количества (1..count; default 1 / кол-во ордера),
+  чекбокс «Видимый (сразу в продаже)» (default — как у ордера / True), сводка «Будет выставлен ордер:
+  продажа X пл. ×N шт. · всего Y пл. · видимый», ошибка красным. Нет ордера → «Выставить ордер»;
+  есть → «Твой ордер уже есть: …», «Сохранить» (PATCH platinum/quantity/visible), «Скрыть»/«Показать»,
+  «Снять ордер» (первый клик — «Точно снять? Нажми ещё раз», второй → DELETE), «Закрыть». Результат —
+  `controller.order_action_done` → ok: accept(); ошибка: остаётся открытым, показывает сообщение,
+  кнопки снова активны. `_busy` защищает от двойного клика.
+- **`ui/pages_inventory.py`**: `_make_sell_button(row, card=False)` — QPushButton#sellBtn «Продать»
+  (72×26; в карточках 70×26), только `tab == "prime"`; в строке — после цены, в карточке — в конце
+  meta-строки. `_on_sell_clicked(row)`: не вошёл → `my_orders_requested` (страница Warframe.Market →
+  вход); вошёл → `SellDialog(controller, row, price=self._price(id), parent=window)`
+  (`self._sell_dialog`). Тултип: «Выставить этот предмет на Warframe.Market — наша цена P пл.».
+- **Стиль**: `QPushButton#sellBtn` (ghost-стиль 11.5px); в `_DIALOG_STYLE` — тёмные QSpinBox/QCheckBox,
+  `QSpinBox::up-button/down-button { width: 0 }` (стрелки убраны; ввод с клавиатуры/колесом).
+- **Тесты**: +18: market/test_account (9: create тело/201, rank/perTrade, ошибки→текст, not logged in,
+  PATCH, visible, DELETE+404, 500, error helpers), app/test_market_account_app (4: create→notice→refresh,
+  ошибка, update+delete, `my_sell_orders_for`), app/test_ui_new (5: диалог-создание, ошибка, правка+
+  скрытие/показ, снятие в 2 клика, кнопка «Продать» в списке/карточках/только «Прайм хлам» → не вошёл →
+  Market page). Итог: 655 passed, 1 skipped; чистый клон — 645 passed, 11 skipped.
+- **Не проверено вживую**: POST/PATCH/DELETE с реальным аккаунтом (нет учётных данных) — только fake HTTP.
+- **Скриншоты**: ui_inventory_sell_button.png, ui_sell_dialog_new.png, ui_sell_dialog_edit.png;
+  ui_inventory_wfm_marks.png обновлён.

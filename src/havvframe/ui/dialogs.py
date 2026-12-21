@@ -60,6 +60,10 @@ QPushButton:hover { background: #263349; }
 QPushButton#primary { background: #3a2f17; border-color: #c8aa69; color: #f6e3b4; font-weight: 700; }
 QPushButton#primary:hover { background: #4a3b1c; }
 QPushButton:disabled { color: #6b7382; background: #161c27; border-color: #242d3b; }
+QSpinBox { background: #0e141e; color: #e8e2d2; border: 1px solid #3a465a; border-radius: 7px; padding: 4px 6px; min-width: 90px; }
+QSpinBox:focus { border-color: #c8aa69; }
+QSpinBox::up-button, QSpinBox::down-button { width: 0px; border: none; }
+QCheckBox { color: #e8e2d2; spacing: 8px; }
 """
 
 #: Short "what's new" list for the About dialog (v0.1.1, for friends).

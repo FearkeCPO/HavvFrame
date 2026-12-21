@@ -825,3 +825,173 @@ def test_market_card_click_opens_market_page(new_window):
     assert bool(w._market_card.property("active")) is True
     w.show_page("inventory")
     assert bool(w._market_card.property("active")) is False
+
+
+# --------------------------------------------------------------------------- 0.4.3: «Продать» dialog
+def test_sell_dialog_creates_order_at_our_price(new_window):
+    from havvframe.ui.sell_dialog import SellDialog
+
+    w = new_window
+    ctrl = w._controller
+    ctrl.my_sell_orders_for = lambda item_id: []
+    calls = []
+    ctrl.market_create_sell_order = lambda item_id, platinum, quantity, visible=True: calls.append(
+        (item_id, platinum, quantity, visible)
+    )
+    row = {"id": "p1", "ru_name": "Бёрстон Прайм: Приёмник", "count": 3}
+    dlg = SellDialog(ctrl, row, price=8, parent=w)
+    try:
+        assert dlg._price_spin.value() == 8  # our realistic price is the default
+        assert dlg._qty_spin.value() == 1 and dlg._qty_spin.maximum() == 3
+        assert dlg._visible_cb.isChecked() is True
+        assert dlg._btn_primary.text() == "Выставить ордер"
+        assert not hasattr(dlg, "_btn_delete")  # nothing to delete yet
+        assert "8 пл." in dlg._summary.text() and "×1 шт." in dlg._summary.text()
+        assert "всего 8 пл." in dlg._summary.text()
+        dlg._qty_spin.setValue(2)
+        assert "×2 шт." in dlg._summary.text() and "всего 16 пл." in dlg._summary.text()
+        dlg._btn_primary.click()
+        assert calls == [("p1", 8, 2, True)]
+        assert dlg._busy is True
+        # the controller reports success -> the dialog closes
+        dlg._on_action("create", True, "")
+        assert dlg._busy is False
+        assert int(dlg.result()) == 1
+    finally:
+        dlg.close()
+
+
+def test_sell_dialog_shows_error_and_stays_open(new_window):
+    from havvframe.ui.sell_dialog import SellDialog
+
+    w = new_window
+    ctrl = w._controller
+    ctrl.my_sell_orders_for = lambda item_id: []
+    ctrl.market_create_sell_order = lambda item_id, platinum, quantity, visible=True: None
+    row = {"id": "p1", "ru_name": "Бёрстон Прайм: Приёмник", "count": 3}
+    dlg = SellDialog(ctrl, row, price=8, parent=w)
+    try:
+        assert dlg._error.isHidden() is True
+        dlg._btn_primary.click()
+        assert dlg._busy is True
+        dlg._on_action("create", False, "Достигнут лимит ордеров (100; больше — с подпиской Patreon).")
+        assert dlg._busy is False
+        assert dlg._error.isHidden() is False
+        assert "лимит ордеров" in dlg._error.text()
+        assert dlg._btn_primary.isEnabled() is True
+        assert int(dlg.result()) == 0  # still open
+    finally:
+        dlg.close()
+
+
+def test_sell_dialog_existing_order_update_and_hide(new_window):
+    from havvframe.ui.sell_dialog import SellDialog
+
+    w = new_window
+    ctrl = w._controller
+    order = {"id": "ord1", "itemId": "p1", "type": "sell", "platinum": 8, "quantity": 2, "visible": True}
+    ctrl.my_sell_orders_for = lambda item_id: [dict(order)]
+    updates = []
+    ctrl.market_update_order = lambda order_id, **kw: updates.append((order_id, kw))
+    row = {"id": "p1", "ru_name": "Бёрстон Прайм: Приёмник", "count": 3}
+    dlg = SellDialog(ctrl, row, price=8, parent=w)
+    try:
+        assert dlg._btn_primary.text() == "Сохранить"
+        assert dlg._price_spin.value() == 8 and dlg._qty_spin.value() == 2
+        assert dlg._btn_visible.text() == "Скрыть"
+        assert any(
+            "Твой ордер уже есть" in lab.text() for lab in dlg.findChildren(type(dlg._summary))
+        )
+        dlg._price_spin.setValue(7)
+        dlg._qty_spin.setValue(1)
+        dlg._btn_primary.click()
+        assert updates[-1] == ("ord1", {"platinum": 7, "quantity": 1, "visible": True})
+        assert dlg._busy is True
+        dlg._on_action("update", True, "")
+        assert int(dlg.result()) == 1
+    finally:
+        dlg.close()
+
+    # hide -> «Скрыть» sends visible=False (PATCH)
+    dlg2 = SellDialog(ctrl, row, price=8, parent=w)
+    try:
+        dlg2._btn_visible.click()
+        assert updates[-1] == ("ord1", {"visible": False})
+        dlg2._on_action("update", True, "")
+        assert int(dlg2.result()) == 1
+    finally:
+        dlg2.close()
+
+    # a hidden order -> the toggle says «Показать»
+    hidden = dict(order, visible=False)
+    ctrl.my_sell_orders_for = lambda item_id: [dict(hidden)]
+    dlg3 = SellDialog(ctrl, row, price=8, parent=w)
+    try:
+        assert dlg3._btn_visible.text() == "Показать"
+        assert dlg3._visible_cb.isChecked() is False
+    finally:
+        dlg3.close()
+
+
+def test_sell_dialog_delete_needs_second_click(new_window):
+    from havvframe.ui.sell_dialog import SellDialog
+
+    w = new_window
+    ctrl = w._controller
+    order = {"id": "ord1", "itemId": "p1", "type": "sell", "platinum": 8, "quantity": 2, "visible": True}
+    ctrl.my_sell_orders_for = lambda item_id: [dict(order)]
+    deletes = []
+    ctrl.market_delete_order = lambda order_id: deletes.append(order_id)
+    row = {"id": "p1", "ru_name": "Бёрстон Прайм: Приёмник", "count": 3}
+    dlg = SellDialog(ctrl, row, price=8, parent=w)
+    try:
+        dlg._btn_delete.click()
+        assert deletes == []  # first click only arms the confirmation
+        assert "Точно снять" in dlg._btn_delete.text()
+        dlg._btn_delete.click()
+        assert deletes == ["ord1"]
+        assert dlg._busy is True
+    finally:
+        dlg.close()
+
+
+def test_inventory_sell_button_opens_dialog_or_login_page(new_window):
+    w = new_window
+    page = w._inventory_page
+    ctrl = w._controller
+    from PySide6.QtWidgets import QPushButton
+
+    ctrl.market = _M({"p1": _Q(8)})
+    ctrl.my_sell_orders_for = lambda item_id: []
+    ctrl.market_account_status = lambda: {"available": True, "logged_in": False, "orders": 0}
+    page._all_rows = [{"id": "p1", "ru_name": "Бёрстон Прайм: Приёмник", "count": 3, "ducats": 15}]
+    page._rebuild()
+    btns = [b for b in page._scroll.widget().findChildren(QPushButton) if b.objectName() == "sellBtn"]
+    assert len(btns) == 1 and btns[0].text() == "Продать"
+    btns[0].click()
+    assert w._current == "market"  # not logged in -> the Market page (login)
+
+    # logged in: the button opens the sell dialog at our realistic price
+    w.show_page("inventory")
+    ctrl.market_account_status = lambda: {
+        "available": True, "logged_in": True, "name": "Tenno", "verified": True, "orders": 0,
+    }
+    page.sync_account()
+    btns = [b for b in page._scroll.widget().findChildren(QPushButton) if b.objectName() == "sellBtn"]
+    btns[0].click()
+    dlg = page._sell_dialog
+    assert dlg is not None and dlg._item_id == "p1"
+    assert dlg._price_spin.value() == 8
+    dlg.close()
+
+    # cards get the button too (medium grid)
+    page._size_sel.set_value("medium", emit=True)
+    btns = [b for b in page._scroll.widget().findChildren(QPushButton) if b.objectName() == "sellBtn"]
+    assert len(btns) >= 1
+    page._size_sel.set_value("small", emit=True)
+
+    # «Прайм хлам»-only for now: no sell button in «Моды»
+    page.set_tab("mods")
+    page._all_rows = [{"id": "p1", "ru_name": "Бёрстон Прайм: Приёмник", "count": 3}]
+    page._rebuild()
+    assert page._make_sell_button({"id": "p1"}) is None
