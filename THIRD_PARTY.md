@@ -120,6 +120,12 @@ Warframe.Market; they are **not** shipped in this repository or in the release b
 covered by the MIT license. Not affiliated with Digital Extremes or Warframe.Market.
 
 
+### Craft recipes (WFCD/warframe-public-export-plus)
+
+`assets/recipes.json` — a compact extract of `ExportRecipes` from
+https://github.com/WFCD/warframe-public-export-plus (blueprint → result, count,
+ingredients) used by LedgerX to attribute crafting. Game data © Digital Extremes.
+
 ### Relic refinement art (WFCD/warframe-items)
 
 `assets/ui/relics/Relic{Axi,Lith,Meso,Neo,Immortal}{A,B,C,D}.png` — the in-game relic icons for the

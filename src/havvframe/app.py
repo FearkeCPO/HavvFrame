@@ -168,6 +168,13 @@ class HavvFrameApp(QObject):
         self.snapshot: InventorySnapshot = self.inventory.load_snapshot()
         # 0.6.0 LedgerX: собственный учёт инвентаря (shadow ledger) + переключение источника.
         self.ledger = InventoryLedger(self.db)
+        # 0.6.3: рецепты крафта (assets/recipes.json) для авто-списания ингредиентов.
+        try:
+            from .core.recipes import load_recipes
+
+            self.recipes = load_recipes()
+        except Exception:  # noqa: BLE001
+            self.recipes = {}
         self._aleca_last_error_ts = 0.0
         self._health_key: tuple[Any, ...] = ()
         self._last_health_check = 0.0
@@ -1531,7 +1538,7 @@ class HavvFrameApp(QObject):
         # активна AlecaFrame; так переключение источника ничего не «устаревает».
         try:
             if bool(getattr(self.config, "ledger_enabled", True)):
-                self.ledger.apply_snapshot(snapshot, source=source)
+                self.ledger.apply_snapshot(snapshot, source=source, recipes=self.recipes)
         except Exception as exc:  # noqa: BLE001
             log.warning("ledger snapshot skipped (%s)", type(exc).__name__)
         if source == "alecaframe":

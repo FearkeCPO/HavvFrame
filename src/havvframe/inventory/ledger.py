@@ -143,6 +143,7 @@ class InventoryLedger:
         snapshot: InventorySnapshot,
         source: str = "alecaframe",
         ts: Optional[float] = None,
+        recipes: Optional[Mapping[str, Any]] = None,
     ) -> dict[str, Any]:
         """Принять полный снимок: заменить состояние, разницу записать в журнал.
 
@@ -159,26 +160,80 @@ class InventoryLedger:
         removed = 0
         totals: dict[str, int] = {}
         if not first:
+            diffs: list[list[Any]] = []
             for section in COUNT_SECTIONS:
                 a = old.get(section, {})
                 b = new.get(section, {})
                 for ref in set(a) | set(b):
                     d = int(b.get(ref, 0)) - int(a.get(ref, 0))
-                    if d == 0:
+                    if d:
+                        diffs.append([section, ref, d])
+
+            # 0.6.3: крафт. Появился рецепт в PendingRecipes → списались чертёж и
+            # ингредиенты (craft_start). Исчез рецепт → пришёл результат (craft_claim).
+            craft: dict[int, tuple[str, str]] = {}
+            old_pending = old.get("pending") or {}
+            new_pending = new.get("pending") or {}
+            started = [r for r in new_pending if r not in old_pending]
+            claimed = [r for r in old_pending if r not in new_pending]
+            if recipes and (started or claimed):
+                from ..core.catalog import normalize_game_ref
+
+                def _norm(value: Any) -> str:
+                    try:
+                        return normalize_game_ref(value)
+                    except Exception:  # noqa: BLE001
+                        return str(value or "")
+
+                taken: set[int] = set()
+                for r in started:
+                    info = recipes.get(r) or recipes.get(_norm(r))
+                    if not isinstance(info, Mapping):
                         continue
-                    changed += 1
-                    if d > 0:
-                        added += d
-                    else:
-                        removed += -d
-                    totals[section] = totals.get(section, 0) + abs(d)
-                    if d > 0:
-                        # 0.7.1: приход — это почти всегда лут/награда миссии, не «расхождение».
-                        # Пишем в журнал как drop и НЕ засоряем «Сверку».
-                        self._emit(when, section, ref, d, "drop", source, "приход (лут/награда)", resolved=1)
-                    else:
-                        # 0.7.0: недостача — «необъяснённое» (крафт/продажа/трейд), в «Сверку».
-                        self._emit(when, section, ref, d, "snapshot", source, "сверка снимка", resolved=0)
+                    label = str(info.get("result") or r).rsplit("/", 1)[-1]
+                    wanted: list[Any] = [r] + list(info.get("ingredients") or [])
+                    for need_ref in wanted:
+                        nref = _norm(need_ref[0] if isinstance(need_ref, (list, tuple)) else need_ref)
+                        for i, (sec, rf, d) in enumerate(diffs):
+                            if i in taken or d >= 0:
+                                continue
+                            if _norm(rf) == nref:
+                                taken.add(i)
+                                craft[i] = ("craft_start", f"крафт: {label}")
+                                break
+                for r in claimed:
+                    info = recipes.get(r) or recipes.get(_norm(r))
+                    if not isinstance(info, Mapping):
+                        continue
+                    res_ref = _norm(info.get("result") or "")
+                    if not res_ref:
+                        continue
+                    for i, (sec, rf, d) in enumerate(diffs):
+                        if i in taken or d <= 0:
+                            continue
+                        if _norm(rf) == res_ref:
+                            taken.add(i)
+                            num = int(info.get("num") or 1)
+                            craft[i] = ("craft_claim", f"крафт готов: {res_ref.rsplit('/', 1)[-1]} ×{num}")
+                            break
+
+            for i, (section, ref, d) in enumerate(diffs):
+                changed += 1
+                if d > 0:
+                    added += d
+                else:
+                    removed += -d
+                totals[section] = totals.get(section, 0) + abs(d)
+                if i in craft:
+                    reason, detail = craft[i]
+                    self._emit(when, section, ref, d, reason, source, detail, resolved=1)
+                elif d > 0:
+                    # 0.7.1: приход — это почти всегда лут/награда миссии, не «расхождение».
+                    # Пишем в журнал как drop и НЕ засоряем «Сверку».
+                    self._emit(when, section, ref, d, "drop", source, "приход (лут/награда)", resolved=1)
+                else:
+                    # 0.7.0: недостача — «необъяснённое» (крафт/продажа/трейд), в «Сверку».
+                    self._emit(when, section, ref, d, "snapshot", source, "сверка снимка", resolved=0)
         with self.db.transaction():
             self.db.execute("DELETE FROM ledger_state")
             rows = []

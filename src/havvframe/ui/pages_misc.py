@@ -924,6 +924,8 @@ class SettingsPage(QWidget):
                 "reward": "награда релика",
                 "drop": "приход (лут/награда)",
                 "relic_open": "открытие релика",
+                "craft_start": "крафт (старт)",
+                "craft_claim": "крафт (готово)",
                 "snapshot": "сверка снимка",
                 "manual": "вручную",
                 "craft": "крафт",

@@ -179,3 +179,72 @@ def test_catalog_relics_for_reward(catalog, catalog_db):
     found = catalog.relics_for_reward(row["game_ref"])
     assert row["relic_uid"] in found
     assert catalog.relics_for_reward("") == []
+
+
+# --------------------------------------------------------------------------- 0.6.3: крафт
+RECIPE = "/Lotus/Types/Recipes/Components/BronzeSpectreBlueprint"
+RESULT = "/Lotus/Types/Restoratives/Consumable/BronzeSpectre"
+ING1 = "/Lotus/Types/Items/MiscItems/Salvage"
+ING2 = "/Lotus/Types/Items/MiscItems/Ferrite"
+CRAFT_RECIPES = {RECIPE: {"result": RESULT, "num": 10, "ingredients": [[ING1, 7500], [ING2, 5000]]}}
+
+
+def test_ledger_craft_start_and_claim(tmp_path, catalog_path):
+    """0.6.3: старт крафта → −чертёж/−ингредиенты (craft_start); claim → +результат."""
+    db = _make_db(tmp_path, catalog_path)
+    try:
+        led = InventoryLedger(db, clock=lambda: 100.0)
+        s0 = InventorySnapshot()
+        s0.stacks = {RECIPE: 1, ING1: 10000, ING2: 6000}
+        led.apply_snapshot(s0, "alecaframe", ts=100.0, recipes=CRAFT_RECIPES)
+
+        # крафт начат: списаны чертёж и ингредиенты, появился PendingRecipes
+        s1 = InventorySnapshot()
+        s1.stacks = {ING1: 2500, ING2: 1000}
+        s1.pending = {RECIPE: 123456}
+        led.apply_snapshot(s1, "alecaframe", ts=200.0, recipes=CRAFT_RECIPES)
+        assert led.unresolved() == []  # крафт объяснён, в «Сверку» не попал
+        ev = {e["ref"]: e for e in led.events(limit=10)}
+        assert ev[RECIPE]["reason"] == "craft_start" and ev[RECIPE]["delta"] == -1
+        assert ev[ING1]["delta"] == -7500 and ev[ING1]["reason"] == "craft_start"
+        assert ev[ING2]["delta"] == -5000 and ev[ING2]["reason"] == "craft_start"
+
+        # крафт получен: рецепт ушёл из PendingRecipes, пришло +10 результата
+        s2 = InventorySnapshot()
+        s2.stacks = {ING1: 2500, ING2: 1000, RESULT: 10}
+        led.apply_snapshot(s2, "alecaframe", ts=300.0, recipes=CRAFT_RECIPES)
+        assert led.unresolved() == []
+        ev2 = {e["ref"]: e for e in led.events(limit=10)}
+        assert ev2[RESULT]["reason"] == "craft_claim" and ev2[RESULT]["delta"] == 10
+        assert led.to_snapshot().stacks.get(RESULT) == 10
+    finally:
+        db.close()
+
+
+def test_ledger_craft_without_recipes_stays_unresolved(tmp_path, catalog_path):
+    """Без рецепта (или рецепт неизвестен) крафт не угадываем — недостача в «Сверке»."""
+    db = _make_db(tmp_path, catalog_path)
+    try:
+        led = InventoryLedger(db, clock=lambda: 100.0)
+        s0 = InventorySnapshot()
+        s0.stacks = {RECIPE: 1, ING1: 10000}
+        led.apply_snapshot(s0, "alecaframe", ts=100.0)
+        s1 = InventorySnapshot()
+        s1.stacks = {ING1: 2500}
+        s1.pending = {RECIPE: 1}
+        led.apply_snapshot(s1, "alecaframe", ts=200.0)  # recipes не передали
+        un = led.unresolved()
+        assert len(un) == 2 and all(e["reason"] == "snapshot" for e in un)
+    finally:
+        db.close()
+
+
+def test_recipes_asset_loaded():
+    from havvframe.core.recipes import load_recipes
+
+    recipes = load_recipes()
+    assert len(recipes) > 1000
+    info = recipes.get(RECIPE)
+    assert info is not None and info["num"] == 10
+    assert info["result"] == RESULT
+    assert [ING1, 7500] in info["ingredients"]

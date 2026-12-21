@@ -15,6 +15,8 @@ ROOT = Path(SPECPATH).resolve()  # noqa: F821 - provided by PyInstaller
 datas = [
     (str(ROOT / "assets" / "havvframe_catalog.sqlite"), "assets"),
     (str(ROOT / "assets" / "fixtures" / "reward_user_0324.png"), "assets/fixtures"),
+    # 0.6.3: рецепты крафта (WFCD/warframe-public-export-plus ExportRecipes) для LedgerX.
+    (str(ROOT / "assets" / "recipes.json"), "assets"),
 ]
 _ui_assets = ROOT / "assets" / "ui"
 if _ui_assets.is_dir():

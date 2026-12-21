@@ -1395,7 +1395,7 @@ WFM); на скриншоте дважды написано количество
 - **Скриншоты**: ui_settings_ledger.png, ui_aleca_banner.png.
 
 
-## 48. v0.7.0 (2026-12-21): LedgerX — «Сверка», ручные правки, списание открытого релика
+## 48. v0.6.1 (2026-12-21): LedgerX — «Сверка», ручные правки, списание открытого релика
 
 Продолжение плана (приоритет 1 — точность учёта), пункты 1 и 2.
 - **ledger.py**: `ledger_events.resolved` (+ALTER TABLE миграция), `_emit(resolved=)`, снапшот-диффы
@@ -1421,7 +1421,7 @@ WFM); на скриншоте дважды написано количество
 - **Скриншот**: ui_settings_ledger.png (Сверка + ручная правка).
 
 
-## 49. v0.7.1 (2026-12-21): «Сверка» — только недостача; приход (лут/награды) → drop
+## 49. v0.6.2 (2026-12-21): «Сверка» — только недостача; приход (лут/награды) → drop
 
 Фидбек: скриншот «СВЕРКА (8)» со строками «+1 Мистическая Инвестиция · награда», «+14 TauFornax…» —
 «это чо?». Причина: LedgerX пока не читает награды обычных миссий, поэтому новый снимок после
@@ -1435,3 +1435,19 @@ WFM); на скриншоте дважды написано количество
 - Причины журнала: `drop` → «приход (лут/награда)»; подсказка «Сверки» — про недостачу.
 - Тесты: +1 → 695 passed, 1 skipped; чистый клон — 685 passed, 11 skipped.
 - Скриншот ui_settings_ledger.png обновлён.
+
+
+## 50. v0.6.3 (2026-12-21): LedgerX — авто-учёт крафта; нумерация LedgerX = 0.6.x
+
+Запрос: «делай, только не 0.8.0 подписывай, а в пределах 0.6.0 работаем. 6 версия посвящена LedgerX».
+- **Нумерация**: 0.7.0 → 0.6.1, 0.7.1 → 0.6.2, текущий — 0.6.3 (код `__version__`, CHANGELOG, README,
+  PUBLISHING, architecture, ACCEPTANCE); теги v0.7.0/v0.7.1 → v0.6.1/v0.6.2; архивы 0.6.1/0.6.2.
+- **Крафт**: `ledger.apply_snapshot(..., recipes=)` — `pending`-дифф: появился рецепт →
+  `craft_start` (чертёж −1 + ингредиенты из recipes; `resolved=1`), исчез → `craft_claim` (+результат
+  ×num); неизвестный рецепт → недостача остаётся в «Сверке». `assets/recipes.json` (704 КБ, 2025
+  рецептов из WFCD/warframe-public-export-plus ExportRecipes; результат/num/ингредиенты,
+  нормализованные refs) + `core/recipes.py::load_recipes()`. `app`: `self.recipes`, передаётся в
+  `apply_snapshot`. spec/check_release whitelist, THIRD_PARTY. Журнал: craft_start/craft_claim.
+- **Тесты**: +3 → 698 passed, 1 skipped; чистый клон — 688 passed, 11 skipped.
+- **Smoke**: реальные pending (10 рецептов, включая EmberPrimeBlueprint, BronzeSpectreBlueprint)
+  найдены в recipes; BronzeSpectreBlueprint → BronzeSpectre ×10, Salvage 7500 + Ferrite 5000.
