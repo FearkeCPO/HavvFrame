@@ -17,7 +17,8 @@ def _app():
 def _prime_item(app):
     row = app.db.query_one(
         "SELECT id, ru_name, game_ref FROM items "
-        "WHERE is_prime = 1 AND game_ref IS NOT NULL AND game_ref != '' LIMIT 1"
+        "WHERE is_prime = 1 AND game_ref IS NOT NULL AND game_ref != '' "
+        "AND category IN ('prime_blueprint', 'prime_part') LIMIT 1"
     )
     assert row is not None
     return row
@@ -519,5 +520,144 @@ def test_cancel_404_already_gone_still_records_sale(temp_data_dir):
         assert app.ledger.state()["stack"].get(ref) == 3
         tx = app.ledger.plat_tx()
         assert tx and tx[0]["delta"] == 14 and tx[0]["qty"] == 2
+    finally:
+        app.shutdown()
+
+
+# --------------------------------------------------------------------------- 0.6.11: сеты и очереди недостач
+def test_set_sale_decrements_parts_not_built_root(temp_data_dir):
+    """0.6.11: продажа «Комплекта» списывает его blueprint-части, а не built-root (собранный фрейм)."""
+    app = _app()
+    try:
+        row = app.db.query_one("SELECT id, ru_name FROM items WHERE slug = 'frost_prime_set' LIMIT 1")
+        assert row is not None
+        set_id = row["id"]
+        parts = app.catalog.set_parts(set_id, include_root=False)
+        refs = [str(p["game_ref"]) for p in parts if p.get("game_ref")]
+        assert len(refs) >= 2 and all(int(p.get("qty_required") or 1) == 1 for p in parts)
+        root_ref = str((app.catalog.get_item(set_id) or {}).get("game_ref") or "")
+        assert root_ref and root_ref not in refs
+        app.ledger.clear()
+        snap = InventorySnapshot()
+        snap.stacks = {r: 1 for r in refs}
+        snap.equipment = {root_ref: 1}
+        app.ledger.apply_snapshot(snap, "seed")
+        order = {"id": "set1", "itemId": set_id, "type": "sell", "platinum": 120, "quantity": 1}
+        app._ledger_wf_sale(order, 1, explicit=True)
+        st = app.ledger.state()
+        for r in refs:
+            assert not st.get("stack", {}).get(r), r  # все части списаны
+        assert st.get("equip", {}).get(root_ref) == 1  # собранный фрейм не тронут
+        evs = [e for e in app.ledger.events(limit=20) if e["reason"] == "sale"]
+        assert len(evs) == len(refs)
+        assert {e["ref"] for e in evs} == set(refs)
+        assert all(e["delta"] == -1 for e in evs)
+        assert app.ledger.plat_tx()[0]["delta"] == 120
+        assert app.catalog.find_item_by_game_ref(root_ref) is not None
+    finally:
+        app.shutdown()
+
+
+def test_set_sale_with_qty_required(temp_data_dir):
+    """Комплект с парными частями (qty_required=2): продажа 1 сета списывает по 2 шт. каждой части."""
+    app = _app()
+    try:
+        row = app.db.query_one(
+            "SELECT sp.set_id AS id FROM set_parts sp WHERE sp.is_root = 0 AND sp.qty_required = 2 LIMIT 1"
+        )
+        assert row is not None
+        set_id = row["id"]
+        parts = app.catalog.set_parts(set_id, include_root=False)
+        refs = {str(p["game_ref"]): int(p.get("qty_required") or 1) for p in parts if p.get("game_ref")}
+        assert any(q == 2 for q in refs.values())
+        app.ledger.clear()
+        snap = InventorySnapshot()
+        snap.stacks = dict(refs)
+        app.ledger.apply_snapshot(snap, "seed")
+        name = str((app.catalog.get_item(set_id) or {}).get("ru_name") or "")
+        order = {"id": "set2", "itemId": set_id, "type": "sell", "platinum": 50, "quantity": 1}
+        app._ledger_wf_sale(order, 1, explicit=True)
+        st = app.ledger.state()
+        for r, need in refs.items():
+            assert not st.get("stack", {}).get(r), (r, need, name)
+        assert app.ledger.plat_tx()[0]["delta"] == 50
+    finally:
+        app.shutdown()
+
+
+def test_set_sale_resolves_snapshot_part_deficits(temp_data_dir):
+    """Снимок уже списал части сета (4 недостачи) → продажа сета закрывает их, не списывая дважды."""
+    app = _app()
+    try:
+        row = app.db.query_one("SELECT id FROM items WHERE slug = 'frost_prime_set' LIMIT 1")
+        set_id = row["id"]
+        parts = app.catalog.set_parts(set_id, include_root=False)
+        refs = [str(p["game_ref"]) for p in parts if p.get("game_ref")]
+        app.ledger.clear()
+        snap = InventorySnapshot()
+        snap.stacks = {r: 1 for r in refs}
+        app.ledger.apply_snapshot(snap, "seed")
+        snap2 = InventorySnapshot()  # части пропали → 4 недостачи
+        snap2.stacks = {}
+        app.ledger.apply_snapshot(snap2, "alecaframe")
+        assert len(app.ledger.unresolved()) == len(refs)
+        order = {"id": "set3", "itemId": set_id, "type": "sell", "platinum": 120, "quantity": 1}
+        app._ledger_wf_sale(order, 1, explicit=True)
+        assert app.ledger.unresolved() == []  # недостачи объяснены продажей сета
+        assert app.ledger.state().get("stack", {}) == {}  # и ничего не списано повторно
+        evs = [e for e in app.ledger.events(limit=20) if e["reason"] == "sale"]
+        assert {e["ref"] for e in evs} == set(refs) and all(e["delta"] == -1 for e in evs)
+    finally:
+        app.shutdown()
+
+
+def test_sale_after_aggregated_deficit_no_double_deduction(temp_data_dir):
+    """0.6.11: снимок записал общую недостачу −2, затем 2 продажи по 1 → state не уходит ниже."""
+    app = _app()
+    try:
+        item = _prime_item(app)
+        ref = item["game_ref"]
+        app.ledger.clear()
+        snap = InventorySnapshot()
+        snap.stacks = {ref: 5}
+        app.ledger.apply_snapshot(snap, "seed")
+        snap2 = InventorySnapshot()
+        snap2.stacks = {ref: 3}  # снимок уже списал 2
+        app.ledger.apply_snapshot(snap2, "alecaframe")
+        assert [e["delta"] for e in app.ledger.unresolved()] == [-2]
+        order = {"id": "ag1", "itemId": item["id"], "type": "sell", "platinum": 7, "quantity": 1}
+        app._ledger_wf_sale(order, 1, explicit=True)
+        assert app.ledger.state()["stack"].get(ref) == 3  # НЕ 2: снимок уже списал
+        un = app.ledger.unresolved()
+        assert len(un) == 1 and un[0]["delta"] == -1  # недостача уменьшилась на 1
+        app._ledger_wf_sale(order, 1, explicit=True)
+        assert app.ledger.state()["stack"].get(ref) == 3
+        assert app.ledger.unresolved() == []
+        evs = [e for e in app.ledger.events(limit=20) if e["reason"] == "sale"]
+        assert len(evs) == 2 and sum(e["delta"] for e in evs) == -2
+    finally:
+        app.shutdown()
+
+
+def test_sale_after_partial_deficit(temp_data_dir):
+    """0.6.11: снимок записал −1 (часть продажи), затем продажа 3 → всего −3, не −4."""
+    app = _app()
+    try:
+        item = _prime_item(app)
+        ref = item["game_ref"]
+        app.ledger.clear()
+        snap = InventorySnapshot()
+        snap.stacks = {ref: 5}
+        app.ledger.apply_snapshot(snap, "seed")
+        snap2 = InventorySnapshot()
+        snap2.stacks = {ref: 4}
+        app.ledger.apply_snapshot(snap2, "alecaframe")
+        assert [e["delta"] for e in app.ledger.unresolved()] == [-1]
+        order = {"id": "pd1", "itemId": item["id"], "type": "sell", "platinum": 5, "quantity": 3}
+        app._ledger_wf_sale(order, 3, explicit=True)
+        assert app.ledger.state()["stack"].get(ref) == 2  # 4 − (3 − 1) = 2
+        assert app.ledger.unresolved() == []
+        evs = [e for e in app.ledger.events(limit=20) if e["reason"] == "sale"]
+        assert sum(e["delta"] for e in evs) == -3
     finally:
         app.shutdown()

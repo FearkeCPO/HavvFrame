@@ -1568,3 +1568,20 @@ WFM); на скриншоте дважды написано количество
 - Тесты: +8 → 725 passed, 1 skipped; чистый клон — 715 passed, 11 skipped.
 - Осталось из code-review: сеты (фиктивный built-root ref) и сопоставление недостач по
   `abs(delta)==sold`.
+
+
+## 58. v0.6.11 (2026-12-21): продажа сета по частям; недостачи FIFO
+
+Два последних пункта code-review.
+- `app._ledger_wf_sale`: set-предмет (`is_set`/`category='set'`) → `catalog.set_parts(id,
+  include_root=False)` → по каждой части `add_event(..., −qty_required×sold, "sale")` (или
+  consume_deficits); built-root больше не трогается (собранный фрейм в `equip` остаётся). Нет
+  состава — fallback на прежний ref.
+- `ledger.consume_deficits(ref, units, reason='sale', detail=…)`: FIFO по unresolved-недостачам
+  ref: mag ≤ units → resolve_event; mag > units → delta уменьшается на units, объяснённая часть —
+  resolved-событием sale без изменения state; возвращает число объяснённых штук. `_ledger_wf_sale`:
+  explained = consume_deficits(...); remaining = qty − explained → add_event(−remaining, "sale").
+  Убрано точное совпадение `abs(delta)==sold` и `unresolved(limit=100)`.
+- Тесты (+5): сеты (части, не root; qty_required=2; недостачи частей), агрегированная недостача −2
+  + 2 продажи, частичная −1 + продажа 3. Итог 730 passed, 1 skipped; clone 720 passed, 11 skipped.
+- Все 11 находок ревью закрыты; эвристика «старая чужая недостача того же ref» остаётся.

@@ -791,6 +791,76 @@ class InventoryLedger:
         )
         return True
 
+    def consume_deficits(
+        self,
+        ref: str,
+        units: int,
+        *,
+        reason: str = "sale",
+        detail: str = "",
+        source: str = "wfmarket",
+    ) -> int:
+        """0.6.11: объяснить продажу очередью недостач ref (FIFO, старые первыми).
+
+        Списывает до ``units`` штук:
+        - недостача ≤ остатка → ``resolve_event`` (полностью объяснена);
+        - недостача больше остатка → её ``delta`` уменьшается на остаток (остаётся в «Сверке»),
+          а объяснённая часть пишется resolved-событием reason БЕЗ изменения ``ledger_state``
+          (снимок уже списал эти штуки).
+        Возвращает число объяснённых штук (0..units).
+        """
+        try:
+            left = int(units)
+        except (TypeError, ValueError):
+            return 0
+        if left <= 0 or not ref:
+            return 0
+        try:
+            rows = self.db.query(
+                "SELECT id, ts, section, delta FROM ledger_events "
+                "WHERE resolved = 0 AND delta < 0 AND ref = ? ORDER BY ts ASC, id ASC",
+                (ref,),
+            )
+        except Exception:  # noqa: BLE001
+            return 0
+        explained = 0
+        when = float(self._clock())
+        for row in rows:
+            if left <= 0:
+                break
+            try:
+                mag = abs(int(row.get("delta") or 0))
+            except (TypeError, ValueError):
+                continue
+            if mag <= 0:
+                continue
+            if mag <= left:
+                self.resolve_event(int(row["id"]), reason, detail)
+                left -= mag
+                explained += mag
+            else:
+                try:
+                    self.db.execute(
+                        "UPDATE ledger_events SET delta = ? WHERE id = ? AND resolved = 0",
+                        (-(mag - left), int(row["id"])),
+                    )
+                    self._emit(
+                        when,
+                        str(row.get("section") or "stack"),
+                        ref,
+                        -left,
+                        reason,
+                        source,
+                        detail,
+                        None,
+                        1,
+                    )
+                    explained += left
+                except Exception:  # noqa: BLE001
+                    pass
+                left = 0
+        return explained
+
     def set_qty(self, ref: str, qty: int, section: str = "stack", detail: str = "") -> bool:
         """0.7.0: ручная правка количества (событие manual с дельтой до нужного числа)."""
         if not ref:

@@ -1568,35 +1568,64 @@ class HavvFrameApp(QObject):
         if not name:
             name = iid or "?"
         detail = f"продажа WFM: {name} ×{int(sold)} за {total} пл."
-        section = ""
-        if ref:
+        # 0.6.11: цели списания. Для сета WFM продаётся «Комплект» — списываем его ЧАСТИ
+        # (blueprint'ы, qty_required×sold), а не built-root ref (в инвентаре его нет / он — собранный).
+        is_set = isinstance(item, dict) and (
+            bool(item.get("is_set")) or str(item.get("category") or "") == "set"
+        )
+        targets: list[tuple[str, int]] = []
+        if is_set and iid:
             try:
-                st = self.ledger.state()
-                for sec in ("stack", "upgrade", "equip"):
-                    if ref in st.get(sec, {}):
-                        section = sec
-                        break
+                from .core.catalog import normalize_game_ref as _ngr
+
+                parts = [
+                    p
+                    for p in (self.catalog.set_parts(iid, include_root=False) or [])
+                    if isinstance(p, dict)
+                ]
+                for pt in parts:
+                    pref = _ngr(pt.get("game_ref") or "")
+                    if pref:
+                        targets.append((pref, int(pt.get("qty_required") or 1) * int(sold)))
             except Exception:  # noqa: BLE001
-                section = ""
-            if not section:
-                section = "stack"
+                targets = []
+            if not targets and ref:
+                targets = [(ref, int(sold))]  # нет данных о составе — как раньше
+        elif ref:
+            targets = [(ref, int(sold))]
         applied = False
-        if ref:
+        for tref, tqty in targets:
+            if tqty <= 0:
+                continue
             try:
-                matched = None
-                for ev in self.ledger.unresolved(limit=100):
-                    if str(ev.get("ref")) == ref and int(ev.get("delta") or 0) < 0:
-                        if abs(int(ev.get("delta") or 0)) == int(sold):
-                            matched = ev
+                section = ""
+                try:
+                    st = self.ledger.state()
+                    for sec in ("stack", "upgrade", "equip"):
+                        if tref in st.get(sec, {}):
+                            section = sec
                             break
-                if matched is not None:
-                    # снимок уже списал предмет — не списываем второй раз, а объясняем недостачу.
-                    self.ledger.resolve_event(int(matched["id"]), "sale", detail=detail)
-                    applied = True
-                else:
-                    applied = bool(
-                        self.ledger.add_event(section, ref, -int(sold), "sale", "wfmarket", detail=detail)
+                except Exception:  # noqa: BLE001
+                    section = ""
+                if not section:
+                    section = "stack"
+                # 0.6.11: сначала объясняем существующие недостачи этого ref (FIFO, по штукам),
+                # остаток списываем новым событием sale. Снимок, пришедший раньше продажи, больше
+                # не даёт двойного списания (агрегированная/частичная недостача — тоже).
+                explained = 0
+                try:
+                    explained = int(
+                        self.ledger.consume_deficits(tref, tqty, reason="sale", detail=detail) or 0
                     )
+                except Exception:  # noqa: BLE001
+                    explained = 0
+                remaining = int(tqty) - explained
+                if remaining > 0 and self.ledger.add_event(
+                    section, tref, -remaining, "sale", "wfmarket", detail=detail
+                ):
+                    applied = True
+                elif explained > 0:
+                    applied = True
             except Exception:  # noqa: BLE001
                 log.debug("wf sale ledger update failed", exc_info=True)
         try:
