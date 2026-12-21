@@ -155,7 +155,7 @@ def nav_icon(kind: str, color: str = "#c9b88f", size: int = 18) -> QPixmap:
             )
     elif kind == "about":
         p.drawEllipse(c, 7.0 * u, 7.0 * u)
-        f = QFont("Oranienbaum", int(round(10.0 * u)))
+        f = QFont("Golos Text", int(round(10.0 * u)))
         f.setBold(True)
         p.setFont(f)
         p.setPen(QPen(QColor(color)))

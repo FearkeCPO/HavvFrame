@@ -151,12 +151,11 @@ the Market page). The logo is a trademark of Warframe.Market; it is not covered 
 and does not imply endorsement.
 
 
-## Fonts (0.7.0) — SIL Open Font License 1.1
+## Fonts (0.7.0; 0.7.1 — Oranienbaum убран) — SIL Open Font License 1.1
 
 | Шрифт | Файлы | Лицензия |
 |---|---|---|
-| Oranienbaum | `assets/fonts/Oranienbaum-Regular.ttf` | OFL 1.1 — `assets/fonts/OFL-Oranienbaum.txt` |
-| Cormorant SC | `assets/fonts/CormorantSC-SemiBold.ttf`, `CormorantSC-Bold.ttf` | OFL 1.1 — `assets/fonts/OFL-CormorantSC.txt` |
+| Cormorant SC (только вордмарк/логотип, 0.7.1) | `assets/fonts/CormorantSC-SemiBold.ttf`, `CormorantSC-Bold.ttf` | OFL 1.1 — `assets/fonts/OFL-CormorantSC.txt` |
 | Golos Text | `assets/fonts/GolosText-{Regular,Medium,SemiBold,Bold}.ttf` (статические инстансы variable-шрифта) | OFL 1.1 — `assets/fonts/OFL-GolosText.txt` |
 
-Источник: google/fonts (github.com/google/fonts, ofl/oranienbaum, ofl/cormorantsc, ofl/golostext).
+Источник: google/fonts (github.com/google/fonts, ofl/cormorantsc, ofl/golostext).

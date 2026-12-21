@@ -331,8 +331,8 @@ class ReportPage(QWidget):
         hl.addWidget(_section_title("СЕГОДНЯ"))
         big = QLabel(_rich("0 пл.", 28))
         big.setStyleSheet(
-            f"font-family: '{theme.FONT_DISPLAY}'; color: {theme.GOLD_BRIGHT}; font-size: 46px; "
-            "background: transparent;"
+            f"font-family: '{theme.FONT_BODY}'; color: {theme.GOLD_BRIGHT}; font-size: 44px; "
+            "font-weight: 700; background: transparent;"
         )
         hl.addWidget(big)
         sub = QLabel("")
@@ -358,8 +358,8 @@ class ReportPage(QWidget):
             lay.addWidget(_section_title(cap))
             b = QLabel(_rich("0 пл.", 18))
             b.setStyleSheet(
-                f"font-family: '{theme.FONT_DISPLAY}'; color: {theme.GOLD_BRIGHT}; "
-                "font-size: 28px; background: transparent;"
+                f"font-family: '{theme.FONT_BODY}'; color: {theme.GOLD_BRIGHT}; "
+                "font-size: 26px; font-weight: 700; background: transparent;"
             )
             lay.addWidget(b)
             s = QLabel("")
@@ -443,8 +443,8 @@ class ReportPage(QWidget):
         lb.addWidget(_section_title("БАЛАНС ПЛАТИНЫ"))
         self._balance_now_label = QLabel(_rich("Сейчас: — пл."))
         self._balance_now_label.setStyleSheet(
-            f"font-family: '{theme.FONT_DISPLAY}'; color: {theme.GOLD_BRIGHT}; font-size: 24px; "
-            "background: transparent;"
+            f"font-family: '{theme.FONT_BODY}'; color: {theme.GOLD_BRIGHT}; font-size: 22px; "
+            "font-weight: 700; background: transparent;"
         )
         lb.addWidget(self._balance_now_label)
         self._balance_label = QLabel("—")
@@ -579,8 +579,8 @@ class ReportPage(QWidget):
             big.setText(_rich(f"{sign}{_fmt_plat(earned)} пл.", 26 if key == "today" else 18))
             color = theme.GOLD_BRIGHT if earned > 0 else theme.TEXT_MUTED
             big.setStyleSheet(
-                f"font-family: '{theme.FONT_DISPLAY}'; color: {color}; "
-                f"font-size: {46 if key == 'today' else 28}px; background: transparent;"
+                f"font-family: '{theme.FONT_BODY}'; color: {color}; "
+                f"font-size: {44 if key == 'today' else 26}px; font-weight: 700; background: transparent;"
             )
             sub.setText(_rich(f"Потрачено: {_fmt_plat(spent)} пл. · операций: {cnt}"))
             cats = p.get("categories") or {}
@@ -612,14 +612,14 @@ class ReportPage(QWidget):
         if now_bal is None:
             self._balance_now_label.setText(_rich("Сейчас: — пл."))
             self._balance_now_label.setStyleSheet(
-                f"font-family: '{theme.FONT_DISPLAY}'; color: {theme.TEXT_MUTED}; font-size: 24px; "
-                "background: transparent;"
+                f"font-family: '{theme.FONT_BODY}'; color: {theme.TEXT_MUTED}; font-size: 22px; "
+                "font-weight: 700; background: transparent;"
             )
         else:
             self._balance_now_label.setText(_rich(f"Сейчас: {_fmt_plat(now_bal)} пл."))
             self._balance_now_label.setStyleSheet(
-                f"font-family: '{theme.FONT_DISPLAY}'; color: {theme.GOLD_BRIGHT}; font-size: 24px; "
-                "background: transparent;"
+                f"font-family: '{theme.FONT_BODY}'; color: {theme.GOLD_BRIGHT}; font-size: 22px; "
+                "font-weight: 700; background: transparent;"
             )
 
         def _sg(v: Any) -> str:

@@ -570,8 +570,8 @@ class MarketPage(QWidget):
         line.setSpacing(6)
         price_lbl = QLabel(f"{price} пл.")
         price_lbl.setStyleSheet(
-            f"font-family: '{theme.FONT_DISPLAY}'; color: {theme.GOLD_BRIGHT if not hidden else theme.TEXT_DIM}; "
-            "font-size: 17px; background: transparent;"
+            f"font-family: '{theme.FONT_BODY}'; color: {theme.GOLD_BRIGHT if not hidden else theme.TEXT_DIM}; "
+            "font-size: 16px; font-weight: 700; background: transparent;"
         )
         line.addWidget(price_lbl)
         qty_lbl = QLabel(f"×{qty} шт.")

@@ -57,8 +57,8 @@ class WelcomeDialog(QDialog):
 
         title = QLabel("HavvFrame")
         title.setStyleSheet(
-            f"font-family: '{theme.FONT_DISPLAY}'; color: {theme.GOLD_BRIGHT}; font-size: 38px; "
-            "background: transparent;"
+            f"font-family: '{theme.FONT_WORDMARK}'; color: {theme.GOLD_BRIGHT}; font-size: 38px; "
+            "font-weight: 700; letter-spacing: 1.5px; background: transparent;"
         )
         root.addWidget(title)
         sub = QLabel(
@@ -79,8 +79,8 @@ class WelcomeDialog(QDialog):
             num.setFixedWidth(34)
             num.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
             num.setStyleSheet(
-                f"font-family: '{theme.FONT_DISPLAY}'; color: {theme.GOLD}; font-size: 26px; "
-                "background: transparent;"
+                f"font-family: '{theme.FONT_BODY}'; color: {theme.GOLD}; font-size: 22px; "
+                "font-weight: 700; background: transparent;"
             )
             row.addWidget(num)
             col = QVBoxLayout()

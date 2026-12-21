@@ -1,7 +1,7 @@
-"""HavvFrame UI theme — 0.7.0 «Тёмный Орокин».
+"""HavvFrame UI theme — 0.7.0 «Тёмный Орокин» (0.7.1: читаемые шрифты).
 
-Тёплый обсидиан + золото + слоновая кость; орокинская антиква для заголовков
-(Oranienbaum), малые капители (Cormorant SC) для секций и Golos Text для текста.
+Тёплый обсидиан + золото + слоновая кость. Весь интерфейс и цифры — Golos Text;
+антиква (Cormorant SC) осталась только в логотипе-вордмарке «HavvFrame».
 Все цвета / типографика / компоненты живут здесь; страницы используют токены.
 """
 from __future__ import annotations
@@ -42,8 +42,11 @@ LISTED_ACCENT = "#5fb7c0"
 
 # --------------------------------------------------------------------------- typography
 FONT_BODY = "Golos Text"
-FONT_DISPLAY = "Oranienbaum"
-FONT_CAPS = "Cormorant SC"
+#: 0.7.1: заголовки/цифры — тот же читаемый Golos Text (антиква в мелком кегле не читалась).
+FONT_DISPLAY = "Golos Text"
+FONT_CAPS = "Golos Text"
+#: 0.7.1: антиква — только для логотипа-вордмарка «HavvFrame» (крупный, с трекингом).
+FONT_WORDMARK = "Cormorant SC"
 
 #: шкала (px) — 6 ступеней вместо 18
 TYPE_MICRO = 10.5
@@ -121,6 +124,7 @@ def _tokens() -> dict[str, str]:
         "FONT_BODY": FONT_BODY,
         "FONT_DISPLAY": FONT_DISPLAY,
         "FONT_CAPS": FONT_CAPS,
+        "FONT_WORDMARK": FONT_WORDMARK,
         "CHECK_URL": _CHECK_URL,
         "CHEVRON_URL": _CHEVRON_URL,
     }
@@ -142,9 +146,9 @@ QFrame#userChip:hover { background: $BG_CARD_HOVER; border-color: $GOLD_DIM; }
 QFrame#marketCard { background: $BG_CARD; border: 1px solid $BORDER; border-radius: 12px; }
 QFrame#marketCard:hover { background: $BG_CARD_HOVER; border-color: $GOLD_DIM; }
 QFrame#marketCard[active="true"] { background: $BG_ACTIVE; border-color: $GOLD_DIM; }
-QLabel#brand { font-family: "$FONT_CAPS"; color: $GOLD_BRIGHT; font-size: 23px; font-weight: 700; letter-spacing: 1.6px; }
+QLabel#brand { font-family: "$FONT_WORDMARK"; color: $GOLD_BRIGHT; font-size: 23px; font-weight: 700; letter-spacing: 1.6px; }
 QLabel#brandSub { color: $TEXT_MUTED; font-size: 10px; letter-spacing: 0.4px; }
-QLabel#navSection { font-family: "$FONT_CAPS"; color: $GOLD_DIM; font-size: 13px; font-weight: 600; letter-spacing: 1.8px; }
+QLabel#navSection { font-family: "$FONT_BODY"; color: $TEXT_DIM; font-size: 11px; font-weight: 700; letter-spacing: 1.2px; }
 QPushButton#nav {
     background: transparent; border: none; border-left: 3px solid transparent;
     border-radius: 8px; padding: 9px 12px; text-align: left; color: $TEXT_DIM;
@@ -309,11 +313,11 @@ QFrame#card[selected="true"] { background: $BG_ACTIVE; border: 1px solid $GOLD_B
 QFrame#card[listed="true"][selected="true"] { background: $BG_ACTIVE; border: 1px solid $GOLD_BRIGHT; }
 
 /* ---------- labels ---------- */
-QLabel#pageTitle { font-family: "$FONT_DISPLAY"; color: $TEXT; font-size: 30px; font-weight: 400; letter-spacing: 0.4px; }
+QLabel#pageTitle { font-family: "$FONT_BODY"; color: $TEXT; font-size: 28px; font-weight: 700; letter-spacing: 0.2px; }
 QLabel#pageSub { color: $TEXT_DIM; font-size: 12px; }
 QLabel#field { color: $TEXT_DIM; font-size: 12px; }
 QLabel#hint { color: $TEXT_MUTED; font-size: 11px; }
-QLabel#tileValue { font-family: "$FONT_DISPLAY"; color: $TEXT; font-size: 22px; font-weight: 400; }
+QLabel#tileValue { font-family: "$FONT_BODY"; color: $TEXT; font-size: 22px; font-weight: 700; }
 QLabel#tileCaption { color: $TEXT_MUTED; font-size: 11px; }
 QLabel#gold { color: $GOLD_BRIGHT; font-weight: 700; }
 QLabel#dim { color: $TEXT_DIM; }
@@ -347,7 +351,7 @@ QSS = Template(_QSS_TEMPLATE).substitute(_tokens())
 # --------------------------------------------------------------------------- dialog / admin styles
 _DIALOG_EXTRA = r"""
 QDialog { background: $BG; }
-QLabel#dialogTitle { font-family: "$FONT_DISPLAY"; font-size: 23px; font-weight: 400; color: $GOLD_BRIGHT; letter-spacing: 0.3px; }
+QLabel#dialogTitle { font-family: "$FONT_BODY"; font-size: 21px; font-weight: 700; color: $GOLD_BRIGHT; letter-spacing: 0.2px; }
 QLabel#subtitle { color: $TEXT_DIM; font-size: 12px; }
 QLabel#summary { color: $TEXT; font-size: 13px; font-weight: 600; }
 QLabel#safety { color: $TEXT_MUTED; font-size: 11px; }
@@ -358,9 +362,9 @@ DIALOG_QSS = QSS + Template(_DIALOG_EXTRA).substitute(_tokens())
 
 _ADMIN_EXTRA = r"""
 QWidget { background: $BG; color: $TEXT; font-size: 13px; }
-QLabel#title { font-family: "$FONT_DISPLAY"; font-size: 24px; font-weight: 400; color: $GOLD_BRIGHT; }
+QLabel#title { font-family: "$FONT_BODY"; font-size: 24px; font-weight: 700; color: $GOLD_BRIGHT; }
 QLabel#subtitle { color: $TEXT_DIM; font-size: 12px; }
-QLabel#section { color: $GOLD_DIM; font-family: "$FONT_CAPS"; font-size: 13px; font-weight: 600; letter-spacing: 1.4px; }
+QLabel#section { color: $TEXT_DIM; font-family: "$FONT_BODY"; font-size: 11px; font-weight: 700; letter-spacing: 1.2px; }
 QLabel#field { color: $TEXT_DIM; font-size: 12px; }
 QLabel#hint { color: $TEXT_MUTED; font-size: 11px; }
 QLabel#status { color: $TEXT; font-size: 13px; }

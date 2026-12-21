@@ -1614,3 +1614,16 @@ WFM); на скриншоте дважды написано количество
 - **Доки**: docs/DESIGN.md (токены/шрифты/компоненты/принципы), THIRD_PARTY (OFL-шрифты).
 - **Осталось на 0.7.1**: Инвентарь (таблица с шапками/цена-герой), Реликвии, Настройки, About,
   диалоги продажи (единый шаблон), светлая тема «Светлый Орокин».
+
+
+## 60. v0.7.1 (2026-12-22): читаемые шрифты — Golos Text во всём UI
+
+Фидбек: «шрифты совсем калл… нечитаемые» (Cormorant SC в секциях 11–13 px и Oranienbaum в цифрах).
+- `theme.FONT_DISPLAY = FONT_CAPS = "Golos Text"`; добавлен `FONT_WORDMARK = "Cormorant SC"` —
+  только `#brand` (и заголовок WelcomeDialog).
+- QSS: pageTitle 28/700, tileValue 22/700, dialogTitle 21/700, admin title 24/700,
+  navSection → Golos 11/700 caps letter-spacing 1.2 (был Cormorant 13/600);
+  inline-стили «Платины» (hero 44/700, неделя/месяц 26/700, баланс 22/700), цена в «Моих
+  ордерах» — Golos 16/700; `welcome` numerals Golos 22/700; `icons` «i» — Golos.
+- Oranienbaum-Regular.ttf + OFL-Oranienbaum.txt удалены; THIRD_PARTY/DESIGN обновлены.
+- Скриншоты пересняты; 732 passed, 1 skipped; клон 722 passed, 11 skipped.

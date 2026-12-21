@@ -45,7 +45,7 @@ class MainWindow(QWidget):
 
     def __init__(self, controller: Any) -> None:
         super().__init__()
-        theme.load_fonts()  # 0.7.0: Oranienbaum / Cormorant SC / Golos Text
+        theme.load_fonts()  # 0.7.0: Golos Text (UI) + Cormorant SC (wordmark)
         self._controller = controller
         self._tray: Optional[Any] = None
         self._tray_notified = False
