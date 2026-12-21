@@ -340,3 +340,47 @@ def test_platinum_report_buckets(tmp_path, catalog_path):
         assert empty["has_data"] is False and empty["today"]["earned"] == 0
     finally:
         db.close()
+
+
+def test_platinum_report_balance_and_stats(tmp_path, catalog_path):
+    """0.6.7: баланс из снимков (Δ, неучтено) + рекорды/серии/средний чек."""
+    import time as _time
+
+    db = _make_db(tmp_path, catalog_path)
+    try:
+        led = InventoryLedger(db)
+        now = _time.mktime((2026, 12, 23, 15, 0, 0, 0, 0, -1))
+        # продажи: сегодня 14+30, вчера 40, позавчера 12; расход сегодня −20
+        led.add_plat(14, "prime_junk", "X", 2, 7, ts=now - 3600)
+        led.add_plat(30, "trade", "Y", 1, 30, ts=now - 1800)
+        led.add_plat(40, "trade", "W", 1, 40, ts=now - 86400)
+        led.add_plat(12, "trade", "Q", 1, 12, ts=now - 2 * 86400)
+        led.add_plat(-20, "purchase", "Z", 1, 20, ts=now - 600)
+        # балансы из снимков: 400 (3 дня назад) → 486 (минуту назад)
+        s = InventorySnapshot()
+        s.stacks = {"/x": 1}
+        s.platinum = 400
+        led.apply_snapshot(s, "alecaframe", ts=now - 3 * 86400)
+        s2 = InventorySnapshot()
+        s2.stacks = {"/x": 1}
+        s2.platinum = 486
+        led.apply_snapshot(s2, "alecaframe", ts=now - 60)
+        rep = led.platinum_report(now=now)
+        assert rep["balance_now"] == 486
+        t = rep["today"]
+        assert (t["earned"], t["spent"], t["income_count"], t["expense_count"]) == (44, 20, 2, 1)
+        assert t["balance_start"] == 400 and t["balance_end"] == 486
+        assert t["balance_delta"] == 86
+        assert t["unexplained"] == 86 - (44 - 20)  # 62 — неучтено (например, покупки)
+        st = rep["stats"]
+        assert st["avg_check_month"] == 24.0  # 96 / 4 продажи
+        assert st["best_sale"]["delta"] == 40 and st["best_sale"]["item"] == "W"
+        assert st["best_day"]["earned"] == 44 and st["best_day"]["day"] == "23.12"
+        assert st["streak"] == 3 and st["best_streak"] == 3
+        # месяц: те же 96, баланс 400 → 486
+        assert rep["month"]["earned"] == 96 and rep["month"]["balance_delta"] == 86
+        assert rep["month"]["balance_partial"] is True  # снимка до 1-го числа нет
+        assert t["balance_partial"] is False
+        assert t["expense_categories"] == {"purchase": 20}
+    finally:
+        db.close()

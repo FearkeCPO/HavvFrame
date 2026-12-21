@@ -223,6 +223,17 @@ class FakeController:
         self.calls.append(("manual_set_qty", str(ref), int(qty)))
         return True
 
+    def add_manual_plat(self, delta: int, category: str = "", item: str = "", note: str = "") -> bool:
+        self.calls.append(("add_manual_plat", int(delta), str(category), str(item)))
+        return True
+
+    def set_platinum_goals(self, day: Any = None, week: Any = None, month: Any = None) -> None:
+        for key, val in (("platinum_goal_day", day), ("platinum_goal_week", week),
+                         ("platinum_goal_month", month)):
+            if val is not None:
+                setattr(self.config, key, max(0, int(val)))
+        self.calls.append(("set_platinum_goals", day, week, month))
+
     def platinum_report(self) -> dict[str, Any]:
         data = getattr(self, "platinum_report_data", None)
         if isinstance(data, dict):

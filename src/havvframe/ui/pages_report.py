@@ -10,17 +10,21 @@ from typing import Any, Optional
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
 from . import theme
-from .pages_misc import _card, _section_title
+from .pages_misc import _card, _section_title, controller_cfg
 
 __all__ = ["ReportPage"]
 
@@ -116,6 +120,125 @@ class ReportPage(QWidget):
             cards.addWidget(c, 1)
         root.addLayout(cards)
 
+        # 0.6.7: баланс платины (из снимков AlecaFrame)
+        cb = _card()
+        lb = QVBoxLayout(cb)
+        lb.setContentsMargins(16, 12, 16, 12)
+        lb.setSpacing(6)
+        lb.addWidget(_section_title("БАЛАНС ПЛАТИНЫ"))
+        self._balance_now_label = QLabel("Сейчас: — пл.")
+        self._balance_now_label.setStyleSheet(
+            f"color: {theme.GOLD_BRIGHT}; font-size: 15px; font-weight: 700;"
+        )
+        lb.addWidget(self._balance_now_label)
+        self._balance_label = QLabel("—")
+        self._balance_label.setObjectName("hint")
+        self._balance_label.setWordWrap(True)
+        lb.addWidget(self._balance_label)
+        root.addWidget(cb)
+
+        # 0.6.7: цели (день / неделя / месяц) + прогресс
+        cg = _card()
+        lg = QVBoxLayout(cg)
+        lg.setContentsMargins(16, 12, 16, 12)
+        lg.setSpacing(6)
+        lg.addWidget(_section_title("ЦЕЛИ"))
+        self._goal_spins: dict[str, QSpinBox] = {}
+        self._goal_progs: dict[str, QProgressBar] = {}
+        self._goal_txts: dict[str, QLabel] = {}
+        self._goals_loading = False
+        for gk, glabel in (("day", "День"), ("week", "Неделя"), ("month", "Месяц")):
+            gr = QHBoxLayout()
+            gr.setSpacing(8)
+            gl = QLabel(glabel)
+            gl.setFixedWidth(58)
+            gl.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 12px;")
+            gr.addWidget(gl)
+            gs = QSpinBox()
+            gs.setRange(0, 999999)
+            gs.setSingleStep(10)
+            gs.setSuffix(" пл.")
+            gs.setSpecialValueText("выкл")
+            gs.setFixedWidth(120)
+            gs.valueChanged.connect(lambda _v, k=gk: self._on_goal_changed(k))
+            gr.addWidget(gs)
+            gp = QProgressBar()
+            gp.setRange(0, 100)
+            gp.setValue(0)
+            gp.setTextVisible(False)
+            gp.setFixedHeight(8)
+            gp.setStyleSheet(
+                f"QProgressBar {{ background: {theme.BG_PANEL}; border: none; border-radius: 4px; }}"
+                f" QProgressBar::chunk {{ background: {theme.GOLD}; border-radius: 4px; }}"
+            )
+            gr.addWidget(gp, 1)
+            gt = QLabel("цель не задана")
+            gt.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11.5px;")
+            gt.setFixedWidth(150)
+            gr.addWidget(gt)
+            lg.addLayout(gr)
+            self._goal_spins[gk] = gs
+            self._goal_progs[gk] = gp
+            self._goal_txts[gk] = gt
+        gh = QLabel("0 = выкл. При достижении цели придёт уведомление («Дневная цель выполнена»).")
+        gh.setObjectName("hint")
+        gh.setWordWrap(True)
+        lg.addWidget(gh)
+        root.addWidget(cg)
+
+        # 0.6.7: рекорды и серии
+        cr = _card()
+        lr = QVBoxLayout(cr)
+        lr.setContentsMargins(16, 12, 16, 12)
+        lr.setSpacing(6)
+        lr.addWidget(_section_title("РЕКОРДЫ И СЕРИИ"))
+        self._records_label = QLabel("— пока пусто")
+        self._records_label.setObjectName("hint")
+        self._records_label.setWordWrap(True)
+        lr.addWidget(self._records_label)
+        root.addWidget(cr)
+
+        # 0.6.7: ручная операция (расход/доход)
+        cm = _card()
+        lm = QVBoxLayout(cm)
+        lm.setContentsMargins(16, 12, 16, 12)
+        lm.setSpacing(6)
+        lm.addWidget(_section_title("РУЧНАЯ ОПЕРАЦИЯ"))
+        mr = QHBoxLayout()
+        mr.setSpacing(6)
+        self._manual_pl_kind = QComboBox()
+        self._manual_pl_kind.addItem("− Расход", -1)
+        self._manual_pl_kind.addItem("+ Доход", 1)
+        mr.addWidget(self._manual_pl_kind)
+        self._manual_pl_amount = QSpinBox()
+        self._manual_pl_amount.setRange(1, 999999)
+        self._manual_pl_amount.setSuffix(" пл.")
+        self._manual_pl_amount.setFixedWidth(110)
+        mr.addWidget(self._manual_pl_amount)
+        self._manual_pl_cat = QComboBox()
+        self._manual_pl_cat.addItem("покупки", "purchase")
+        self._manual_pl_cat.addItem("трейд", "trade")
+        self._manual_pl_cat.addItem("прочее", "other")
+        mr.addWidget(self._manual_pl_cat)
+        self._manual_pl_item = QLineEdit()
+        self._manual_pl_item.setObjectName("field")
+        self._manual_pl_item.setPlaceholderText("предмет / комментарий (необязательно)")
+        mr.addWidget(self._manual_pl_item, 1)
+        self._btn_manual_pl = QPushButton("Записать")
+        self._btn_manual_pl.setObjectName("ghost")
+        self._btn_manual_pl.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_manual_pl.clicked.connect(self._on_manual_pl_added)
+        mr.addWidget(self._btn_manual_pl)
+        lm.addLayout(mr)
+        mh = QLabel(
+            "Ручной ввод: покупки (слоты, бустеры, маркет), трейды, прочее — то, что не ловится "
+            "автоматически. Расходы идут в «Потрачено» и в категорию «покупки»."
+        )
+        mh.setObjectName("hint")
+        mh.setWordWrap(True)
+        lm.addWidget(mh)
+        root.addWidget(cm)
+
         c2 = _card()
         l2 = QVBoxLayout(c2)
         l2.setContentsMargins(16, 12, 16, 12)
@@ -162,6 +285,9 @@ class ReportPage(QWidget):
             except Exception:  # noqa: BLE001
                 rep = {}
         self._fill_periods(rep)
+        self._fill_balance(rep)
+        self._fill_goals(rep)
+        self._fill_records(rep)
         self._fill_days(rep)
         self._fill_top(rep)
         self._fill_recent(rep)
@@ -188,6 +314,10 @@ class ReportPage(QWidget):
             for ck, v in cats.items():
                 if ck not in ("prime_junk", "trade") and int(v or 0):
                     parts.append(f"{_CATEGORY_RU.get(str(ck), str(ck))} {_fmt_plat(v)}")
+            exp_cats = p.get("expense_categories") or {}
+            for ck, v in exp_cats.items():
+                if int(v or 0):
+                    parts.append(f"{_CATEGORY_RU.get(str(ck), str(ck))} −{_fmt_plat(v)}")
             if key != "today":
                 try:
                     avg = earned / max(1, int(days))
@@ -287,3 +417,151 @@ class ReportPage(QWidget):
             except Exception:  # noqa: BLE001
                 continue
         self._recent_label.setText("\n".join(lines) or "— пока пусто")
+
+    # ------------------------------------------------------------------ 0.6.7
+    def _fill_balance(self, rep: dict[str, Any]) -> None:
+        now_bal = rep.get("balance_now")
+        if now_bal is None:
+            self._balance_now_label.setText("Сейчас: — пл. (нужен снимок AlecaFrame)")
+            self._balance_now_label.setStyleSheet(
+                f"color: {theme.TEXT_MUTED}; font-size: 15px; font-weight: 700;"
+            )
+        else:
+            self._balance_now_label.setText(f"Сейчас: {_fmt_plat(now_bal)} пл.")
+            self._balance_now_label.setStyleSheet(
+                f"color: {theme.GOLD_BRIGHT}; font-size: 15px; font-weight: 700;"
+            )
+
+        def _sg(v: Any) -> str:
+            try:
+                n = int(v)
+            except (TypeError, ValueError):
+                return "?"
+            return ("+" if n > 0 else "") + _fmt_plat(n)
+
+        lines: list[str] = []
+        for key, name in (("today", "Сегодня"), ("week", "За неделю"), ("month", "За месяц")):
+            p = rep.get(key) or {}
+            b0 = p.get("balance_start")
+            b1 = p.get("balance_end")
+            bd = p.get("balance_delta")
+            un = p.get("unexplained")
+            if b0 is None or b1 is None or bd is None:
+                lines.append(f"{name}: нет данных о балансе на начало периода")
+                continue
+            s = (
+                f"{name}: {_fmt_plat(b0)} → {_fmt_plat(b1)} (Δ {_sg(bd)}) · "
+                f"учтено +{_fmt_plat(p.get('earned'))}/−{_fmt_plat(p.get('spent'))}"
+            )
+            if un is not None:
+                s += f" · неучтено {_sg(un)}"
+            lines.append(s)
+        if now_bal is None:
+            lines.append(
+                "Баланс берётся из снимков AlecaFrame (Prefs: платина); пока снимков нет — "
+                "только учтённые операции."
+            )
+        self._balance_label.setText("\n".join(lines) or "— пока пусто")
+
+    def _fill_goals(self, rep: dict[str, Any]) -> None:
+        cfg = controller_cfg(self._controller)
+        goals = {
+            "day": int(getattr(cfg, "platinum_goal_day", 0) or 0),
+            "week": int(getattr(cfg, "platinum_goal_week", 0) or 0),
+            "month": int(getattr(cfg, "platinum_goal_month", 0) or 0),
+        }
+        earned = {
+            "day": int((rep.get("today") or {}).get("earned") or 0),
+            "week": int((rep.get("week") or {}).get("earned") or 0),
+            "month": int((rep.get("month") or {}).get("earned") or 0),
+        }
+        self._goals_loading = True
+        try:
+            for k in ("day", "week", "month"):
+                g = goals[k]
+                e = earned[k]
+                sp = self._goal_spins[k]
+                if sp.value() != g:
+                    sp.blockSignals(True)
+                    sp.setValue(g)
+                    sp.blockSignals(False)
+                pr = self._goal_progs[k]
+                tx = self._goal_txts[k]
+                if g > 0:
+                    pr.setRange(0, g)
+                    pr.setValue(min(e, g))
+                    done = e >= g
+                    tx.setText(
+                        ("выполнено: " if done else "")
+                        + f"{_fmt_plat(e)} / {_fmt_plat(g)} пл."
+                    )
+                    tx.setStyleSheet(
+                        f"color: {theme.GREEN if done else theme.TEXT_DIM}; font-size: 11.5px; font-weight: 600;"
+                    )
+                else:
+                    pr.setRange(0, 1)
+                    pr.setValue(0)
+                    tx.setText("цель не задана")
+                    tx.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11.5px;")
+        finally:
+            self._goals_loading = False
+
+    def _on_goal_changed(self, key: str) -> None:
+        if getattr(self, "_goals_loading", False):
+            return
+        try:
+            val = int(self._goal_spins[key].value())
+        except Exception:  # noqa: BLE001
+            return
+        fn = getattr(self._controller, "set_platinum_goals", None)
+        if callable(fn):
+            try:
+                fn(**{key: val})
+            except Exception:  # noqa: BLE001
+                pass
+        self.refresh()
+
+    def _fill_records(self, rep: dict[str, Any]) -> None:
+        if not rep.get("has_data"):
+            self._records_label.setText("— пока пусто")
+            return
+        st = rep.get("stats") or {}
+        parts: list[str] = []
+        try:
+            avg = float(st.get("avg_check_month") or 0)
+            parts.append(f"Средний чек (месяц): {avg:.1f} пл.")
+        except Exception:  # noqa: BLE001
+            pass
+        bs = st.get("best_sale")
+        if isinstance(bs, dict):
+            parts.append(f"Лучшая сделка: +{_fmt_plat(bs.get('delta'))} пл. — {bs.get('item')}")
+        bd = st.get("best_day")
+        if isinstance(bd, dict):
+            parts.append(f"Лучший день: {bd.get('day')} — {_fmt_plat(bd.get('earned'))} пл.")
+        parts.append(f"Серия: {int(st.get('streak') or 0)} дн. (рекорд {int(st.get('best_streak') or 0)})")
+        self._records_label.setText(" · ".join(parts))
+
+    def _on_manual_pl_added(self) -> None:
+        try:
+            sign = int(self._manual_pl_kind.currentData() or -1)
+        except Exception:  # noqa: BLE001
+            sign = -1
+        amount = int(self._manual_pl_amount.value())
+        try:
+            cat = str(self._manual_pl_cat.currentData() or "purchase")
+        except Exception:  # noqa: BLE001
+            cat = "purchase"
+        item = str(self._manual_pl_item.text() or "").strip()
+        if not item:
+            item = "Покупка" if sign < 0 else "Доход"
+        fn = getattr(self._controller, "add_manual_plat", None)
+        if callable(fn):
+            try:
+                fn(sign * amount, cat, item, "")
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self._manual_pl_item.setText("")
+        except Exception:  # noqa: BLE001
+            pass
+        self.refresh()

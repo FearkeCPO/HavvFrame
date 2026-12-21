@@ -56,6 +56,10 @@ class AppConfig:
     ledger_enabled: bool = True
     #: 0.6.0: снимок AlecaFrame старше N дней считается неактуальным.
     alecaframe_max_age_days: int = 10
+    #: 0.6.7: цели по платине для «Отчётности» и уведомлений (0 = выкл).
+    platinum_goal_day: int = 0
+    platinum_goal_week: int = 0
+    platinum_goal_month: int = 0
     #: 0.6.0 LedgerX: источник инвентаря — «alecaframe» (по умолчанию) или «ledgerx».
     inventory_mode: str = "alecaframe"
     #: 0.6.0: вести собственный учёт LedgerX в фоне (shadow ledger).

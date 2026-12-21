@@ -1913,3 +1913,60 @@ def test_report_page_platinum_metrics(new_window):
     assert page._days_box.count() == 1  # «пока нет продаж за 14 дней»
     # кнопка «Обновить» не падает
     page._btn_refresh.click()
+
+
+def test_report_goals_and_manual_ops(new_window):
+    """0.6.7: цели с прогрессом + ручная операция «− Расход» на странице «Отчётность»."""
+    from PySide6.QtWidgets import QProgressBar
+
+    w = new_window
+    ctrl = w._controller
+    ctrl.platinum_report_data = {
+        "ts": 1_700_000_000,
+        "today": {"earned": 14, "spent": 0, "net": 14, "count": 1, "income_count": 1,
+                  "categories": {"prime_junk": 14}, "top": [],
+                  "balance_start": 400, "balance_end": 486, "balance_delta": 86, "unexplained": 62},
+        "week": {"earned": 84, "spent": 0, "net": 84, "count": 3, "income_count": 3,
+                 "categories": {"prime_junk": 14, "trade": 70}, "top": [],
+                 "balance_start": 400, "balance_end": 486, "balance_delta": 86, "unexplained": 2},
+        "month": {"earned": 120, "spent": 20, "net": 100, "count": 5, "income_count": 4,
+                  "categories": {"prime_junk": 40, "trade": 80}, "top": [],
+                  "balance_start": 400, "balance_end": 486, "balance_delta": 86, "unexplained": -14},
+        "all_time": {"earned": 200, "spent": 20, "net": 180, "count": 8, "categories": {}, "top": []},
+        "series": [{"day": "21.12", "ts": 0, "earned": 14, "spent": 0}],
+        "recent": [{"ts": 1_700_000_000, "delta": 14, "category": "prime_junk",
+                    "item": "X", "qty": 2, "unit_price": 7, "note": ""}],
+        "has_data": True, "balance_now": 486,
+        "stats": {"avg_check_month": 30.0,
+                  "best_sale": {"delta": 80, "item": "Джайра Прайм: Система", "ts": 1},
+                  "best_day": {"day": "21.12", "earned": 65},
+                  "streak": 3, "best_streak": 5},
+    }
+    ctrl.config.platinum_goal_day = 10
+    ctrl.config.platinum_goal_week = 100
+    ctrl.config.platinum_goal_month = 0
+    w.show_page("report")
+    page = w._report_page
+    assert "486" in page._balance_now_label.text()
+    assert "400" in page._balance_label.text() and "неучтено" in page._balance_label.text()
+    assert page._goal_spins["day"].value() == 10
+    assert page._goal_progs["day"].value() == 10  # earned 14 ≥ goal 10 → прогресс полон
+    assert "выполнено" in page._goal_txts["day"].text()
+    assert page._goal_spins["month"].value() == 0 and "не задана" in page._goal_txts["month"].text()
+    assert isinstance(page._goal_progs["week"], QProgressBar)
+    assert "Средний чек" in page._records_label.text() and "Серия: 3" in page._records_label.text()
+    assert "Лучший день: 21.12" in page._records_label.text()
+    # меняем цель → controller.set_platinum_goals
+    ctrl.calls.clear()
+    page._goal_spins["week"].setValue(150)
+    assert ("set_platinum_goals", None, 150, None) in ctrl.calls
+    # ручная операция: − Расход 25 пл. «Слоты»
+    manual: list[tuple] = []
+    ctrl.add_manual_plat = lambda *a, **kw: manual.append(a) or True
+    page._manual_pl_kind.setCurrentIndex(0)
+    page._manual_pl_amount.setValue(25)
+    page._manual_pl_cat.setCurrentIndex(0)
+    page._manual_pl_item.setText("Слоты")
+    page._btn_manual_pl.click()
+    assert manual and manual[0] == (-25, "purchase", "Слоты", "")
+    assert page._manual_pl_item.text() == ""

@@ -87,6 +87,11 @@ class InventoryLedger:
             "id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, delta INTEGER, category TEXT, "
             "item TEXT, qty INTEGER, unit_price INTEGER, source TEXT, note TEXT)"
         )
+        # 0.6.7: история баланса платины (из снимков AlecaFrame) — для сверки «было → стало».
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS ledger_balance ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, balance INTEGER, source TEXT)"
+        )
 
     # ------------------------------------------------------------------ helpers
     def _meta(self) -> dict[str, Any]:
@@ -299,6 +304,11 @@ class InventoryLedger:
             for key in _SCALARS:
                 meta[key] = getattr(snapshot, key, None)
             self._set_meta(**meta)
+            if snapshot.platinum is not None:
+                self.db.execute(
+                    "INSERT INTO ledger_balance (ts, balance, source) VALUES (?, ?, ?)",
+                    (when, int(snapshot.platinum), str(source)),
+                )
         return {
             "first": first,
             "changed": changed,
@@ -420,6 +430,36 @@ class InventoryLedger:
             "has_state": bool(items),
         }
 
+    def seed_balance_from_meta(self) -> bool:
+        """0.6.7: если истории баланса ещё нет — заложить точку из meta (последний снимок)."""
+        try:
+            if self.db.query_one("SELECT id FROM ledger_balance LIMIT 1"):
+                return False
+            meta = self._meta()
+            plat = meta.get("platinum")
+            if plat is None:
+                return False
+            ts = float(meta.get("ts") or self._clock())
+            self.db.execute(
+                "INSERT INTO ledger_balance (ts, balance, source) VALUES (?, ?, ?)",
+                (ts, int(plat), "meta"),
+            )
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def meta_get(self, key: str, default: Any = None) -> Any:
+        try:
+            return self._meta().get(str(key), default)
+        except Exception:  # noqa: BLE001
+            return default
+
+    def meta_set(self, key: str, value: Any) -> None:
+        try:
+            self._set_meta(**{str(key): value})
+        except Exception:  # noqa: BLE001
+            pass
+
     def add_plat(
         self,
         delta: int,
@@ -466,23 +506,26 @@ class InventoryLedger:
         except Exception:  # noqa: BLE001
             return []
 
-    # ------------------------------------------------------------------ 0.6.6: отчётность по платине
+    # ------------------------------------------------------------------ 0.6.6/0.6.7: отчётность по платине
     def platinum_report(
         self,
         now: Optional[float] = None,
         *,
         days: int = 14,
     ) -> dict[str, Any]:
-        """0.6.6: сводка по платине из ``ledger_plat``: сегодня / неделя / месяц / по дням / последние.
+        """0.6.6/0.6.7: сводка по платине из ``ledger_plat`` + баланс из ``ledger_balance``.
 
-        День — локальные сутки (00:00 → сейчас), неделя — с понедельника 00:00, месяц — с 1-го числа.
+        День — локальные сутки (00:00 → сейчас), неделя — с понедельника, месяц — с 1-го числа.
+        В каждом периоде: earned/spent/net/count/income_count/avg_check/categories/top +
+        balance_start/balance_end/balance_delta/unexplained.  Плюс series (по дням), recent,
+        stats: avg_check_month, best_sale, best_day, streak, best_streak.
         """
         import datetime as _dt
 
         ts_now = float(self._clock() if now is None else now)
         loc = time.localtime(ts_now)
+        d = _dt.date(loc.tm_year, loc.tm_mon, loc.tm_mday)
         try:
-            d = _dt.date(loc.tm_year, loc.tm_mon, loc.tm_mday)
             day_start = time.mktime((d.year, d.month, d.day, 0, 0, 0, 0, 0, -1))
             wk = d - _dt.timedelta(days=d.weekday())
             week_start = time.mktime((wk.year, wk.month, wk.day, 0, 0, 0, 0, 0, -1))
@@ -501,17 +544,41 @@ class InventoryLedger:
             rows = []
         tx = [dict(r) for r in rows]
 
+        try:
+            bal_rows = self.db.query("SELECT ts, balance, source FROM ledger_balance ORDER BY ts, id")
+        except Exception:  # noqa: BLE001
+            bal_rows = []
+        balances = [
+            {"ts": float(b.get("ts") or 0), "balance": int(b.get("balance") or 0)}
+            for b in bal_rows
+        ]
+
+        def _bal_at(ts_limit: float) -> Optional[int]:
+            last: Optional[int] = None
+            for b in balances:
+                if b["ts"] <= ts_limit:
+                    last = int(b["balance"])
+                else:
+                    break
+            return last
+
         def _agg(from_ts: float, to_ts: float) -> dict[str, Any]:
             sel = [r for r in tx if from_ts <= float(r.get("ts") or 0) < to_ts]
             earned = sum(int(r["delta"]) for r in sel if int(r.get("delta") or 0) > 0)
             spent = -sum(int(r["delta"]) for r in sel if int(r.get("delta") or 0) < 0)
+            income_count = sum(1 for r in sel if int(r.get("delta") or 0) > 0)
+            expense_count = sum(1 for r in sel if int(r.get("delta") or 0) < 0)
             cats: dict[str, int] = {}
+            exp_cats: dict[str, int] = {}
             items: dict[str, dict[str, Any]] = {}
             for r in sel:
                 dlt = int(r.get("delta") or 0)
+                cat = str(r.get("category") or "other")
+                if dlt < 0:
+                    exp_cats[cat] = exp_cats.get(cat, 0) + (-dlt)
+                    continue
                 if dlt <= 0:
                     continue
-                cat = str(r.get("category") or "other")
                 cats[cat] = cats.get(cat, 0) + dlt
                 name = str(r.get("item") or "?")
                 it = items.setdefault(name, {"name": name, "total": 0, "qty": 0, "count": 0})
@@ -519,6 +586,22 @@ class InventoryLedger:
                 it["qty"] += int(r.get("qty") or 0)
                 it["count"] += 1
             top = sorted(items.values(), key=lambda x: (-x["total"], x["name"]))[:5]
+            b0 = _bal_at(from_ts)
+            b1 = _bal_at(ts_now + 1.0)
+            partial = False
+            if b0 is None and balances:
+                # 0.6.7: нет снимка до начала периода — берём самый ранний снимок внутри
+                # (баланс «с первого известного снимка», partial=True).
+                first = next((b for b in balances if b["ts"] <= ts_now + 1.0), None)
+                if first is not None:
+                    b0 = int(first["balance"])
+                    partial = True
+            if b0 is None or b1 is None:
+                bal_delta = None
+                unexplained = None
+            else:
+                bal_delta = b1 - b0
+                unexplained = bal_delta - (earned - spent)
             return {
                 "from": from_ts,
                 "to": to_ts,
@@ -526,8 +609,17 @@ class InventoryLedger:
                 "spent": spent,
                 "net": earned - spent,
                 "count": len(sel),
+                "income_count": income_count,
+                "expense_count": expense_count,
+                "avg_check": round(earned / income_count, 1) if income_count else 0.0,
                 "categories": cats,
+                "expense_categories": exp_cats,
                 "top": top,
+                "balance_start": b0,
+                "balance_end": b1,
+                "balance_delta": bal_delta,
+                "balance_partial": partial,
+                "unexplained": unexplained,
             }
 
         today = _agg(day_start, ts_now + 1.0)
@@ -535,6 +627,7 @@ class InventoryLedger:
         month = _agg(month_start, ts_now + 1.0)
         alltime = _agg(0.0, ts_now + 1.0)
 
+        # серия по дням (14 дней по умолчанию)
         try:
             nd = max(1, min(90, int(days)))
         except (TypeError, ValueError):
@@ -546,16 +639,56 @@ class InventoryLedger:
             start = time.mktime((dd.year, dd.month, dd.day, 0, 0, 0, 0, 0, -1))
             end = time.mktime((nxt.year, nxt.month, nxt.day, 0, 0, 0, 0, 0, -1))
             sel = [r for r in tx if start <= float(r.get("ts") or 0) < end]
-            earned = sum(int(r["delta"]) for r in sel if int(r.get("delta") or 0) > 0)
-            spent = -sum(int(r["delta"]) for r in sel if int(r.get("delta") or 0) < 0)
             series.append(
                 {
                     "day": dd.strftime("%d.%m"),
                     "ts": start,
-                    "earned": earned,
-                    "spent": spent,
+                    "earned": sum(int(r["delta"]) for r in sel if int(r.get("delta") or 0) > 0),
+                    "spent": -sum(int(r["delta"]) for r in sel if int(r.get("delta") or 0) < 0),
                 }
             )
+
+        # 0.6.7: рекорды и серии
+        by_day: dict[Any, int] = {}
+        for r in tx:
+            dlt = int(r.get("delta") or 0)
+            if dlt <= 0:
+                continue
+            try:
+                dd = _dt.date.fromtimestamp(float(r.get("ts") or 0))
+            except Exception:  # noqa: BLE001
+                continue
+            by_day[dd] = by_day.get(dd, 0) + dlt
+        best_day = None
+        if by_day:
+            bd_date, bd_earned = max(by_day.items(), key=lambda kv: (kv[1], -kv[0].toordinal()))
+            best_day = {
+                "day": bd_date.strftime("%d.%m"),
+                "date": bd_date.strftime("%Y-%m-%d"),
+                "earned": int(bd_earned),
+            }
+        # текущая серия: считаем от сегодня (или вчера, если сегодня ещё не продано)
+        streak = 0
+        cur = d if by_day.get(d, 0) > 0 else d - _dt.timedelta(days=1)
+        while by_day.get(cur, 0) > 0:
+            streak += 1
+            cur -= _dt.timedelta(days=1)
+        best_streak = 0
+        run = 0
+        prev: Any = None
+        for dd in sorted(by_day):
+            run = run + 1 if (prev is not None and (dd - prev).days == 1) else 1
+            best_streak = max(best_streak, run)
+            prev = dd
+        best_sale = None
+        for r in tx:
+            dlt = int(r.get("delta") or 0)
+            if dlt > 0 and (best_sale is None or dlt > int(best_sale.get("delta") or 0)):
+                best_sale = {
+                    "delta": dlt,
+                    "item": str(r.get("item") or "?"),
+                    "ts": float(r.get("ts") or 0),
+                }
 
         return {
             "ts": ts_now,
@@ -566,6 +699,14 @@ class InventoryLedger:
             "series": series,
             "recent": tx[:20],
             "has_data": bool(tx),
+            "balance_now": _bal_at(ts_now + 1.0),
+            "stats": {
+                "avg_check_month": month["avg_check"],
+                "best_sale": best_sale,
+                "best_day": best_day,
+                "streak": streak,
+                "best_streak": best_streak,
+            },
         }
 
     def events(self, limit: int = 20) -> list[dict[str, Any]]:

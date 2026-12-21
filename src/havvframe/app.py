@@ -179,6 +179,11 @@ class HavvFrameApp(QObject):
         self._health_key: tuple[Any, ...] = ()
         self._last_health_check = 0.0
         try:
+            # 0.6.7: история баланса платины — если пусто, заложить точку из последнего снимка.
+            self.ledger.seed_balance_from_meta()
+        except Exception:  # noqa: BLE001
+            log.debug("balance seed failed", exc_info=True)
+        try:
             # 0.7.1: старые плюсы из очереди сверки (лут/награды) — принять как приход.
             moved = self.ledger.resolve_positive_backlog()
             if moved:
@@ -222,6 +227,7 @@ class HavvFrameApp(QObject):
         # 0.6.5: «Продано» — pending-ордер, чья продажа запишется после успешного DELETE
         self._wf_sold_pending: Optional[dict[str, Any]] = None
         self._last_orders_poll = 0.0
+        self._last_report_notice_check = 0.0
         try:
             self.account = MarketAccount(
                 limiter=getattr(self.market, "limiter", None),
@@ -974,6 +980,10 @@ class HavvFrameApp(QObject):
             self._maybe_poll_orders()
         except Exception:  # noqa: BLE001
             log.debug("orders poll failed", exc_info=True)
+        try:
+            self._maybe_daily_report_notice()
+        except Exception:  # noqa: BLE001
+            log.debug("daily report notice failed", exc_info=True)
 
     def _maybe_poll_orders(self) -> None:
         """0.6.4: раз в ~2 мин обновлять свои ордера, чтобы замечать продажи."""
@@ -1061,6 +1071,161 @@ class HavvFrameApp(QObject):
             return self.ledger.platinum_report()
         except Exception:  # noqa: BLE001
             return {}
+
+    # ------------------------------------------------------------------ 0.6.7: цели / ручные операции / уведомления
+    def add_manual_plat(self, delta: int, category: str = "", item: str = "", note: str = "") -> bool:
+        """0.6.7: ручная платиновая операция (расход «−» или доход «+»)."""
+        try:
+            d = int(delta)
+        except (TypeError, ValueError):
+            return False
+        if d == 0:
+            return False
+        cat = str(category or "").strip() or ("purchase" if d < 0 else "trade")
+        try:
+            self.ledger.add_plat(
+                d, cat, str(item or ""), 1, abs(d), source="manual", note=str(note or "")
+            )
+        except Exception:  # noqa: BLE001
+            return False
+        self.notice.emit(("Расход" if d < 0 else "Доход") + f" записан: {abs(d)} пл.")
+        try:
+            self._check_platinum_goals()
+        except Exception:  # noqa: BLE001
+            pass
+        self.status_changed.emit()
+        return True
+
+    def set_platinum_goals(
+        self,
+        day: Optional[int] = None,
+        week: Optional[int] = None,
+        month: Optional[int] = None,
+    ) -> None:
+        """0.6.7: цели по платине (0 = выкл); сохраняются в конфиг."""
+        changed = False
+        for key, val in (
+            ("platinum_goal_day", day),
+            ("platinum_goal_week", week),
+            ("platinum_goal_month", month),
+        ):
+            if val is None:
+                continue
+            try:
+                v = max(0, int(val))
+            except (TypeError, ValueError):
+                continue
+            if int(getattr(self.config, key, 0) or 0) != v:
+                setattr(self.config, key, v)
+                changed = True
+        if changed:
+            self._persist_config()
+            try:
+                self._check_platinum_goals()
+            except Exception:  # noqa: BLE001
+                pass
+            self.status_changed.emit()
+
+    @staticmethod
+    def _platinum_period_ids(now: Optional[float] = None) -> dict[str, str]:
+        import datetime as _dt
+
+        d = _dt.date.fromtimestamp(time.time() if now is None else float(now))
+        iso = d.isocalendar()
+        return {
+            "day": d.strftime("%Y-%m-%d"),
+            "week": f"{iso[0]}-W{iso[1]:02d}",
+            "month": d.strftime("%Y-%m"),
+        }
+
+    def _check_platinum_goals(self) -> None:
+        """0.6.7: уведомление «Дневная/Недельная/Месячная цель выполнена» (один раз за период)."""
+        goals = {
+            "day": int(getattr(self.config, "platinum_goal_day", 0) or 0),
+            "week": int(getattr(self.config, "platinum_goal_week", 0) or 0),
+            "month": int(getattr(self.config, "platinum_goal_month", 0) or 0),
+        }
+        if not any(goals.values()):
+            return
+        try:
+            rep = self.ledger.platinum_report()
+        except Exception:  # noqa: BLE001
+            return
+        ids = self._platinum_period_ids()
+        try:
+            seen = dict(self.ledger.meta_get("goal_notify", {}) or {})
+        except Exception:  # noqa: BLE001
+            seen = {}
+        keys = {"day": "today", "week": "week", "month": "month"}
+        labels = {"day": "Дневная", "week": "Недельная", "month": "Месячная"}
+        changed = False
+        for k, goal in goals.items():
+            if goal <= 0:
+                continue
+            try:
+                earned = int((rep.get(keys[k]) or {}).get("earned") or 0)
+            except Exception:  # noqa: BLE001
+                earned = 0
+            if earned >= goal and seen.get(k) != ids[k]:
+                seen[k] = ids[k]
+                changed = True
+                self.notice.emit(
+                    f"{labels[k]} цель выполнена: заработано {earned} пл. (цель {goal} пл.)"
+                )
+        if changed:
+            try:
+                self.ledger.meta_set("goal_notify", seen)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _maybe_daily_report_notice(self) -> None:
+        """0.6.7: при смене даты — уведомление «Отчёт за вчера: заработано N пл.»."""
+        now = time.monotonic()
+        if now - self._last_report_notice_check < 60.0:
+            return
+        self._last_report_notice_check = now
+        import datetime as _dt
+
+        today = _dt.date.today()
+        today_s = today.strftime("%Y-%m-%d")
+        try:
+            last = self.ledger.meta_get("daily_report_day")
+        except Exception:  # noqa: BLE001
+            last = None
+        if last == today_s:
+            return
+        if last is None:
+            try:
+                self.ledger.meta_set("daily_report_day", today_s)
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        try:
+            rep = self.ledger.platinum_report()
+        except Exception:  # noqa: BLE001
+            return
+        y_earned = 0
+        y_count = 0
+        try:
+            yday = today - _dt.timedelta(days=1)
+            ys = time.mktime((yday.year, yday.month, yday.day, 0, 0, 0, 0, 0, -1))
+            ye = ys + 86400
+            for t in self.ledger.plat_tx(limit=1000):
+                ts = float(t.get("ts") or 0)
+                if ys <= ts < ye:
+                    y_count += 1
+                    if int(t.get("delta") or 0) > 0:
+                        y_earned += int(t["delta"])
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.ledger.meta_set("daily_report_day", today_s)
+        except Exception:  # noqa: BLE001
+            pass
+        if y_earned > 0 or y_count > 0:
+            self.notice.emit(
+                f"Отчёт за вчера: заработано {y_earned} пл. ({y_count} оп.) — «Торговля → Отчётность»"
+            )
 
     def _aleca_age_s(self) -> Optional[float]:
         try:
@@ -1425,6 +1590,10 @@ class HavvFrameApp(QObject):
             log.debug("wf sale plat record failed", exc_info=True)
         if applied and self.inventory_mode() == "ledgerx":
             self._apply_inventory_view()
+        try:
+            self._check_platinum_goals()
+        except Exception:  # noqa: BLE001
+            pass
         if explicit:
             self.notice.emit(
                 f"Warframe.Market: продано — {name} ×{int(sold)} за {total} пл. (записано в LedgerX)"

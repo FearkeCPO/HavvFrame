@@ -1500,3 +1500,21 @@ WFM); на скриншоте дважды написано количество
   `on_show` для market/report. `icons.nav_icon("report")` — столбики. `app.platinum_report()`.
 - Тесты: +2 → 711 passed, 1 skipped; чистый клон — 701 passed, 11 skipped.
 - Скриншот: ui_report.png (демо-данные).
+
+
+## 54. v0.6.7 (2026-12-21): «Отчётность» — баланс, расходы, рекорды, цели, уведомления
+
+Запрос: «Делай следующее: 1 2 3 5 10 (для 10 добавь уведомление типа „дневная цель выполнена“)».
+- **1 Баланс**: `ledger_balance(ts,balance,source)`; `apply_snapshot` пишет `snapshot.platinum`;
+  `seed_balance_from_meta()` в app init; `platinum_report` → balance_start/end/delta/partial/
+  unexplained + balance_now; fallback на первый снимок в периоде (partial). UI: карточка «БАЛАНС ПЛАТИНЫ».
+- **2 Расходы**: `app.add_manual_plat()` → `ledger.add_plat(source="manual")`; UI «РУЧНАЯ ОПЕРАЦИЯ»
+  (−/+ сумма, категория purchase/trade/other, комментарий); отчёт: spent, expense_count,
+  expense_categories; в карточках «покупки −N».
+- **3 Рекорды**: stats avg_check_month, best_sale, best_day, streak, best_streak; UI «РЕКОРДЫ И СЕРИИ».
+- **5 Цели**: config platinum_goal_day/week/month; `app.set_platinum_goals`; UI «ЦЕЛИ» (спинбоксы,
+  QProgressBar, «выполнено N/M пл.»).
+- **10 Уведомления**: `_check_platinum_goals` → «Дневная/Недельная/Месячная цель выполнена: …» (1 раз за
+  период, meta goal_notify); `_maybe_daily_report_notice` в `_on_tick` → «Отчёт за вчера: …».
+- Тесты: +4 → 715 passed, 1 skipped; чистый клон — 705 passed, 11 skipped.
+- Скриншот ui_report.png обновлён.

@@ -222,3 +222,53 @@ def test_market_mark_sold_unknown_order_reports_error(temp_data_dir):
         assert app._wf_sold_pending is None
     finally:
         app.shutdown()
+
+
+# --------------------------------------------------------------------------- 0.6.7: цели, расходы, уведомления
+def test_goal_notification_and_manual_expense(temp_data_dir):
+    app = _app()
+    notices: list[str] = []
+    app.notice.connect(lambda s: notices.append(str(s)))
+    try:
+        item = _prime_item(app)
+        ref = item["game_ref"]
+        app.ledger.clear()
+        snap = InventorySnapshot()
+        snap.stacks = {ref: 5}
+        app.ledger.apply_snapshot(snap, "seed")
+        app.set_platinum_goals(day=10)
+        assert app.config.platinum_goal_day == 10
+        notices.clear()
+        # продажа на 14 пл. (7 × 2) → дневная цель (10) выполнена → уведомление
+        app._ledger_wf_sale({"id": "g1", "itemId": item["id"], "platinum": 7, "quantity": 2}, 2, explicit=True)
+        assert any("Дневная цель выполнена" in n for n in notices), notices
+        # повторно за тот же день не уведомляет
+        notices.clear()
+        app._ledger_wf_sale({"id": "g2", "itemId": item["id"], "platinum": 1, "quantity": 1}, 1, explicit=True)
+        assert not any("цель выполнена" in n for n in notices), notices
+        # ручной расход → spent + категория purchase
+        assert app.add_manual_plat(-20, "purchase", "Слоты", "") is True
+        rep = app.platinum_report()
+        assert rep["today"]["spent"] == 20
+        assert rep["today"]["expense_categories"].get("purchase") == 20
+        assert rep["today"]["expense_count"] == 1
+    finally:
+        app.shutdown()
+
+
+def test_set_platinum_goal_below_earned_notifies_once(temp_data_dir):
+    app = _app()
+    notices: list[str] = []
+    app.notice.connect(lambda s: notices.append(str(s)))
+    try:
+        item = _prime_item(app)
+        app.ledger.clear()
+        snap = InventorySnapshot()
+        snap.stacks = {item["game_ref"]: 5}
+        app.ledger.apply_snapshot(snap, "seed")
+        app.add_manual_plat(25, "trade", "Продажа", "")
+        notices.clear()
+        app.set_platinum_goals(week=20)
+        assert any("Недельная цель выполнена" in n for n in notices), notices
+    finally:
+        app.shutdown()
