@@ -328,7 +328,7 @@ class InventoryPage(QWidget):
         except (TypeError, ValueError):
             qty = 0
         mark = QLabel()
-        pm = wfm_logo_pixmap(20 if self._size != "small" else 18)
+        pm = wfm_logo_pixmap(18)
         if not pm.isNull():
             mark.setPixmap(pm)
         else:
@@ -351,7 +351,7 @@ class InventoryPage(QWidget):
         btn = QPushButton("Продать")
         btn.setObjectName("sellBtn")
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.setFixedSize(70 if card else 72, 26)
+        btn.setFixedSize(66 if card else 72, 26)
         price = self._price(row.get("id"))
         tip = "Выставить этот предмет на Warframe.Market"
         if price:
@@ -376,7 +376,8 @@ class InventoryPage(QWidget):
         try:
             from .sell_dialog import SellDialog
 
-            price = self._price(row.get("id"))
+            unit = self._unit_price(row.get("id"))
+            price = int(round(unit)) if unit else None
             dlg = SellDialog(self._controller, row, price=price, parent=self.window())
             dlg.show()
             dlg.raise_()
@@ -419,10 +420,27 @@ class InventoryPage(QWidget):
             w = max(0, int(self.width()) - 64)
         return w
 
+    def _grid_columns(self, vw: int) -> int:
+        """0.4.4: how many cards really fit at this viewport width.
+
+        The old heuristic used hard-coded card widths (268/300 px), but a real
+        card's minimum width is larger (icon + name + marks + price + «Продать»).
+        So we measure ``minimumSizeHint()`` of the cards themselves in ``_rebuild``
+        and reuse that number here when the window is resized.
+        """
+        base = int(SIZE_COLUMNS.get(self._size, 1))
+        if base <= 1 or vw <= 0:
+            return max(1, base)
+        need = int(getattr(self, "_grid_need", 0) or 0)
+        if need <= 0:
+            return columns_for(self._size, vw)
+        gap = 10
+        return max(1, min(base, int((vw + gap) // (need + gap))))
+
     def _on_view_resize(self) -> None:
         if not self.isVisible() or self._size == "small":
             return
-        want = columns_for(self._size, self._viewport_width())
+        want = self._grid_columns(self._viewport_width())
         if want != self._cols:
             self._rebuild()
 
@@ -747,10 +765,17 @@ class InventoryPage(QWidget):
             grid.setContentsMargins(0, 0, 0, 0)
             grid.setHorizontalSpacing(10)
             grid.setVerticalSpacing(10)
-            cols = columns_for(self._size, self._viewport_width())
+            cards = [self._make_card(row) for row in shown]
+            vw = self._viewport_width()
+            need = max((int(c.minimumSizeHint().width()) for c in cards), default=0)
+            self._grid_need = need
+            base_cols = int(SIZE_COLUMNS.get(self._size, 1))
+            cols = base_cols
+            if need > 0 and vw > 0 and base_cols > 1:
+                cols = max(1, min(base_cols, int((vw + 10) // (need + 10))))
             self._cols = cols
-            for i, row in enumerate(shown):
-                grid.addWidget(self._make_card(row), i // cols, i % cols)
+            for i, card in enumerate(cards):
+                grid.addWidget(card, i // cols, i % cols)
             wrapper = QWidget()
             wrapper.setObjectName("page")
             wrapper.setLayout(grid)
@@ -873,7 +898,7 @@ class InventoryPage(QWidget):
         lay.addStretch(1)
         icon = QLabel()
         icon.setStyleSheet("background: transparent;")
-        pm = self._currency_pm("platinum", 18 if card else 16)
+        pm = self._currency_pm("platinum", 16)
         if pm is not None and not pm.isNull():
             icon.setPixmap(pm)
         lay.addWidget(icon)
@@ -945,10 +970,10 @@ class InventoryPage(QWidget):
             card.setProperty("listed", True)  # 0.4.1: highlighted — listed on Warframe.Market
         big = self._size == "large"
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(12, 10, 12, 10)
+        lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(6)
         top = QHBoxLayout()
-        top.setSpacing(10)
+        top.setSpacing(8)
         top.addWidget(self._make_icon(row))
         texts = QVBoxLayout()
         texts.setSpacing(2)
@@ -961,7 +986,7 @@ class InventoryPage(QWidget):
         cnt = int(row.get("count") or 0)
         meta_row = QHBoxLayout()
         meta_row.setContentsMargins(0, 0, 0, 0)
-        meta_row.setSpacing(8)
+        meta_row.setSpacing(6)
         cnt_lbl = QLabel(f"×{cnt}")
         cnt_lbl.setStyleSheet(
             f"color: {theme.GOLD if cnt > 1 else theme.TEXT_DIM}; font-weight: 600; background: transparent;"
@@ -983,14 +1008,21 @@ class InventoryPage(QWidget):
             self._paint_ratio(rl, rv, duc=int(duc), unit=unit)
             meta_row.addWidget(rl)
         meta_row.addStretch(1)
-        sell_btn = self._make_sell_button(row, card=True)
-        if sell_btn is not None:
-            meta_row.addWidget(sell_btn)
         texts.addLayout(meta_row)
         texts.addStretch(1)
         top.addLayout(texts, 1)
         top.addWidget(self._make_price_widget(row, card=True))
         lay.addLayout(top)
+        # 0.4.4: the «Продать» button lives on its own row — inside the meta row it
+        # inflated the card's minimum width (~305-330 px), so 3 columns did not fit
+        # on a 1130-1200 px window and the right column was clipped.
+        sell_btn = self._make_sell_button(row, card=True)
+        if sell_btn is not None:
+            btn_row = QHBoxLayout()
+            btn_row.setContentsMargins(0, 0, 0, 0)
+            btn_row.addStretch(1)
+            btn_row.addWidget(sell_btn)
+            lay.addLayout(btn_row)
         card.setToolTip(row.get("ru_name") or "")
         return card
 

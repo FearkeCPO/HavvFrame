@@ -47,6 +47,10 @@
 |---|---|
 | ![Продать: новый ордер](docs/screenshots/ui_sell_dialog_new.png) | ![Продать: существующий ордер](docs/screenshots/ui_sell_dialog_edit.png) |
 
+| Прайм хлам — «Большой» вид (3 колонки, 1130 px) | «Мои ордера» — список с действиями |
+|---|---|
+| ![Прайм хлам: большой вид](docs/screenshots/ui_inventory_large_grid.png) | ![Мои ордера](docs/screenshots/ui_market_orders.png) |
+
 | Warframe.Market — «Мои ордера» (только чтение) | |
 |---|---|
 | ![Warframe.Market: мои ордера](docs/screenshots/ui_market_orders.png) | |
@@ -55,9 +59,9 @@
 
 Скачайте последний релиз из **GitHub → Releases**:
 
-- **`HavvFrame-0.4.3-setup.exe`** — установщик (per-user, без прав администратора): ярлыки в
+- **`HavvFrame-0.4.4-setup.exe`** — установщик (per-user, без прав администратора): ярлыки в
   «Пуск» и на рабочем столе, деинсталляция, опция «Запустить HavvFrame».
-- **`HavvFrame-0.4.3-portable.zip`** — портативная сборка: распаковать в любую папку и запустить
+- **`HavvFrame-0.4.4-portable.zip`** — портативная сборка: распаковать в любую папку и запустить
   `HavvFrame.exe` из корня архива (рядом лежат `_internal/`, `docs/`, README).
 - `SHA256SUMS.txt` — контрольные суммы (`Get-FileHash <файл> -Algorithm SHA256`).
 
@@ -101,8 +105,11 @@ Python и права администратора **не нужны** — всё
 > overlay». Инвентарь (файл `lastData.dat`) при этом продолжит обновляться. Если что-то всё же
 > перекрывается — сдвиньте HUD в настройках HavvFrame.
 
-## Возможности (0.4.3)
+## Возможности (0.4.4)
 
+- **«Мои ордера» — список с действиями (0.4.4)** — иконка, цена, количество, «видимый/скрыт»,
+  кнопки «Изменить», «Скрыть/Показать», «Снять»; «↻ Обновить цену» в диалоге продажи; сетка
+  карточек считается по фактической ширине и не обрезается при ресайзе окна.
 - **«Продать» в «Прайм хламе» (0.4.3)** — кнопка у каждой вещи: диалог с ценой (по умолчанию наша
   реалистичная), количеством и «видимый»; выставляет ордер на Warframe.Market (`POST /v2/order`),
   а для уже выставленного — изменить цену/количество, скрыть/показать или снять.
@@ -293,7 +300,7 @@ C:\Python311\python.exe -m venv .venv
 Inno Setup установщик, `dist\SHA256SUMS.txt`):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.4.3
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.4.4
 # опционально только проверки: -ChecksOnly
 ```
 

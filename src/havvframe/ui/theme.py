@@ -42,6 +42,9 @@ QFrame#userChip:hover {{ background: {BG_CARD_HOVER}; border-color: {GOLD_DIM}; 
 QFrame#marketCard {{ background: {BG_CARD}; border: 1px solid {BORDER}; border-radius: 12px; }}
 QFrame#marketCard:hover {{ background: {BG_CARD_HOVER}; border-color: {GOLD_DIM}; }}
 QFrame#marketCard[active="true"] {{ background: {BG_ACTIVE}; border-color: {GOLD_DIM}; }}
+QFrame#orderRow {{ background: {BG_CARD}; border: 1px solid {BORDER_SOFT}; border-radius: 10px; }}
+QFrame#orderRow:hover {{ background: {BG_CARD_HOVER}; border-color: {BORDER}; }}
+QFrame#orderRow[state="hidden"] {{ background: {BG_PANEL}; border-color: {BORDER_SOFT}; }}
 QLabel#brand {{ color: {GOLD_BRIGHT}; font-size: 17px; font-weight: 700; letter-spacing: 0.3px; }}
 QLabel#brandSub {{ color: {TEXT_MUTED}; font-size: 10.5px; }}
 QLabel#navSection {{ color: {TEXT_MUTED}; font-size: 10.5px; font-weight: 700; letter-spacing: 1.4px; }}
@@ -71,12 +74,15 @@ QPushButton#ghost {{
     padding: 7px 12px; color: {TEXT_DIM};
 }}
 QPushButton#ghost:hover {{ background: {BG_HOVER}; color: {TEXT}; border-color: {GOLD_DIM}; }}
-QPushButton#sellBtn {{
+QPushButton#sellBtn, QPushButton#orderBtn, QPushButton#priceBtn {{
     background: transparent; border: 1px solid {BORDER}; border-radius: 7px;
     padding: 3px 8px; color: {TEXT_DIM}; font-size: 11.5px;
 }}
-QPushButton#sellBtn:hover {{ background: {BG_HOVER}; color: {GOLD_BRIGHT}; border-color: {GOLD_DIM}; }}
-QPushButton#sellBtn:pressed {{ color: {GOLD_BRIGHT}; }}
+QPushButton#sellBtn:hover, QPushButton#orderBtn:hover, QPushButton#priceBtn:hover {{
+    background: {BG_HOVER}; color: {GOLD_BRIGHT}; border-color: {GOLD_DIM};
+}}
+QPushButton#sellBtn:pressed, QPushButton#orderBtn:pressed, QPushButton#priceBtn:pressed {{ color: {GOLD_BRIGHT}; }}
+QPushButton#priceBtn:disabled {{ color: {TEXT_MUTED}; border-color: {BORDER_SOFT}; }}
 QPushButton#chip {{
     background: transparent; border: 1px solid {BORDER}; border-radius: 14px;
     padding: 5px 13px; color: {TEXT_DIM}; font-size: 12.5px;

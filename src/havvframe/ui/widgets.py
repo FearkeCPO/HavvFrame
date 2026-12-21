@@ -226,17 +226,22 @@ class MarketNavCard(QFrame):
                 pass
 
     def set_account_state(self, logged_in: bool, name: str = "", orders: int = 0) -> None:
-        """Subtitle: «Вход не выполнен» / «Вход: Tenno · ордеров: 3»."""
+        """Subtitle: «Вход не выполнен» / «Вход: Tenno».
+
+        The order count is NOT put into the subtitle: a 204 px sidebar card clips
+        «Вход: Tenno · ордеров: 7» — the full text (with the count) is in the
+        tooltip instead.
+        """
         if logged_in:
             who = (name or "аккаунт").strip() or "аккаунт"
             text = f"Вход: {who}"
-            if orders:
-                text += f" · ордеров: {int(orders)}"
             self._status.setText(text)
             self._status.setStyleSheet(
                 f"color: {theme.GREEN}; font-size: 10.5px; background: transparent;"
             )
-            self.setToolTip(f"Warframe.Market: вход выполнен ({who}) — мои ордера")
+            self.setToolTip(
+                f"Warframe.Market: вход выполнен ({who}) · мои sell-ордера: {int(orders or 0)}"
+            )
         else:
             self._status.setText("Вход не выполнен")
             self._status.setStyleSheet(

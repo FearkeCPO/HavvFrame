@@ -1027,3 +1027,43 @@ docs/dev/reward_hud_incident_2325.md, docs/dev/ocr_timing_forensics.md.
 - **Не проверено вживую**: POST/PATCH/DELETE с реальным аккаунтом (нет учётных данных) — только fake HTTP.
 - **Скриншоты**: ui_inventory_sell_button.png, ui_sell_dialog_new.png, ui_sell_dialog_edit.png;
   ui_inventory_wfm_marks.png обновлён.
+
+
+## 38. v0.4.4 (2026-12-21): «Обновить цену», фикс сетки карточек, «Мои ордера» как список
+
+Фидбек 0.4.3: (1) в диалоге «Продать» напрашивается «обновить цену» (проверить актуальную цену у 1
+предмета); (2) карточки обрезаются при изменении размера окна, даже в стандартном чуть обрезано;
+(3) вкладка «Мои ордера» выглядит отвратительно (заглушка).
+- **Обновить цену**: `app.market_refresh_item_price(item_id)` → поток → `market.get_quote({"id": id},
+  force=True)` → `_account_result("price", …)` → `item_price_updated(item_id, quote)`; в `SellDialog`
+  кнопка «↻ Обновить цену» (objectName `priceBtn`, в строке цены) → `market_refresh_item_price`, на
+  время запроса «Обновляю…»/disabled; `_on_price_updated`: unit = `unit_price` (или
+  `platinum/per_trade`) → spin = round(unit), `_sub_label` «наша цена: N пл.», `_price_note`: «Цена
+  обновлена: A → B пл.» / «Цена актуальна: N пл. (без изменений)» / «Не удалось получить актуальную
+  цену[: err]»; чужой item_id игнорируется. Цена по умолчанию в диалоге — `_unit_price` (удельная).
+- **Сетка**: `_make_card` — кнопка «Продать» вынесена из meta-строки в отдельную нижнюю строку; в
+  `_rebuild` карточки создаются списком, `need = max(card.minimumSizeHint().width())`, `_grid_need =
+  need`, `cols = min(base, (vw+10)//(need+10))`; `_on_view_resize` → `_grid_columns(vw)` (по `_grid_need`)
+  → `_rebuild` при изменении. Ужатия: margins 12→10, top spacing 10→8, meta spacing 8→6, WFM-метка
+  20→18, иконка цены 18→16, кнопка карточки 70→66. Замер: 1130 px → viewport 832, need 266 (с
+  ордерами) → 3 колонки, wrap 824, right edge 823 (fits); 1000 px → 702 → 2 колонки; 1200 → 902 → 3.
+  (До: need ~305–330 при vw 832/902 → 3 колонки не влезали, right column обрезалась.)
+- **«Мои ордера»**: `_orders_body` + `_orders_layout` (QVBoxLayout) в `_orders_scroll`; `_render_orders`
+  → группы «ПРАЙМ ХЛАМ — n» / «ДРУГОЕ — n», строки `QFrame#orderRow` (`state="hidden"` для скрытых):
+  иконка 42×42 (ItemIconCache.request по thumb из `items.thumb`; placeholder «◇»), имя, «N пл.»,
+  «×N шт.», ранг, «видимый»/«скрыт»; кнопки orderBtn «Изменить» (SellDialog с price=None → берёт цену
+  ордера), «Скрыть»/«Показать» (`market_update_order(oid, visible=…)`), «Снять» (2 клика → 
+  `market_delete_order`; `_delete_armed`). Пустое состояние: текст + ghost-кнопка «Открыть „Прайм
+  хлам“» (`_open_prime_tab`: show_page("inventory") + set_tab("prime")). «Скоро: массовая продажа»;
+  подзаголовок страницы: «Аккаунт и ордера · вход, „Мои ордера“ и продажа из „Прайм хлама“».
+  `format_orders_html` оставлен (больше не используется в UI).
+- **Карточка маркета**: `MarketNavCard.set_account_state` — «Вход: {who}» без счётчика (обрезался);
+  «мои sell-ордера: N» — в тултипе.
+- **Тесты**: +4 → 659 passed, 1 skipped: `test_market_orders_tab_rows_and_actions` (группы, строки,
+  Скрыть/Показать/Снять в 2 клика, Изменить→SellDialog, empty state → «Открыть Прайм хлам»),
+  `test_inventory_large_grid_fits_viewport_after_resize` (1130 → 3 колонки, всё внутри wrap/viewport;
+  1000 → меньше колонок; назад → 3), `test_sell_dialog_refresh_price` (кнопка, «Обновляю…», 11 пл.,
+  «обновлена»/«без изменений»/ошибка, чужой id), app: `test_market_refresh_item_price_emits`.
+  Обновлены старые проверки (`_orders_view` → `_orders_body`/`_order_rows`, статус карточки маркета).
+- **Скриншоты**: ui_inventory_large_grid.png (1130 px, 3 колонки), ui_market_orders.png (новый вид),
+  ui_sell_dialog_new.png / ui_sell_dialog_edit.png (с «Обновить цену»).

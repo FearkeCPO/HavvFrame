@@ -125,6 +125,8 @@ class HavvFrameApp(QObject):
     account_changed = Signal()
     #: 0.4.3: a sell-order action finished (action, ok, message) — for the sell dialog.
     order_action_done = Signal(str, bool, str)
+    #: 0.4.4: a single item's quote was force-refreshed (item_id, PriceQuote|None).
+    item_price_updated = Signal(str, object)
     #: Emitted on the Qt main thread when a background readiness check finishes.
     selfcheck_done = Signal(object)
 
@@ -1338,6 +1340,31 @@ class HavvFrameApp(QObject):
         """0.4.3: remove one order — ``DELETE /v2/order/{id}``."""
         self._market_order_work("delete", lambda acc: acc.delete_order(order_id))
 
+    def market_refresh_item_price(self, item_id: str) -> None:
+        """0.4.4: force-refresh one item's quote — «Обновить цену» in the sell dialog.
+
+        Uses ``MarketClient.get_quote(force=True)`` (worker thread); the result comes
+        back as ``item_price_updated(item_id, quote)``.  ``get_quote`` never raises
+        on network errors — it returns a quote with ``available=False``.
+        """
+        item_id = str(item_id or "")
+        if not item_id:
+            return
+        market = getattr(self, "market", None)
+        if market is None:
+            self.item_price_updated.emit(item_id, None)
+            return
+
+        def work() -> None:
+            quote = None
+            try:
+                quote = market.get_quote({"id": item_id}, force=True)
+            except Exception:  # noqa: BLE001 - report as «нет цены» in the dialog
+                log.info("market price refresh failed: %s", type(exc).__name__)
+            self._account_result.emit("price", {"item_id": item_id, "quote": quote})
+
+        threading.Thread(target=work, name="havvframe-price-refresh", daemon=True).start()
+
     def _handle_account_result(self, kind: str, data: object) -> None:
         if self._shutdown:
             return
@@ -1366,6 +1393,10 @@ class HavvFrameApp(QObject):
             log.info("market account: order action failed (%s)", action)
             self.error.emit(f"Warframe.Market: {message}")
             self._emit_order_action(action, False, message)
+        elif kind == "price":
+            payload = data if isinstance(data, dict) else {}
+            self.item_price_updated.emit(str(payload.get("item_id") or ""), payload.get("quote"))
+            return
         elif kind == "logout":
             self._account_user = None
             self._my_orders = []

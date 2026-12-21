@@ -272,3 +272,27 @@ def test_my_sell_orders_for_returns_all_for_item(temp_data_dir):
         assert app.my_sell_orders_by_item()["i1"]["id"] == "o1"  # visible preferred
     finally:
         app.shutdown()
+
+
+def test_market_refresh_item_price_emits(wait_until, temp_data_dir, qapp):
+    from types import SimpleNamespace
+
+    app = _app(temp_data_dir)
+    try:
+        calls = []
+
+        class _Market:
+            def get_quote(self, item, force=False):
+                calls.append((item, force))
+                return SimpleNamespace(unit_price=12.0, platinum=12, per_trade=1)
+
+        app.market = _Market()
+        got = []
+        app.item_price_updated.connect(lambda iid, q: got.append((iid, q)))
+        app.market_refresh_item_price("i1")
+        assert wait_until(lambda: bool(got), timeout=5.0)
+        assert got[0][0] == "i1" and got[0][1].unit_price == 12.0
+        assert calls == [({"id": "i1"}, True)]
+        assert app._my_orders == []  # a price refresh does not touch the orders
+    finally:
+        app.shutdown()

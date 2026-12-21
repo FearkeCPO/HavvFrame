@@ -59,6 +59,7 @@ class SellDialog(QDialog):
         self._order: Optional[dict[str, Any]] = self._orders[0] if self._orders else None
         self._busy = False
         self._confirm_delete = False
+        self._price_busy = False
 
         self.setWindowTitle(f"Продать — {self._name}")
         self.setModal(False)
@@ -68,6 +69,10 @@ class SellDialog(QDialog):
         try:
             controller.order_action_done.connect(self._on_action)
         except Exception:  # noqa: BLE001 - fake controllers in tests may lack the signal
+            pass
+        try:
+            controller.item_price_updated.connect(self._on_price_updated)
+        except Exception:  # noqa: BLE001
             pass
 
     # ------------------------------------------------------------------ helpers
@@ -84,6 +89,14 @@ class SellDialog(QDialog):
     def _order_visible(self) -> bool:
         return True if self._order is None else self._order.get("visible") is not False
 
+    def _subtitle_text(self) -> str:
+        bits = ["Прайм хлам"]
+        if self._have:
+            bits.append(f"в наличии ×{self._have}")
+        if self._price_default is not None:
+            bits.append(f"наша цена: {self._price_default} пл.")
+        return " · ".join(bits)
+
     # ------------------------------------------------------------------ build
     def _build(self) -> None:
         root = QVBoxLayout(self)
@@ -95,15 +108,10 @@ class SellDialog(QDialog):
         title.setWordWrap(True)
         root.addWidget(title)
 
-        bits = ["Прайм хлам"]
-        if self._have:
-            bits.append(f"в наличии ×{self._have}")
-        if self._price_default is not None:
-            bits.append(f"наша цена: {self._price_default} пл.")
-        sub = QLabel(" · ".join(bits))
-        sub.setObjectName("subtitle")
-        sub.setWordWrap(True)
-        root.addWidget(sub)
+        self._sub_label = QLabel(self._subtitle_text())
+        self._sub_label.setObjectName("subtitle")
+        self._sub_label.setWordWrap(True)
+        root.addWidget(self._sub_label)
 
         if self._order is not None:
             try:
@@ -145,6 +153,15 @@ class SellDialog(QDialog):
             default_price = max(1, int(self._price_default))
         self._price_spin.setValue(default_price)
         row1.addWidget(self._price_spin)
+        # 0.4.4: «Обновить цену» — check the current price of this very item on WFM
+        self._btn_refresh_price = QPushButton("↻ Обновить цену")
+        self._btn_refresh_price.setObjectName("priceBtn")
+        self._btn_refresh_price.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_refresh_price.setToolTip(
+            "Запросить актуальную цену этого предмета на Warframe.Market"
+        )
+        self._btn_refresh_price.clicked.connect(self._refresh_price_clicked)
+        row1.addWidget(self._btn_refresh_price)
         row1.addStretch(1)
         form.addLayout(row1)
 
@@ -180,6 +197,12 @@ class SellDialog(QDialog):
         self._summary.setObjectName("summary")
         self._summary.setWordWrap(True)
         root.addWidget(self._summary)
+
+        self._price_note = QLabel("")
+        self._price_note.setWordWrap(True)
+        self._price_note.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11.5px;")
+        self._price_note.setVisible(False)
+        root.addWidget(self._price_note)
 
         self._error = QLabel("")
         self._error.setWordWrap(True)
@@ -330,6 +353,79 @@ class SellDialog(QDialog):
         except Exception as exc:  # noqa: BLE001
             self._set_busy(False)
             self._show_error(str(exc) or type(exc).__name__)
+
+    # ------------------------------------------------------------------ price refresh (0.4.4)
+    def _refresh_price_clicked(self) -> None:
+        if self._price_busy or self._busy:
+            return
+        fn = getattr(self._controller, "market_refresh_item_price", None)
+        if not callable(fn):
+            self._show_error("Обновление цены недоступно в этой сборке.")
+            return
+        self._price_busy = True
+        try:
+            self._btn_refresh_price.setEnabled(False)
+            self._btn_refresh_price.setText("Обновляю…")
+            self._price_note.setVisible(False)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            fn(self._item_id)
+        except Exception as exc:  # noqa: BLE001
+            self._price_busy = False
+            self._restore_price_button()
+            self._show_error(str(exc) or type(exc).__name__)
+
+    def _restore_price_button(self) -> None:
+        try:
+            self._btn_refresh_price.setEnabled(True)
+            self._btn_refresh_price.setText("↻ Обновить цену")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_price_updated(self, item_id: str, quote: Any) -> None:
+        """``controller.item_price_updated`` → update the spin box with the fresh price."""
+        if str(item_id) != self._item_id:
+            return
+        self._price_busy = False
+        self._restore_price_button()
+        unit: Optional[float] = None
+        try:
+            if quote is not None:
+                unit = getattr(quote, "unit_price", None)
+                if unit is None:
+                    plat = getattr(quote, "platinum", None)
+                    per = int(getattr(quote, "per_trade", 0) or 0) or 1
+                    if plat is not None:
+                        unit = float(plat) / per
+                if unit is not None:
+                    unit = float(unit)
+        except Exception:  # noqa: BLE001
+            unit = None
+        if unit is None or unit <= 0:
+            err = getattr(quote, "error", None) if quote is not None else None
+            self._price_note.setText(
+                "Не удалось получить актуальную цену" + (f": {err}" if err else "")
+            )
+            self._price_note.setStyleSheet(f"color: {theme.RED}; font-size: 11.5px;")
+            self._price_note.setVisible(True)
+            return
+        new_price = max(1, int(round(unit)))
+        old_price = int(self._price_spin.value())
+        self._price_default = new_price
+        self._price_spin.setValue(new_price)
+        try:
+            self._sub_label.setText(self._subtitle_text())
+        except Exception:  # noqa: BLE001
+            pass
+        if new_price == old_price:
+            text = f"Цена актуальна: {new_price} пл. (без изменений)"
+        else:
+            text = f"Цена обновлена: {old_price} → {new_price} пл."
+        self._price_note.setText(text)
+        self._price_note.setStyleSheet(f"color: {theme.GREEN}; font-size: 11.5px;")
+        self._price_note.setVisible(True)
+        self._update_summary()
 
     # ------------------------------------------------------------------ result
     def _on_action(self, action: str, ok: bool, message: str) -> None:

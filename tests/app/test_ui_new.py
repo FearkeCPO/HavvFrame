@@ -676,7 +676,9 @@ def test_market_page_sidebar_nav_and_login_states(new_window):
     assert page._logged_row.isHidden() is True
     assert page._tab == "orders" and page._panels["orders"].isHidden() is False
     assert set(page._tab_buttons) == {"orders"}  # room for future tabs
-    assert "Зайди в аккаунт" in page._orders_view.text()
+    assert any(
+        "Зайди в аккаунт" in lab.text() for lab in page._orders_body.findChildren(_QLabel)
+    )
 
     calls = []
     ctrl.market_signin = lambda email, pw: calls.append((email, pw))
@@ -696,12 +698,16 @@ def test_market_page_sidebar_nav_and_login_states(new_window):
     w._sync_account_ui()
     assert "Вход выполнен: Tenno" in page._status.text()
     assert "sell-ордеров: 2" in page._status.text()
-    assert "Tenno" in w._market_card._status.text() and "ордеров: 2" in w._market_card._status.text()
+    assert w._market_card._status.text() == "Вход: Tenno"
+    assert "sell-ордера: 2" in w._market_card.toolTip()
     assert page._logged_row.isHidden() is False
     assert page._login_row.isHidden() is True
     assert page._token_row.isHidden() is True
     assert "sell-ордеров: 1" in page._orders_summary.text()
-    assert "8 пл." in page._orders_view.text()
+    assert len(page._order_rows) == 1
+    row_labels = [lab.text() for lab in page._order_rows[0].findChildren(_QLabel)]
+    assert any("8 пл." in s for s in row_labels) and any("×2 шт." in s for s in row_labels)
+    assert any("видимый" in s for s in row_labels)
 
     tok = []
     ctrl.market_login_with_token = lambda value: tok.append(value)
@@ -995,3 +1001,169 @@ def test_inventory_sell_button_opens_dialog_or_login_page(new_window):
     page._all_rows = [{"id": "p1", "ru_name": "Бёрстон Прайм: Приёмник", "count": 3}]
     page._rebuild()
     assert page._make_sell_button({"id": "p1"}) is None
+
+
+# --------------------------------------------------------------------------- 0.4.4: «Мои ордера» rows
+def test_market_orders_tab_rows_and_actions(new_window):
+    from PySide6.QtWidgets import QLabel, QPushButton
+
+    w = new_window
+    page = w._market_page
+    ctrl = w._controller
+
+    class _Cat:
+        def get_item(self, item_id):
+            return {
+                "p1": {"ru_name": "Бёрстон Прайм: Приёмник", "category": "prime_part"},
+                "p2": {"ru_name": "Мистический Удар", "category": "other"},
+            }.get(item_id)
+
+    ctrl.catalog = _Cat()
+    ctrl.market_account_status = lambda: {
+        "available": True, "logged_in": True, "name": "Tenno", "verified": True, "orders": 2,
+    }
+    ctrl.my_sell_orders = lambda: [
+        {"id": "o1", "itemId": "p1", "type": "sell", "platinum": 8, "quantity": 2, "visible": True},
+        {"id": "o2", "itemId": "p2", "type": "sell", "platinum": 5, "quantity": 1, "visible": False},
+    ]
+    ctrl.my_sell_orders_for = lambda item_id: [
+        o for o in ctrl.my_sell_orders() if o["itemId"] == item_id
+    ]
+    w.show_page("market")
+    page.refresh_account_ui()
+
+    assert len(page._order_rows) == 2
+    labels = [lab.text() for lab in page._orders_body.findChildren(QLabel)]
+    assert "ПРАЙМ ХЛАМ — 1" in labels and "ДРУГОЕ — 1" in labels
+    assert any("Бёрстон Прайм: Приёмник" in s for s in labels)
+    assert any("8 пл." in s for s in labels) and any("×2 шт." in s for s in labels)
+    assert any(s == "скрыт" for s in labels) and any(s == "видимый" for s in labels)
+    assert "видимых: 1 · скрытых: 1" in page._orders_summary.text()
+
+    updates = []
+    ctrl.market_update_order = lambda order_id, **kw: updates.append((order_id, kw))
+    row1 = page._order_rows[0]
+    btns = {b.text(): b for b in row1.findChildren(QPushButton)}
+    assert {"Изменить", "Скрыть", "Снять"} <= set(btns)
+    btns["Скрыть"].click()
+    assert updates[-1] == ("o1", {"visible": False})
+    row2 = page._order_rows[1]
+    btns2 = {b.text(): b for b in row2.findChildren(QPushButton)}
+    assert "Показать" in btns2
+    btns2["Показать"].click()
+    assert updates[-1] == ("o2", {"visible": True})
+
+    deletes = []
+    ctrl.market_delete_order = lambda order_id: deletes.append(order_id)
+    btn_del = btns["Снять"]
+    btn_del.click()
+    assert deletes == [] and "Точно снять" in btn_del.text()
+    btn_del.click()
+    assert deletes == ["o1"]
+
+    # «Изменить» opens the sell dialog prefilled from the existing order
+    page.refresh_account_ui()
+    row1 = page._order_rows[0]
+    edit_btn = next(b for b in row1.findChildren(QPushButton) if b.text() == "Изменить")
+    edit_btn.click()
+    dlg = page._sell_dialog
+    assert dlg is not None and dlg._item_id == "p1"
+    assert dlg._price_spin.value() == 8 and dlg._qty_spin.value() == 2
+    dlg.close()
+
+    # empty state: a pretty hint + «Открыть „Прайм хлам“» button
+    ctrl.my_sell_orders = lambda: []
+    page.refresh_account_ui()
+    assert page._order_rows == []
+    labels = [lab.text() for lab in page._orders_body.findChildren(QLabel)]
+    assert any("ордеров на продажу пока нет" in s for s in labels)
+    open_btn = next(b for b in page._orders_body.findChildren(QPushButton) if "Прайм хлам" in b.text())
+    open_btn.click()
+    assert w._current == "inventory"
+    assert w._inventory_page._tab == "prime"
+
+
+# --------------------------------------------------------------------------- 0.4.4: responsive grid
+def test_inventory_large_grid_fits_viewport_after_resize(new_window):
+    from PySide6.QtTest import QTest
+
+    w = new_window
+    w.resize(1130, 821)
+    w.show()
+    page = w._inventory_page
+    page._all_rows = [
+        {"id": f"p{i}", "ru_name": f"Бёрстон Прайм: Приёмник {i}", "count": 1, "ducats": 15}
+        for i in range(9)
+    ]
+    page._rebuild()
+    page._size_sel.set_value("large", emit=True)
+    QTest.qWait(350)
+
+    def _check():
+        vw = page._viewport_width()
+        wrap = page._list_layout.itemAt(0).widget()
+        grid = wrap.layout()
+        right = max(grid.itemAt(i).widget().geometry().right() for i in range(grid.count()))
+        assert right <= wrap.width(), "a card sticks out of the grid wrapper"
+        assert wrap.width() <= vw + 1, "the grid wrapper is wider than the viewport"
+        return vw
+
+    vw = _check()
+    assert vw > 500
+    assert page._cols == 3  # the 3 columns fit again at 1130 px (sell button moved out of meta)
+    assert page._grid_need > 0
+
+    # shrink the window -> fewer columns, still nothing clipped
+    w.resize(1000, 700)
+    QTest.qWait(600)
+    vw2 = _check()
+    assert vw2 < vw
+    assert page._cols < 3
+
+    # and back
+    w.resize(1130, 821)
+    QTest.qWait(600)
+    _check()
+    assert page._cols == 3
+
+
+def test_sell_dialog_refresh_price(new_window):
+    from types import SimpleNamespace
+
+    from havvframe.ui.sell_dialog import SellDialog
+
+    w = new_window
+    ctrl = w._controller
+    ctrl.my_sell_orders_for = lambda item_id: []
+    refreshes = []
+    ctrl.market_refresh_item_price = lambda item_id: refreshes.append(item_id)
+    dlg = SellDialog(ctrl, {"id": "p1", "ru_name": "Бёрстон Прайм: Приёмник", "count": 3}, price=8, parent=w)
+    try:
+        assert dlg._btn_refresh_price.text() == "↻ Обновить цену"
+        dlg._btn_refresh_price.click()
+        assert refreshes == ["p1"]
+        assert dlg._btn_refresh_price.isEnabled() is False
+        assert dlg._btn_refresh_price.text() == "Обновляю…"
+        # the controller reports a fresh quote -> the spin box follows it
+        dlg._on_price_updated("p1", SimpleNamespace(unit_price=11.0, platinum=11, per_trade=1))
+        assert dlg._price_spin.value() == 11
+        assert dlg._btn_refresh_price.isEnabled() is True
+        assert "наша цена: 11 пл." in dlg._sub_label.text()
+        assert dlg._price_note.isHidden() is False and "обновлена" in dlg._price_note.text()
+        assert "продажа 11 пл." in dlg._summary.text()
+        # same price -> «без изменений»
+        dlg._btn_refresh_price.click()
+        dlg._on_price_updated("p1", SimpleNamespace(unit_price=11.0, platinum=11, per_trade=1))
+        assert "без изменений" in dlg._price_note.text()
+        # failure -> a note, the price stays as it was
+        dlg._btn_refresh_price.click()
+        dlg._on_price_updated(
+            "p1", SimpleNamespace(unit_price=None, platinum=None, per_trade=1, error="нет сети")
+        )
+        assert "Не удалось" in dlg._price_note.text()
+        assert dlg._price_spin.value() == 11
+        # another item's quote is ignored
+        dlg._on_price_updated("other", SimpleNamespace(unit_price=99.0, platinum=99, per_trade=1))
+        assert dlg._price_spin.value() == 11
+    finally:
+        dlg.close()
