@@ -5,10 +5,11 @@
 """
 from __future__ import annotations
 
+import html
 import time
 from typing import Any, Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QUrl
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -24,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import theme
+from .icons import currency_pixmap
 from .pages_misc import _card, _section_title, controller_cfg
 
 __all__ = ["ReportPage"]
@@ -43,6 +45,38 @@ def _fmt_plat(value: Any) -> str:
     except (TypeError, ValueError):
         v = 0
     return f"{v:,}".replace(",", " ")
+
+
+def _plat_tag(size: int = 13) -> str:
+    """0.6.9: HTML-тег значка платины (assets/ui/currency/platinum.png) для rich-text QLabel."""
+    try:
+        from ..core.paths import assets_dir
+
+        path = assets_dir() / "ui" / "currency" / "platinum.png"
+        if path.is_file():
+            url = QUrl.fromLocalFile(str(path)).toString()
+            return f'<img src="{url}" width="{int(size)}" height="{int(size)}" align="middle">'
+    except Exception:  # noqa: BLE001
+        pass
+    return "пл."
+
+
+def _rich(text: Any, size: int = 13) -> str:
+    """0.6.9: rich-text для QLabel: экранировать, «пл.» → значок платины, переводы строк → <br>."""
+    out = html.escape(str(text), quote=False).replace("\n", "<br>")
+    return out.replace("пл.", _plat_tag(size))
+
+
+def _plat_icon(size: int = 14) -> QLabel:
+    """0.6.9: маленький значок платины (для строк со спинбоксами — вместо суффикса «пл.»)."""
+    ic = QLabel()
+    try:
+        ic.setPixmap(currency_pixmap("platinum", int(size)))
+    except Exception:  # noqa: BLE001
+        ic.setText("пл.")
+    ic.setToolTip("платина")
+    ic.setFixedWidth(int(size) + 2)
+    return ic
 
 
 class ReportPage(QWidget):
@@ -103,7 +137,7 @@ class ReportPage(QWidget):
             l.setContentsMargins(16, 12, 16, 12)
             l.setSpacing(4)
             l.addWidget(_section_title(title_txt))
-            big = QLabel("0 пл.")
+            big = QLabel(_rich("0 пл.", 18))
             big.setStyleSheet(
                 f"color: {theme.GOLD_BRIGHT}; font-size: 24px; font-weight: 800; background: transparent;"
             )
@@ -126,7 +160,7 @@ class ReportPage(QWidget):
         lb.setContentsMargins(16, 12, 16, 12)
         lb.setSpacing(6)
         lb.addWidget(_section_title("БАЛАНС ПЛАТИНЫ"))
-        self._balance_now_label = QLabel("Сейчас: — пл.")
+        self._balance_now_label = QLabel(_rich("Сейчас: — пл."))
         self._balance_now_label.setStyleSheet(
             f"color: {theme.GOLD_BRIGHT}; font-size: 15px; font-weight: 700;"
         )
@@ -157,11 +191,11 @@ class ReportPage(QWidget):
             gs = QSpinBox()
             gs.setRange(0, 999999)
             gs.setSingleStep(10)
-            gs.setSuffix(" пл.")
             gs.setSpecialValueText("выкл")
-            gs.setFixedWidth(120)
+            gs.setFixedWidth(96)
             gs.valueChanged.connect(lambda _v, k=gk: self._on_goal_changed(k))
             gr.addWidget(gs)
+            gr.addWidget(_plat_icon(14))
             gp = QProgressBar()
             gp.setRange(0, 100)
             gp.setValue(0)
@@ -174,7 +208,7 @@ class ReportPage(QWidget):
             gr.addWidget(gp, 1)
             gt = QLabel("цель не задана")
             gt.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11.5px;")
-            gt.setFixedWidth(150)
+            gt.setFixedWidth(176)
             gr.addWidget(gt)
             lg.addLayout(gr)
             self._goal_spins[gk] = gs
@@ -212,9 +246,9 @@ class ReportPage(QWidget):
         mr.addWidget(self._manual_pl_kind)
         self._manual_pl_amount = QSpinBox()
         self._manual_pl_amount.setRange(1, 999999)
-        self._manual_pl_amount.setSuffix(" пл.")
-        self._manual_pl_amount.setFixedWidth(110)
+        self._manual_pl_amount.setFixedWidth(96)
         mr.addWidget(self._manual_pl_amount)
+        mr.addWidget(_plat_icon(14))
         self._manual_pl_cat = QComboBox()
         self._manual_pl_cat.addItem("покупки", "purchase")
         self._manual_pl_cat.addItem("трейд", "trade")
@@ -300,12 +334,12 @@ class ReportPage(QWidget):
             spent = int(p.get("spent") or 0)
             cnt = int(p.get("count") or 0)
             sign = "+" if earned > 0 else ""
-            big.setText(f"{sign}{_fmt_plat(earned)} пл.")
+            big.setText(_rich(f"{sign}{_fmt_plat(earned)} пл.", 20))
             big.setStyleSheet(
                 f"color: {theme.GOLD_BRIGHT if earned > 0 else theme.TEXT_MUTED}; "
                 "font-size: 24px; font-weight: 800; background: transparent;"
             )
-            sub.setText(f"Потрачено: {_fmt_plat(spent)} пл. · операций: {cnt}")
+            sub.setText(_rich(f"Потрачено: {_fmt_plat(spent)} пл. · операций: {cnt}"))
             cats = p.get("categories") or {}
             parts: list[str] = []
             for ck in ("prime_junk", "trade"):
@@ -324,9 +358,10 @@ class ReportPage(QWidget):
                 except Exception:  # noqa: BLE001
                     avg = 0.0
                 parts.append(f"в среднем {avg:.1f} пл./день")
-            extra.setText(" · ".join(parts) if parts else "пока тихо")
+            extra.setText(_rich(" · ".join(parts) if parts else "пока тихо"))
 
     def _fill_days(self, rep: dict[str, Any]) -> None:
+        self._day_amount_labels: list[QLabel] = []
         try:
             while self._days_box.count():
                 it = self._days_box.takeAt(0)
@@ -372,7 +407,9 @@ class ReportPage(QWidget):
                 f"background: {theme.GOLD if earned > 0 else theme.BORDER}; border: none; border-radius: 4px;"
             )
             hl.addWidget(bar)
-            al = QLabel(f"{_fmt_plat(earned)} пл." if earned > 0 else "—")
+            al = QLabel(_rich(f"{_fmt_plat(earned)} пл.") if earned > 0 else "—")
+            if earned > 0:
+                self._day_amount_labels.append(al)
             al.setStyleSheet(
                 f"color: {theme.GOLD_BRIGHT if earned > 0 else theme.TEXT_MUTED}; font-size: 11.5px; font-weight: 600;"
             )
@@ -396,7 +433,7 @@ class ReportPage(QWidget):
                 lines.append(f"• {name} — {total} пл. ({qty} шт. · {cnt} продаж)")
             except Exception:  # noqa: BLE001
                 continue
-        self._top_label.setText("\n".join(lines) or "— пока пусто")
+        self._top_label.setText(_rich("\n".join(lines)) if lines else "— пока пусто")
 
     def _fill_recent(self, rep: dict[str, Any]) -> None:
         recent = list(rep.get("recent") or [])
@@ -416,18 +453,18 @@ class ReportPage(QWidget):
                 lines.append(f"{when} · {item} ×{qty} · {sign}{_fmt_plat(abs(d))} пл. · {cat}")
             except Exception:  # noqa: BLE001
                 continue
-        self._recent_label.setText("\n".join(lines) or "— пока пусто")
+        self._recent_label.setText(_rich("\n".join(lines)) if lines else "— пока пусто")
 
     # ------------------------------------------------------------------ 0.6.7
     def _fill_balance(self, rep: dict[str, Any]) -> None:
         now_bal = rep.get("balance_now")
         if now_bal is None:
-            self._balance_now_label.setText("Сейчас: — пл. (нужен снимок AlecaFrame)")
+            self._balance_now_label.setText(_rich("Сейчас: — пл. (нужен снимок AlecaFrame)"))
             self._balance_now_label.setStyleSheet(
                 f"color: {theme.TEXT_MUTED}; font-size: 15px; font-weight: 700;"
             )
         else:
-            self._balance_now_label.setText(f"Сейчас: {_fmt_plat(now_bal)} пл.")
+            self._balance_now_label.setText(_rich(f"Сейчас: {_fmt_plat(now_bal)} пл."))
             self._balance_now_label.setStyleSheet(
                 f"color: {theme.GOLD_BRIGHT}; font-size: 15px; font-weight: 700;"
             )
@@ -461,7 +498,7 @@ class ReportPage(QWidget):
                 "Баланс берётся из снимков AlecaFrame (Prefs: платина); пока снимков нет — "
                 "только учтённые операции."
             )
-        self._balance_label.setText("\n".join(lines) or "— пока пусто")
+        self._balance_label.setText(_rich("\n".join(lines)) if lines else "— пока пусто")
 
     def _fill_goals(self, rep: dict[str, Any]) -> None:
         cfg = controller_cfg(self._controller)
@@ -492,8 +529,10 @@ class ReportPage(QWidget):
                     pr.setValue(min(e, g))
                     done = e >= g
                     tx.setText(
-                        ("выполнено: " if done else "")
-                        + f"{_fmt_plat(e)} / {_fmt_plat(g)} пл."
+                        _rich(
+                            ("выполнено: " if done else "")
+                            + f"{_fmt_plat(e)} / {_fmt_plat(g)} пл."
+                        )
                     )
                     tx.setStyleSheet(
                         f"color: {theme.GREEN if done else theme.TEXT_DIM}; font-size: 11.5px; font-weight: 600;"
@@ -539,7 +578,7 @@ class ReportPage(QWidget):
         if isinstance(bd, dict):
             parts.append(f"Лучший день: {bd.get('day')} — {_fmt_plat(bd.get('earned'))} пл.")
         parts.append(f"Серия: {int(st.get('streak') or 0)} дн. (рекорд {int(st.get('best_streak') or 0)})")
-        self._records_label.setText(" · ".join(parts))
+        self._records_label.setText(_rich(" · ".join(parts)))
 
     def _on_manual_pl_added(self) -> None:
         try:

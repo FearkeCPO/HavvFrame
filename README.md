@@ -83,9 +83,9 @@
 
 Скачайте последний релиз из **GitHub → Releases**:
 
-- **`HavvFrame-0.6.8-setup.exe`** — установщик (per-user, без прав администратора): ярлыки в
+- **`HavvFrame-0.6.9-setup.exe`** — установщик (per-user, без прав администратора): ярлыки в
   «Пуск» и на рабочем столе, деинсталляция, опция «Запустить HavvFrame».
-- **`HavvFrame-0.6.8-portable.zip`** — портативная сборка: распаковать в любую папку и запустить
+- **`HavvFrame-0.6.9-portable.zip`** — портативная сборка: распаковать в любую папку и запустить
   `HavvFrame.exe` из корня архива (рядом лежат `_internal/`, `docs/`, README).
 - `SHA256SUMS.txt` — контрольные суммы (`Get-FileHash <файл> -Algorithm SHA256`).
 
@@ -129,7 +129,7 @@ Python и права администратора **не нужны** — всё
 > overlay». Инвентарь (файл `lastData.dat`) при этом продолжит обновляться. Если что-то всё же
 > перекрывается — сдвиньте HUD в настройках HavvFrame.
 
-## Возможности (0.6.8)
+## Возможности (0.6.9)
 
 - **«Отчётность» 0.6.7**: баланс платины и «неучтено», расходы (ручной ввод), рекорды и
   серии, цели с прогрессом + уведомление «Дневная цель выполнена», отчёт за вчера.
@@ -355,7 +355,7 @@ C:\Python311\python.exe -m venv .venv
 Inno Setup установщик, `dist\SHA256SUMS.txt`):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.6.8
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.6.9
 # опционально только проверки: -ChecksOnly
 ```
 

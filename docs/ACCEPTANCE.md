@@ -1531,3 +1531,15 @@ WFM); на скриншоте дважды написано количество
 - Тест `test_spinbox_step_buttons_hidden_in_all_stylesheets` (все три стиля содержат правило);
   итог 716 passed, 1 skipped; чистый клон — 706 passed, 11 skipped.
 - Скриншот ui_report.png обновлён.
+
+
+## 56. v0.6.9 (2026-12-21): «Отчётность» — значок платины вместо «пл.»
+
+Запрос: «во всём отсеке Отчётность почему-то написано „пл.“ вместо значка платины — исправь».
+- `pages_report`: `_plat_tag()` (inline `<img src="file:///…/platinum.png" width height align="middle">`),
+  `_rich()` (html.escape + `\n`→`<br>` + замена «пл.» на тег), `_plat_icon()` (QLabel с
+  `currency_pixmap("platinum", 14)`); все текстовые блоки страницы переведены на `_rich()`;
+  у спинбоксов целей/ручной суммы суффикс « пл.» убран, значок — отдельным QLabel рядом.
+- Тест `test_report_platinum_icon_instead_of_pl_text`; обновлён `test_report_page_platinum_metrics`.
+  Итог 717 passed, 1 skipped; чистый клон — 707 passed, 11 skipped.
+- Скриншот ui_report.png обновлён (видны значки вместо «пл.»).

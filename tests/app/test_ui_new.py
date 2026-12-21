@@ -1895,10 +1895,11 @@ def test_report_page_platinum_metrics(new_window):
     assert w._current == "report"
     assert w._nav_buttons["report"].text() == "Отчётность"
     assert w._stack.currentWidget() is page
-    assert page._period_cards["today"][0].text() == "+14 пл."
-    assert page._period_cards["week"][0].text() == "+84 пл."
-    assert page._period_cards["month"][0].text() == "+120 пл."
-    assert "Потрачено: 20 пл." in page._period_cards["month"][1].text()
+    assert page._period_cards["today"][0].text().startswith("+14 ")
+    assert page._period_cards["week"][0].text().startswith("+84 ")
+    assert page._period_cards["month"][0].text().startswith("+120 ")
+    assert "<img" in page._period_cards["today"][0].text()  # 0.6.9: значок платины, не «пл.»
+    assert "Потрачено: 20" in page._period_cards["month"][1].text()
     assert "прайм-хлам 40" in page._period_cards["month"][2].text()
     assert "в среднем" in page._period_cards["week"][2].text()
     assert page._days_box.count() == 2
@@ -1908,7 +1909,8 @@ def test_report_page_platinum_metrics(new_window):
     # пустое состояние
     ctrl.platinum_report_data = None
     page.refresh()
-    assert page._period_cards["today"][0].text() == "0 пл."
+    assert page._period_cards["today"][0].text().startswith("0 ")
+    assert "<img" in page._period_cards["today"][0].text()
     assert "пока" in page._top_label.text() and "пока" in page._recent_label.text()
     assert page._days_box.count() == 1  # «пока нет продаж за 14 дней»
     # кнопка «Обновить» не падает
@@ -1982,3 +1984,66 @@ def test_spinbox_step_buttons_hidden_in_all_stylesheets(qapp):
         assert "QSpinBox::up-button" in sheet and "QSpinBox::down-button" in sheet
         assert "QSpinBox::up-arrow" in sheet and "QSpinBox::down-arrow" in sheet
         assert "width: 0px" in sheet
+
+
+def test_report_platinum_icon_instead_of_pl_text(new_window):
+    """0.6.9: во всей «Отчётности» вместо «пл.» — значок платины (rich-text <img>)."""
+    w = new_window
+    ctrl = w._controller
+    ctrl.platinum_report_data = {
+        "ts": 1_700_000_000,
+        "today": {"earned": 14, "spent": 2, "net": 12, "count": 2, "income_count": 1,
+                  "expense_count": 1, "categories": {"prime_junk": 14},
+                  "expense_categories": {"purchase": 2},
+                  "top": [], "balance_start": 400, "balance_end": 486,
+                  "balance_delta": 86, "unexplained": 72, "balance_partial": False},
+        "week": {"earned": 84, "spent": 2, "net": 82, "count": 4, "income_count": 3,
+                 "expense_count": 1, "categories": {"prime_junk": 14, "trade": 70},
+                 "expense_categories": {"purchase": 2}, "top": [],
+                 "balance_start": 400, "balance_end": 486, "balance_delta": 86,
+                 "unexplained": 4, "balance_partial": False},
+        "month": {"earned": 120, "spent": 20, "net": 100, "count": 5, "income_count": 4,
+                  "expense_count": 1, "categories": {"prime_junk": 40, "trade": 80},
+                  "expense_categories": {"purchase": 20},
+                  "top": [{"name": "Джайра Прайм: Система (Чертеж)", "total": 60, "qty": 4, "count": 3}],
+                  "balance_start": 400, "balance_end": 486, "balance_delta": 86,
+                  "unexplained": -14, "balance_partial": False},
+        "all_time": {"earned": 200, "spent": 20, "net": 180, "count": 8, "categories": {}, "top": []},
+        "series": [{"day": "21.12", "ts": 0, "earned": 14, "spent": 0}],
+        "recent": [{"ts": 1_700_000_000, "delta": 14, "category": "prime_junk",
+                    "item": "Джайра Прайм: Система", "qty": 2, "unit_price": 7, "note": ""}],
+        "has_data": True, "balance_now": 486,
+        "stats": {"avg_check_month": 30.0,
+                  "best_sale": {"delta": 80, "item": "Джайра Прайм: Система", "ts": 1},
+                  "best_day": {"day": "21.12", "earned": 65},
+                  "streak": 3, "best_streak": 5},
+    }
+    ctrl.config.platinum_goal_day = 10
+    w.show_page("report")
+    page = w._report_page
+    texts = [
+        page._period_cards["today"][0].text(),
+        page._period_cards["today"][1].text(),
+        page._period_cards["week"][2].text(),
+        page._period_cards["month"][2].text(),
+        page._balance_now_label.text(),
+        page._records_label.text(),
+        page._top_label.text(),
+        page._recent_label.text(),
+        page._goal_txts["day"].text(),
+    ]
+    for s in texts:
+        assert "<img" in s, s
+        assert "пл." not in s, s
+    assert "пл." not in page._balance_label.text()
+    assert "<img" in page._balance_now_label.text()
+    assert page._day_amount_labels and all("<img" in lab.text() for lab in page._day_amount_labels)
+    assert all("пл." not in lab.text() for lab in page._day_amount_labels)
+    # у спинбоксов суффикса «пл.» нет — значок отдельным QLabel рядом
+    assert page._goal_spins["day"].suffix() == ""
+    assert page._manual_pl_amount.suffix() == ""
+    # пустые состояния не содержат «пл.»
+    ctrl.platinum_report_data = None
+    page.refresh()
+    assert "пл." not in page._period_cards["today"][0].text()
+    assert "пл." not in page._records_label.text()
