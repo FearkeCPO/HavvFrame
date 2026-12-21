@@ -439,7 +439,15 @@ def marks_color(line: str) -> tuple[int, int, int, int]:
 def _font(px: float, weight: str = "normal"):
     from PySide6.QtGui import QFont
 
-    f = QFont("Segoe UI")
+    family = "Segoe UI"
+    try:  # 0.7.0: единый шрифт с окном (Golos Text, OFL) — HUD в стиле приложения
+        from havvframe.ui import theme
+
+        theme.load_fonts()
+        family = theme.FONT_BODY
+    except Exception:  # noqa: BLE001
+        pass
+    f = QFont(family)
     f.setPixelSize(max(8, int(round(px))))
     f.setWeight(
         {

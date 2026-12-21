@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 
 from .. import __version__
 from ..core.selfcheck import overall_level, summary_counts
+from . import theme
 from .icons import make_app_icon
 
 __all__ = [
@@ -43,29 +44,10 @@ __all__ = [
 ]
 
 _LEVEL_MARK = {"ok": "✓", "warn": "⚠", "fail": "✗"}
-_LEVEL_COLOR = {"ok": "#9ad0a0", "warn": "#e0b060", "fail": "#e59a8a"}
+_LEVEL_COLOR = {"ok": theme.GREEN, "warn": theme.AMBER, "fail": theme.RED}
 
-_DIALOG_STYLE = """
-QDialog { background: #0e121a; color: #e8e2d2; font-size: 13px; }
-QLabel { color: #e8e2d2; }
-QLabel#dialogTitle { font-size: 18px; font-weight: 700; color: #f0d79a; }
-QLabel#subtitle { color: #9aa3b2; font-size: 12px; }
-QLabel#summary { color: #d8d2c0; font-size: 13px; font-weight: 600; }
-QLabel#safety { color: #8a94a6; font-size: 11px; }
-QFrame#card { background: #151b26; border: 1px solid #2a3342; border-radius: 10px; }
-QScrollArea { border: none; background: transparent; }
-QScrollArea > QWidget > QWidget { background: transparent; }
-QPushButton { background: #1d2635; color: #e8e2d2; border: 1px solid #3a465a; border-radius: 8px; padding: 8px 14px; }
-QPushButton:hover { background: #263349; }
-QPushButton#primary { background: #3a2f17; border-color: #c8aa69; color: #f6e3b4; font-weight: 700; }
-QPushButton#primary:hover { background: #4a3b1c; }
-QPushButton:disabled { color: #6b7382; background: #161c27; border-color: #242d3b; }
-QSpinBox { background: #0e141e; color: #e8e2d2; border: 1px solid #3a465a; border-radius: 7px; padding: 4px 6px; min-width: 90px; }
-QSpinBox:focus { border-color: #c8aa69; }
-QSpinBox::up-button, QSpinBox::down-button { width: 0px; height: 0px; border: none; background: transparent; }
-QSpinBox::up-arrow, QSpinBox::down-arrow { width: 0px; height: 0px; image: none; }
-QCheckBox { color: #e8e2d2; spacing: 8px; }
-"""
+#: 0.7.0: единый тёмно-орокинский стиль диалогов (те же токены, что у окна).
+_DIALOG_STYLE = theme.DIALOG_QSS
 
 #: Short "what's new" list for the About dialog (v0.1.1, for friends).
 ABOUT_CHANGELOG: tuple[str, ...] = (

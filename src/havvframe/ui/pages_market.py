@@ -252,9 +252,6 @@ class MarketPage(QWidget):
             self._tab_buttons[key] = b
             tabs.addWidget(b)
         tabs.addStretch(1)
-        soon = QLabel("Скоро: массовая продажа")
-        soon.setObjectName("hint")
-        tabs.addWidget(soon)
         root.addLayout(tabs)
 
         line = QFrame()
@@ -565,20 +562,20 @@ class MarketPage(QWidget):
         name_lbl = QLabel(name)
         name_lbl.setWordWrap(True)
         name_lbl.setStyleSheet(
-            f"color: {theme.TEXT if not hidden else theme.TEXT_DIM}; font-size: 13px; "
-            "font-weight: 700; background: transparent;"
+            f"color: {theme.TEXT if not hidden else theme.TEXT_DIM}; font-size: 13.5px; "
+            "font-weight: 600; background: transparent;"
         )
         texts.addWidget(name_lbl)
         line = QHBoxLayout()
         line.setSpacing(6)
         price_lbl = QLabel(f"{price} пл.")
         price_lbl.setStyleSheet(
-            f"color: {theme.GOLD_BRIGHT if not hidden else theme.TEXT_DIM}; font-size: 12.5px; "
-            "font-weight: 700; background: transparent;"
+            f"font-family: '{theme.FONT_DISPLAY}'; color: {theme.GOLD_BRIGHT if not hidden else theme.TEXT_DIM}; "
+            "font-size: 17px; background: transparent;"
         )
         line.addWidget(price_lbl)
         qty_lbl = QLabel(f"×{qty} шт.")
-        qty_lbl.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11.5px; background: transparent;")
+        qty_lbl.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 12px; background: transparent;")
         line.addWidget(qty_lbl)
         rank = order.get("rank")
         if rank is not None:
@@ -597,6 +594,16 @@ class MarketPage(QWidget):
 
         btns = QHBoxLayout()
         btns.setSpacing(6)
+        # 0.7.0: главное действие — «Продано» (primary), «Отменить» — опасное (danger), отдельно.
+        btn_sold = QPushButton("Продано")
+        btn_sold.setObjectName("orderSold")
+        btn_sold.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_sold.setToolTip(
+            "Продано: спросит, сколько штук продано; спишет их из LedgerX, запишет платину "
+            "и уменьшит ордер на WFM (или снимет, если продано всё)"
+        )
+        btn_sold.clicked.connect(lambda _=False, o=order, b=btn_sold: self._mark_order_sold(o, b))
+        btns.addWidget(btn_sold)
         btn_edit = QPushButton("Изменить")
         btn_edit.setObjectName("orderBtn")
         btn_edit.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -615,19 +622,9 @@ class MarketPage(QWidget):
         )
         btn_vis.clicked.connect(lambda _=False, o=order: self._toggle_order_visible(o))
         btns.addWidget(btn_vis)
-        # 0.6.5: «Продано» — списать предмет из LedgerX, записать платину и снять ордер на WFM.
-        btn_sold = QPushButton("Продано")
-        btn_sold.setObjectName("orderBtn")
-        btn_sold.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_sold.setToolTip(
-            "Продано: спросит, сколько штук продано; спишет их из LedgerX, запишет платину "
-            "и уменьшит ордер на WFM (или снимет, если продано всё)"
-        )
-        btn_sold.clicked.connect(lambda _=False, o=order, b=btn_sold: self._mark_order_sold(o, b))
-        btns.addWidget(btn_sold)
-        # 0.6.5: «Отменить» — снять ордер без продажи (раньше называлась «Снять»).
+        # 0.6.5: «Отменить» — снять ордер без продажи; 0.7.0 — danger-стиль.
         btn_del = QPushButton("Отменить")
-        btn_del.setObjectName("orderBtn")
+        btn_del.setObjectName("orderDanger")
         btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_del.setToolTip("Отменить ордер без продажи — удалить с Warframe.Market (в два клика)")
         btn_del.clicked.connect(lambda _=False, o=order, b=btn_del: self._delete_order(o, b))

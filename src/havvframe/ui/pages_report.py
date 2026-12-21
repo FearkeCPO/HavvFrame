@@ -1,7 +1,7 @@
-"""0.6.6: «Отчётность» — платиновые показатели (день / неделя / месяц) из LedgerX.
+"""0.7.0: «Платина» — доходы, цели и баланс (бывшая «Отчётность»).
 
-Данные — ``controller.platinum_report()`` → ``InventoryLedger.platinum_report()`` (таблица
-``ledger_plat``: продажи WFM, кнопка «Продано» и авто-детект disappearance ордеров).
+Тёмный Орокин: hero-показатель «Сегодня», 14-дневный график, цели, рекорды,
+баланс из снимков AlecaFrame и расхождения с инвентарём. Ручная операция — в диалоге.
 """
 from __future__ import annotations
 
@@ -9,9 +9,11 @@ import html
 import time
 from typing import Any, Optional
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import QRectF, Qt, QUrl
+from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPen
 from PySide6.QtWidgets import (
     QComboBox,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -19,6 +21,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -28,7 +31,7 @@ from . import theme
 from .icons import currency_pixmap
 from .pages_misc import _card, _section_title, controller_cfg
 
-__all__ = ["ReportPage"]
+__all__ = ["ReportPage", "ManualOpDialog", "DayBarChart"]
 
 _CATEGORY_RU = {
     "prime_junk": "прайм-хлам",
@@ -68,7 +71,7 @@ def _rich(text: Any, size: int = 13) -> str:
 
 
 def _plat_icon(size: int = 14) -> QLabel:
-    """0.6.9: маленький значок платины (для строк со спинбоксами — вместо суффикса «пл.»)."""
+    """0.6.9: маленький значок платины (рядом со спинбоксами — вместо суффикса «пл.»)."""
     ic = QLabel()
     try:
         ic.setPixmap(currency_pixmap("platinum", int(size)))
@@ -79,8 +82,194 @@ def _plat_icon(size: int = 14) -> QLabel:
     return ic
 
 
+# --------------------------------------------------------------------------- chart
+class DayBarChart(QWidget):
+    """0.7.0: 14-дневный график дохода — золотые столбики на всю ширину карточки."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._series: list[dict[str, Any]] = []
+        self.setMinimumHeight(168)
+        self.setFixedHeight(176)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def set_series(self, series: Any) -> None:
+        self._series = [dict(s) for s in (series or []) if isinstance(s, dict)]
+        self.update()
+
+    def _empty(self, p: QPainter) -> None:
+        f = QFont(theme.FONT_BODY)
+        f.setPixelSize(12)
+        p.setFont(f)
+        p.setPen(QColor(theme.TEXT_MUTED))
+        p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "— пока нет продаж за 14 дней")
+        p.end()
+
+    def paintEvent(self, event: Any) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        series = self._series
+        if not series:
+            self._empty(p)
+            return
+        try:
+            peak = max(int(s.get("earned") or 0) for s in series)
+        except Exception:  # noqa: BLE001
+            peak = 0
+        if peak <= 0:
+            self._empty(p)
+            return
+        w = self.width()
+        h = self.height()
+        left, right = 8.0, 8.0
+        top, bottom = 22.0, 24.0
+        plot_h = h - top - bottom
+        n = len(series)
+        slot = max(1.0, (w - left - right) / n)
+        bw = max(6.0, min(34.0, slot * 0.5))
+        base_y = h - bottom
+        p.setPen(QPen(QColor(theme.BORDER_SOFT), 1.0))
+        p.drawLine(int(left), int(base_y), int(w - right), int(base_y))
+
+        fval = QFont(theme.FONT_BODY)
+        fval.setPixelSize(10)
+        fval.setWeight(QFont.Weight.DemiBold)
+        fday = QFont(theme.FONT_BODY)
+        fday.setPixelSize(10)
+
+        for i, s in enumerate(series):
+            try:
+                earned = int(s.get("earned") or 0)
+            except Exception:  # noqa: BLE001
+                earned = 0
+            day = str(s.get("day") or "")
+            x = left + slot * i + (slot - bw) / 2.0
+            is_today = i == n - 1
+            if earned > 0:
+                bh = max(4.0, plot_h * earned / peak)
+                grad = QLinearGradient(0, base_y - bh, 0, base_y)
+                grad.setColorAt(0.0, QColor(theme.GOLD_BRIGHT))
+                grad.setColorAt(1.0, QColor(theme.GOLD))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(grad)
+                p.drawRoundedRect(QRectF(x, base_y - bh, bw, bh), 3.0, 3.0)
+                p.setPen(QColor(theme.GOLD_BRIGHT if is_today else theme.TEXT_DIM))
+                p.setFont(fval)
+                p.drawText(
+                    QRectF(x - 18, base_y - bh - 16, bw + 36, 14),
+                    Qt.AlignmentFlag.AlignCenter,
+                    str(earned),
+                )
+            else:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(theme.BORDER))
+                p.drawRoundedRect(QRectF(x + bw / 2 - 1.5, base_y - 3, 3, 3), 1.5, 1.5)
+            p.setPen(QColor(theme.GOLD_BRIGHT if is_today else theme.TEXT_FAINT))
+            f = QFont(fday)
+            if is_today:
+                f.setWeight(QFont.Weight.DemiBold)
+            p.setFont(f)
+            p.drawText(
+                QRectF(x - 18, base_y + 4, bw + 36, 14),
+                Qt.AlignmentFlag.AlignCenter,
+                day,
+            )
+        p.end()
+
+
+# --------------------------------------------------------------------------- manual operation dialog
+class ManualOpDialog(QDialog):
+    """0.7.0: «Добавить операцию» — ручной расход/доход платины (вынесен с страницы в диалог)."""
+
+    def __init__(
+        self, controller: Any, parent: Optional[QWidget] = None
+    ) -> None:
+        super().__init__(parent)
+        self._controller = controller
+        self.setWindowTitle("Добавить операцию")
+        self.setModal(False)
+        self.resize(470, 280)
+        self.setStyleSheet(theme.DIALOG_QSS)
+        self._build()
+
+    def _build(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 20, 22, 18)
+        root.setSpacing(10)
+        title = QLabel("Добавить операцию")
+        title.setObjectName("dialogTitle")
+        root.addWidget(title)
+        sub = QLabel("Ручная запись: покупки (слоты, бустеры, маркет), трейды, прочее — то, что не ловится автоматически.")
+        sub.setObjectName("subtitle")
+        sub.setWordWrap(True)
+        root.addWidget(sub)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self._kind = QComboBox()
+        self._kind.addItem("− Расход", -1)
+        self._kind.addItem("+ Доход", 1)
+        row.addWidget(self._kind)
+        self._amount = QSpinBox()
+        self._amount.setRange(1, 999999)
+        self._amount.setValue(10)
+        self._amount.setFixedWidth(96)
+        row.addWidget(self._amount)
+        row.addWidget(_plat_icon(14))
+        self._cat = QComboBox()
+        self._cat.addItem("покупки", "purchase")
+        self._cat.addItem("трейд", "trade")
+        self._cat.addItem("прочее", "other")
+        row.addWidget(self._cat)
+        row.addStretch(1)
+        root.addLayout(row)
+
+        self._item = QLineEdit()
+        self._item.setObjectName("field")
+        self._item.setPlaceholderText("предмет / комментарий (необязательно)")
+        root.addWidget(self._item)
+        root.addStretch(1)
+
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        self._btn_cancel = QPushButton("Отмена")
+        self._btn_cancel.clicked.connect(self.reject)
+        btns.addWidget(self._btn_cancel)
+        self._btn_ok = QPushButton("Записать")
+        self._btn_ok.setObjectName("primary")
+        self._btn_ok.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_ok.clicked.connect(self._submit)
+        btns.addWidget(self._btn_ok)
+        root.addLayout(btns)
+
+    def _submit(self) -> None:
+        try:
+            sign = int(self._kind.currentData() or -1)
+        except Exception:  # noqa: BLE001
+            sign = -1
+        try:
+            amount = int(self._amount.value())
+        except Exception:  # noqa: BLE001
+            amount = 0
+        try:
+            cat = str(self._cat.currentData() or "purchase")
+        except Exception:  # noqa: BLE001
+            cat = "purchase"
+        item = str(self._item.text() or "").strip()
+        if not item:
+            item = "Покупка" if sign < 0 else "Доход"
+        fn = getattr(self._controller, "add_manual_plat", None)
+        if callable(fn):
+            try:
+                fn(sign * amount, cat, item, "")
+            except Exception:  # noqa: BLE001
+                pass
+        self.accept()
+
+
+# --------------------------------------------------------------------------- page
 class ReportPage(QWidget):
-    """Страница «Отчётность» (ТОРГОВЛЯ → Отчётность)."""
+    """Страница «Платина» (ТОРГОВЛЯ → Платина)."""
 
     def __init__(self, controller: Any, window: Any = None, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -98,20 +287,26 @@ class ReportPage(QWidget):
         holder.setObjectName("page")
         scroll.setWidget(holder)
         outer.addWidget(scroll)
+        self._manual_dialog: Optional[Any] = None
         self._build(holder)
         self.refresh()
 
     # ------------------------------------------------------------------ build
     def _build(self, host: QWidget) -> None:
         root = QVBoxLayout(host)
-        root.setContentsMargins(28, 22, 28, 18)
+        root.setContentsMargins(28, 22, 28, 20)
         root.setSpacing(12)
 
         head = QHBoxLayout()
-        title = QLabel("Отчётность")
+        title = QLabel("Платина")
         title.setObjectName("pageTitle")
         head.addWidget(title)
         head.addStretch(1)
+        self._btn_add_op = QPushButton("＋  Добавить операцию")
+        self._btn_add_op.setObjectName("ghost")
+        self._btn_add_op.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_add_op.clicked.connect(self._open_manual_dialog)
+        head.addWidget(self._btn_add_op)
         self._btn_refresh = QPushButton("↻  Обновить")
         self._btn_refresh.setObjectName("ghost")
         self._btn_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -120,58 +315,76 @@ class ReportPage(QWidget):
         root.addLayout(head)
 
         hint = QLabel(
-            "Платиновые операции LedgerX: продажи через «Мои ордера» → «Продано» (и авто-детект "
-            "исчезнувших sell-ордеров WFM). День — с 00:00 по местному времени, неделя — с "
-            "понедельника, месяц — с 1-го числа."
+            "Доход и расход платины: продажи из «Моих ордеров» → «Продано», ручные операции и "
+            "баланс из снимков AlecaFrame. День — с 00:00, неделя — с понедельника, месяц — с 1-го."
         )
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         root.addWidget(hint)
 
-        cards = QHBoxLayout()
-        cards.setSpacing(10)
+        # --- hero: сегодня
         self._period_cards: dict[str, tuple[QLabel, QLabel, QLabel]] = {}
-        for key, title_txt, _days in _PERIODS:
-            c = _card()
-            l = QVBoxLayout(c)
-            l.setContentsMargins(16, 12, 16, 12)
-            l.setSpacing(4)
-            l.addWidget(_section_title(title_txt))
-            big = QLabel(_rich("0 пл.", 18))
-            big.setStyleSheet(
-                f"color: {theme.GOLD_BRIGHT}; font-size: 24px; font-weight: 800; background: transparent;"
-            )
-            l.addWidget(big)
-            sub = QLabel("")
-            sub.setObjectName("hint")
-            sub.setWordWrap(True)
-            l.addWidget(sub)
-            extra = QLabel("")
-            extra.setObjectName("hint")
-            extra.setWordWrap(True)
-            l.addWidget(extra)
-            self._period_cards[key] = (big, sub, extra)
-            cards.addWidget(c, 1)
-        root.addLayout(cards)
-
-        # 0.6.7: баланс платины (из снимков AlecaFrame)
-        cb = _card()
-        lb = QVBoxLayout(cb)
-        lb.setContentsMargins(16, 12, 16, 12)
-        lb.setSpacing(6)
-        lb.addWidget(_section_title("БАЛАНС ПЛАТИНЫ"))
-        self._balance_now_label = QLabel(_rich("Сейчас: — пл."))
-        self._balance_now_label.setStyleSheet(
-            f"color: {theme.GOLD_BRIGHT}; font-size: 15px; font-weight: 700;"
+        hero = _card()
+        hl = QVBoxLayout(hero)
+        hl.setContentsMargins(22, 16, 22, 16)
+        hl.setSpacing(2)
+        hl.addWidget(_section_title("СЕГОДНЯ"))
+        big = QLabel(_rich("0 пл.", 28))
+        big.setStyleSheet(
+            f"font-family: '{theme.FONT_DISPLAY}'; color: {theme.GOLD_BRIGHT}; font-size: 46px; "
+            "background: transparent;"
         )
-        lb.addWidget(self._balance_now_label)
-        self._balance_label = QLabel("—")
-        self._balance_label.setObjectName("hint")
-        self._balance_label.setWordWrap(True)
-        lb.addWidget(self._balance_label)
-        root.addWidget(cb)
+        hl.addWidget(big)
+        sub = QLabel("")
+        sub.setObjectName("hint")
+        sub.setWordWrap(True)
+        hl.addWidget(sub)
+        extra = QLabel("")
+        extra.setObjectName("hint")
+        extra.setWordWrap(True)
+        hl.addWidget(extra)
+        self._period_cards["today"] = (big, sub, extra)
+        root.addWidget(hero)
 
-        # 0.6.7: цели (день / неделя / месяц) + прогресс
+        # --- неделя / месяц
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        for key in ("week", "month"):
+            c = _card()
+            lay = QVBoxLayout(c)
+            lay.setContentsMargins(18, 14, 18, 14)
+            lay.setSpacing(2)
+            cap = "ЗА НЕДЕЛЮ" if key == "week" else "ЗА МЕСЯЦ"
+            lay.addWidget(_section_title(cap))
+            b = QLabel(_rich("0 пл.", 18))
+            b.setStyleSheet(
+                f"font-family: '{theme.FONT_DISPLAY}'; color: {theme.GOLD_BRIGHT}; "
+                "font-size: 28px; background: transparent;"
+            )
+            lay.addWidget(b)
+            s = QLabel("")
+            s.setObjectName("hint")
+            s.setWordWrap(True)
+            lay.addWidget(s)
+            e = QLabel("")
+            e.setObjectName("hint")
+            e.setWordWrap(True)
+            lay.addWidget(e)
+            self._period_cards[key] = (b, s, e)
+            row.addWidget(c, 1)
+        root.addLayout(row)
+
+        # --- график 14 дней
+        cc = _card()
+        lc = QVBoxLayout(cc)
+        lc.setContentsMargins(16, 12, 16, 10)
+        lc.setSpacing(4)
+        lc.addWidget(_section_title("ПО ДНЯМ · 14 ДНЕЙ"))
+        self._chart = DayBarChart()
+        lc.addWidget(self._chart)
+        root.addWidget(cc)
+
+        # --- цели
         cg = _card()
         lg = QVBoxLayout(cg)
         lg.setContentsMargins(16, 12, 16, 12)
@@ -192,7 +405,7 @@ class ReportPage(QWidget):
             gs.setRange(0, 999999)
             gs.setSingleStep(10)
             gs.setSpecialValueText("выкл")
-            gs.setFixedWidth(96)
+            gs.setFixedWidth(90)
             gs.valueChanged.connect(lambda _v, k=gk: self._on_goal_changed(k))
             gr.addWidget(gs)
             gr.addWidget(_plat_icon(14))
@@ -214,13 +427,33 @@ class ReportPage(QWidget):
             self._goal_spins[gk] = gs
             self._goal_progs[gk] = gp
             self._goal_txts[gk] = gt
-        gh = QLabel("0 = выкл. При достижении цели придёт уведомление («Дневная цель выполнена»).")
+        gh = QLabel("0 = выкл · при достижении цели придёт уведомление «Дневная цель выполнена».")
         gh.setObjectName("hint")
         gh.setWordWrap(True)
         lg.addWidget(gh)
         root.addWidget(cg)
 
-        # 0.6.7: рекорды и серии
+        # --- баланс + рекорды (двухколоночная строка)
+        row2 = QHBoxLayout()
+        row2.setSpacing(10)
+        cb = _card()
+        lb = QVBoxLayout(cb)
+        lb.setContentsMargins(16, 12, 16, 12)
+        lb.setSpacing(6)
+        lb.addWidget(_section_title("БАЛАНС ПЛАТИНЫ"))
+        self._balance_now_label = QLabel(_rich("Сейчас: — пл."))
+        self._balance_now_label.setStyleSheet(
+            f"font-family: '{theme.FONT_DISPLAY}'; color: {theme.GOLD_BRIGHT}; font-size: 24px; "
+            "background: transparent;"
+        )
+        lb.addWidget(self._balance_now_label)
+        self._balance_label = QLabel("—")
+        self._balance_label.setObjectName("hint")
+        self._balance_label.setWordWrap(True)
+        lb.addWidget(self._balance_label)
+        lb.addStretch(1)
+        row2.addWidget(cb, 1)
+
         cr = _card()
         lr = QVBoxLayout(cr)
         lr.setContentsMargins(16, 12, 16, 12)
@@ -230,81 +463,89 @@ class ReportPage(QWidget):
         self._records_label.setObjectName("hint")
         self._records_label.setWordWrap(True)
         lr.addWidget(self._records_label)
-        root.addWidget(cr)
+        lr.addStretch(1)
+        row2.addWidget(cr, 1)
+        root.addLayout(row2)
 
-        # 0.6.7: ручная операция (расход/доход)
-        cm = _card()
-        lm = QVBoxLayout(cm)
-        lm.setContentsMargins(16, 12, 16, 12)
-        lm.setSpacing(6)
-        lm.addWidget(_section_title("РУЧНАЯ ОПЕРАЦИЯ"))
-        mr = QHBoxLayout()
-        mr.setSpacing(6)
-        self._manual_pl_kind = QComboBox()
-        self._manual_pl_kind.addItem("− Расход", -1)
-        self._manual_pl_kind.addItem("+ Доход", 1)
-        mr.addWidget(self._manual_pl_kind)
-        self._manual_pl_amount = QSpinBox()
-        self._manual_pl_amount.setRange(1, 999999)
-        self._manual_pl_amount.setFixedWidth(96)
-        mr.addWidget(self._manual_pl_amount)
-        mr.addWidget(_plat_icon(14))
-        self._manual_pl_cat = QComboBox()
-        self._manual_pl_cat.addItem("покупки", "purchase")
-        self._manual_pl_cat.addItem("трейд", "trade")
-        self._manual_pl_cat.addItem("прочее", "other")
-        mr.addWidget(self._manual_pl_cat)
-        self._manual_pl_item = QLineEdit()
-        self._manual_pl_item.setObjectName("field")
-        self._manual_pl_item.setPlaceholderText("предмет / комментарий (необязательно)")
-        mr.addWidget(self._manual_pl_item, 1)
-        self._btn_manual_pl = QPushButton("Записать")
-        self._btn_manual_pl.setObjectName("ghost")
-        self._btn_manual_pl.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_manual_pl.clicked.connect(self._on_manual_pl_added)
-        mr.addWidget(self._btn_manual_pl)
-        lm.addLayout(mr)
-        mh = QLabel(
-            "Ручной ввод: покупки (слоты, бустеры, маркет), трейды, прочее — то, что не ловится "
-            "автоматически. Расходы идут в «Потрачено» и в категорию «покупки»."
-        )
-        mh.setObjectName("hint")
-        mh.setWordWrap(True)
-        lm.addWidget(mh)
-        root.addWidget(cm)
+        # --- расхождения (видна, только если есть)
+        self._reconcile_card = _card()
+        try:
+            self._reconcile_card.setStyleSheet(
+                f"QFrame#card {{ background: {theme.BG_CARD}; border: 1px solid {theme.AMBER}; border-radius: 12px; }}"
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        rc = QHBoxLayout(self._reconcile_card)
+        rc.setContentsMargins(16, 12, 16, 12)
+        rc.setSpacing(10)
+        left_box = QVBoxLayout()
+        left_box.setSpacing(2)
+        self._reconcile_title = _section_title("РАСХОЖДЕНИЯ С ИНВЕНТАРЁМ")
+        left_box.addWidget(self._reconcile_title)
+        self._reconcile_text = QLabel("")
+        self._reconcile_text.setObjectName("hint")
+        self._reconcile_text.setWordWrap(True)
+        left_box.addWidget(self._reconcile_text)
+        rc.addLayout(left_box, 1)
+        self._btn_reconcile = QPushButton("Разобрать →")
+        self._btn_reconcile.setObjectName("ghost")
+        self._btn_reconcile.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_reconcile.clicked.connect(self._open_reconcile)
+        rc.addWidget(self._btn_reconcile)
+        self._reconcile_card.setVisible(False)
+        root.addWidget(self._reconcile_card)
 
-        c2 = _card()
-        l2 = QVBoxLayout(c2)
-        l2.setContentsMargins(16, 12, 16, 12)
-        l2.setSpacing(6)
-        l2.addWidget(_section_title("ПО ДНЯМ · 14 ДНЕЙ"))
-        self._days_box = QVBoxLayout()
-        self._days_box.setSpacing(4)
-        l2.addLayout(self._days_box)
-        root.addWidget(c2)
-
-        c3 = _card()
-        l3 = QVBoxLayout(c3)
-        l3.setContentsMargins(16, 12, 16, 12)
-        l3.setSpacing(6)
-        l3.addWidget(_section_title("ТОП ПРЕДМЕТОВ · МЕСЯЦ"))
+        # --- топ предметов / последние операции
+        row3 = QHBoxLayout()
+        row3.setSpacing(10)
+        ct = _card()
+        lt = QVBoxLayout(ct)
+        lt.setContentsMargins(16, 12, 16, 12)
+        lt.setSpacing(6)
+        lt.addWidget(_section_title("ТОП ПРЕДМЕТОВ · МЕСЯЦ"))
         self._top_label = QLabel("— пока пусто")
         self._top_label.setWordWrap(True)
-        self._top_label.setObjectName("hint")
-        l3.addWidget(self._top_label)
-        root.addWidget(c3)
+        self._top_label.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 12.5px; background: transparent;")
+        lt.addWidget(self._top_label)
+        lt.addStretch(1)
+        row3.addWidget(ct, 1)
 
-        c4 = _card()
-        l4 = QVBoxLayout(c4)
-        l4.setContentsMargins(16, 12, 16, 12)
-        l4.setSpacing(6)
-        l4.addWidget(_section_title("ПОСЛЕДНИЕ ОПЕРАЦИИ"))
+        crec = _card()
+        lrec = QVBoxLayout(crec)
+        lrec.setContentsMargins(16, 12, 16, 12)
+        lrec.setSpacing(6)
+        lrec.addWidget(_section_title("ПОСЛЕДНИЕ ОПЕРАЦИИ"))
         self._recent_label = QLabel("— пока пусто")
         self._recent_label.setWordWrap(True)
-        self._recent_label.setObjectName("hint")
-        l4.addWidget(self._recent_label)
-        root.addWidget(c4)
+        self._recent_label.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 12px; background: transparent;")
+        lrec.addWidget(self._recent_label)
+        lrec.addStretch(1)
+        row3.addWidget(crec, 1)
+        root.addLayout(row3)
         root.addStretch(1)
+
+    # ------------------------------------------------------------------ actions
+    def _open_reconcile(self) -> None:
+        win = self._window
+        try:
+            if win is not None and hasattr(win, "show_page"):
+                win.show_page("settings")
+            page = getattr(win, "_settings_page", None) if win is not None else None
+            if page is not None and hasattr(page, "set_tab"):
+                page.set_tab("ledger")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _open_manual_dialog(self) -> None:
+        try:
+            dlg = ManualOpDialog(self._controller, parent=self.window())
+            dlg.finished.connect(lambda _r=0: self.refresh())
+            self._manual_dialog = dlg
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+        except Exception:  # noqa: BLE001
+            self._manual_dialog = None
 
     # ------------------------------------------------------------------ data
     def on_show(self) -> None:
@@ -322,9 +563,10 @@ class ReportPage(QWidget):
         self._fill_balance(rep)
         self._fill_goals(rep)
         self._fill_records(rep)
-        self._fill_days(rep)
+        self._fill_chart(rep)
         self._fill_top(rep)
         self._fill_recent(rep)
+        self._fill_reconcile()
 
     def _fill_periods(self, rep: dict[str, Any]) -> None:
         for key, _title, days in _PERIODS:
@@ -334,10 +576,11 @@ class ReportPage(QWidget):
             spent = int(p.get("spent") or 0)
             cnt = int(p.get("count") or 0)
             sign = "+" if earned > 0 else ""
-            big.setText(_rich(f"{sign}{_fmt_plat(earned)} пл.", 20))
+            big.setText(_rich(f"{sign}{_fmt_plat(earned)} пл.", 26 if key == "today" else 18))
+            color = theme.GOLD_BRIGHT if earned > 0 else theme.TEXT_MUTED
             big.setStyleSheet(
-                f"color: {theme.GOLD_BRIGHT if earned > 0 else theme.TEXT_MUTED}; "
-                "font-size: 24px; font-weight: 800; background: transparent;"
+                f"font-family: '{theme.FONT_DISPLAY}'; color: {color}; "
+                f"font-size: {46 if key == 'today' else 28}px; background: transparent;"
             )
             sub.setText(_rich(f"Потрачено: {_fmt_plat(spent)} пл. · операций: {cnt}"))
             cats = p.get("categories") or {}
@@ -354,7 +597,6 @@ class ReportPage(QWidget):
                     parts.append(f"{_CATEGORY_RU.get(str(ck), str(ck))} −{_fmt_plat(v)}")
             if key != "today":
                 try:
-                    # 0.6.10: среднее за прошедшие дни периода, а не за полные 7/30.
                     elapsed = int(p.get("elapsed_days") or days)
                     avg = earned / max(1, elapsed)
                 except Exception:  # noqa: BLE001
@@ -362,113 +604,22 @@ class ReportPage(QWidget):
                 parts.append(f"в среднем {avg:.1f} пл./день")
             extra.setText(_rich(" · ".join(parts) if parts else "пока тихо"))
 
-    def _fill_days(self, rep: dict[str, Any]) -> None:
-        self._day_amount_labels: list[QLabel] = []
-        try:
-            while self._days_box.count():
-                it = self._days_box.takeAt(0)
-                w = it.widget()
-                if w is not None:
-                    w.deleteLater()
-        except Exception:  # noqa: BLE001
-            pass
-        series = list(rep.get("series") or [])
-        try:
-            peak = max(int(s.get("earned") or 0) for s in series) if series else 0
-        except Exception:  # noqa: BLE001
-            peak = 0
-        if not series or peak <= 0:
-            lab = QLabel("— пока нет продаж за 14 дней")
-            lab.setObjectName("hint")
-            self._days_box.addWidget(lab)
-            return
-        for s in series:
-            try:
-                day = str(s.get("day") or "")
-                earned = int(s.get("earned") or 0)
-            except Exception:  # noqa: BLE001
-                continue
-            row = QWidget()
-            hl = QHBoxLayout(row)
-            hl.setContentsMargins(0, 0, 0, 0)
-            hl.setSpacing(8)
-            dl = QLabel(day)
-            dl.setFixedWidth(42)
-            dl.setStyleSheet(
-                f"color: {theme.TEXT if earned > 0 else theme.TEXT_MUTED}; font-size: 11.5px;"
-            )
-            hl.addWidget(dl)
-            bar = QFrame()
-            bar.setFixedHeight(8)
-            try:
-                width = max(2, int(earned / peak * 260)) if earned > 0 else 2
-            except Exception:  # noqa: BLE001
-                width = 2
-            bar.setFixedWidth(width)
-            bar.setStyleSheet(
-                f"background: {theme.GOLD if earned > 0 else theme.BORDER}; border: none; border-radius: 4px;"
-            )
-            hl.addWidget(bar)
-            al = QLabel(_rich(f"{_fmt_plat(earned)} пл.") if earned > 0 else "—")
-            if earned > 0:
-                self._day_amount_labels.append(al)
-            al.setStyleSheet(
-                f"color: {theme.GOLD_BRIGHT if earned > 0 else theme.TEXT_MUTED}; font-size: 11.5px; font-weight: 600;"
-            )
-            hl.addWidget(al)
-            hl.addStretch(1)
-            self._days_box.addWidget(row)
-
-    def _fill_top(self, rep: dict[str, Any]) -> None:
-        month = rep.get("month") or {}
-        top = list(month.get("top") or [])
-        if not top:
-            self._top_label.setText("— пока пусто")
-            return
-        lines: list[str] = []
-        for t in top:
-            try:
-                name = str(t.get("name") or "?")
-                total = _fmt_plat(t.get("total"))
-                qty = int(t.get("qty") or 0)
-                cnt = int(t.get("count") or 0)
-                lines.append(f"• {name} — {total} пл. ({qty} шт. · {cnt} продаж)")
-            except Exception:  # noqa: BLE001
-                continue
-        self._top_label.setText(_rich("\n".join(lines)) if lines else "— пока пусто")
-
-    def _fill_recent(self, rep: dict[str, Any]) -> None:
-        recent = list(rep.get("recent") or [])
-        if not recent:
-            self._recent_label.setText("— пока пусто")
-            return
-        lines: list[str] = []
-        for r in recent[:12]:
-            try:
-                ts = float(r.get("ts") or 0)
-                when = time.strftime("%d.%m %H:%M", time.localtime(ts)) if ts else "?"
-                d = int(r.get("delta") or 0)
-                sign = "+" if d > 0 else "−"
-                item = str(r.get("item") or "?")
-                qty = int(r.get("qty") or 0)
-                cat = _CATEGORY_RU.get(str(r.get("category") or ""), str(r.get("category") or ""))
-                lines.append(f"{when} · {item} ×{qty} · {sign}{_fmt_plat(abs(d))} пл. · {cat}")
-            except Exception:  # noqa: BLE001
-                continue
-        self._recent_label.setText(_rich("\n".join(lines)) if lines else "— пока пусто")
-
-    # ------------------------------------------------------------------ 0.6.7
     def _fill_balance(self, rep: dict[str, Any]) -> None:
+        at = rep.get("all_time") or {}
         now_bal = rep.get("balance_now")
         if now_bal is None:
-            self._balance_now_label.setText(_rich("Сейчас: — пл. (нужен снимок AlecaFrame)"))
+            now_bal = at.get("balance_end")
+        if now_bal is None:
+            self._balance_now_label.setText(_rich("Сейчас: — пл."))
             self._balance_now_label.setStyleSheet(
-                f"color: {theme.TEXT_MUTED}; font-size: 15px; font-weight: 700;"
+                f"font-family: '{theme.FONT_DISPLAY}'; color: {theme.TEXT_MUTED}; font-size: 24px; "
+                "background: transparent;"
             )
         else:
             self._balance_now_label.setText(_rich(f"Сейчас: {_fmt_plat(now_bal)} пл."))
             self._balance_now_label.setStyleSheet(
-                f"color: {theme.GOLD_BRIGHT}; font-size: 15px; font-weight: 700;"
+                f"font-family: '{theme.FONT_DISPLAY}'; color: {theme.GOLD_BRIGHT}; font-size: 24px; "
+                "background: transparent;"
             )
 
         def _sg(v: Any) -> str:
@@ -478,31 +629,31 @@ class ReportPage(QWidget):
                 return "?"
             return ("+" if n > 0 else "") + _fmt_plat(n)
 
-        lines: list[str] = []
-        for key, name in (("today", "Сегодня"), ("week", "За неделю"), ("month", "За месяц")):
-            p = rep.get(key) or {}
-            b0 = p.get("balance_start")
-            b1 = p.get("balance_end")
-            bd = p.get("balance_delta")
-            un = p.get("unexplained")
-            if b0 is None or b1 is None or bd is None:
-                lines.append(f"{name}: нет данных о балансе на начало периода")
-                continue
-            s = (
-                f"{name}: {_fmt_plat(b0)} → {_fmt_plat(b1)} (Δ {_sg(bd)}) · "
-                f"учтено +{_fmt_plat(p.get('earned'))}/−{_fmt_plat(p.get('spent'))}"
+        b0 = at.get("balance_start")
+        b1 = at.get("balance_end")
+        bd = at.get("balance_delta")
+        un = at.get("unexplained")
+        if b0 is None or b1 is None or bd is None:
+            txt = (
+                "— пока нет снимков баланса: платина появится после снимка AlecaFrame.\n"
+                "Ниже — только учтённые операции."
             )
-            if un is not None:
-                s += f" · неучтено {_sg(un)}"
-            if p.get("balance_partial"):
-                s += " · баланс с первого снимка"
-            lines.append(s)
-        if now_bal is None:
-            lines.append(
-                "Баланс берётся из снимков AlecaFrame (Prefs: платина); пока снимков нет — "
-                "только учтённые операции."
-            )
-        self._balance_label.setText(_rich("\n".join(lines)) if lines else "— пока пусто")
+            self._balance_label.setText(txt)
+            return
+        try:
+            ts0 = float(at.get("balance_from_ts") or 0)
+            when = time.strftime("%d.%m %H:%M", time.localtime(ts0)) if ts0 else ""
+        except Exception:  # noqa: BLE001
+            when = ""
+        we = int(at.get("balance_earned") or 0)
+        ws = int(at.get("balance_spent") or 0)
+        line = (
+            f"С {when}: {_fmt_plat(b0)} → {_fmt_plat(b1)} (Δ {_sg(bd)}) · "
+            f"учтено +{_fmt_plat(we)}/−{_fmt_plat(ws)} · неучтено {_sg(un)}"
+        )
+        if at.get("balance_partial"):
+            line += " · от первого снимка"
+        self._balance_label.setText(line)
 
     def _fill_goals(self, rep: dict[str, Any]) -> None:
         cfg = controller_cfg(self._controller)
@@ -584,27 +735,68 @@ class ReportPage(QWidget):
         parts.append(f"Серия: {int(st.get('streak') or 0)} дн. (рекорд {int(st.get('best_streak') or 0)})")
         self._records_label.setText(_rich(" · ".join(parts)))
 
-    def _on_manual_pl_added(self) -> None:
+    def _fill_chart(self, rep: dict[str, Any]) -> None:
         try:
-            sign = int(self._manual_pl_kind.currentData() or -1)
-        except Exception:  # noqa: BLE001
-            sign = -1
-        amount = int(self._manual_pl_amount.value())
-        try:
-            cat = str(self._manual_pl_cat.currentData() or "purchase")
-        except Exception:  # noqa: BLE001
-            cat = "purchase"
-        item = str(self._manual_pl_item.text() or "").strip()
-        if not item:
-            item = "Покупка" if sign < 0 else "Доход"
-        fn = getattr(self._controller, "add_manual_plat", None)
-        if callable(fn):
-            try:
-                fn(sign * amount, cat, item, "")
-            except Exception:  # noqa: BLE001
-                pass
-        try:
-            self._manual_pl_item.setText("")
+            self._chart.set_series(rep.get("series") or [])
         except Exception:  # noqa: BLE001
             pass
-        self.refresh()
+
+    def _fill_top(self, rep: dict[str, Any]) -> None:
+        month = rep.get("month") or {}
+        top = list(month.get("top") or [])
+        if not top:
+            self._top_label.setText("— пока пусто")
+            return
+        lines: list[str] = []
+        for i, t in enumerate(top, start=1):
+            try:
+                name = str(t.get("name") or "?")
+                total = _fmt_plat(t.get("total"))
+                qty = int(t.get("qty") or 0)
+                cnt = int(t.get("count") or 0)
+                lines.append(f"{i}. {name} — {total} пл. ({qty} шт. · {cnt} продаж)")
+            except Exception:  # noqa: BLE001
+                continue
+        self._top_label.setText(_rich("\n".join(lines)) if lines else "— пока пусто")
+
+    def _fill_recent(self, rep: dict[str, Any]) -> None:
+        recent = list(rep.get("recent") or [])
+        if not recent:
+            self._recent_label.setText("— пока пусто")
+            return
+        lines: list[str] = []
+        for r in recent[:12]:
+            try:
+                ts = float(r.get("ts") or 0)
+                when = time.strftime("%d.%m %H:%M", time.localtime(ts)) if ts else "?"
+                d = int(r.get("delta") or 0)
+                sign = "+" if d > 0 else "−"
+                item = str(r.get("item") or "?")
+                qty = int(r.get("qty") or 0)
+                cat = _CATEGORY_RU.get(str(r.get("category") or ""), str(r.get("category") or ""))
+                lines.append(f"{when} · {item} ×{qty} · {sign}{_fmt_plat(abs(d))} пл. · {cat}")
+            except Exception:  # noqa: BLE001
+                continue
+        self._recent_label.setText(_rich("\n".join(lines)) if lines else "— пока пусто")
+
+    def _fill_reconcile(self) -> None:
+        n = 0
+        try:
+            st = self._controller.ledger_status() or {}
+            n = int(st.get("unresolved") or 0)
+        except Exception:  # noqa: BLE001
+            n = 0
+        try:
+            self._reconcile_card.setVisible(n > 0)
+        except Exception:  # noqa: BLE001
+            pass
+        if n > 0:
+            try:
+                self._reconcile_text.setText(
+                    _rich(
+                        f"Снимок не смог объяснить {n} расхождени(й). Разберись, что это было — "
+                        "крафт, продажа, трейд."
+                    )
+                )
+            except Exception:  # noqa: BLE001
+                pass

@@ -3,43 +3,105 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
 
 
 def make_app_icon(size: int = 64) -> QIcon:
-    """Dark rounded square with a golden four-pointed relic star."""
+    """0.7.0 «Орокинская лилия»: обсидиан, двойная золотая филигрань, лотос с самоцветом."""
+    from PySide6.QtGui import QLinearGradient
+
     size = max(16, int(size))
-    pm = QPixmap(size, size)
+    s = float(size)
+    pm = QPixmap(int(s), int(s))
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    pad = max(1.0, size * 0.03)
-    p.setBrush(QColor(14, 18, 26, 255))
-    p.setPen(QPen(QColor(200, 170, 105, 255), max(1.0, size * 0.045)))
-    p.drawRoundedRect(pad, pad, size - 2 * pad, size - 2 * pad, size * 0.22, size * 0.22)
+    pad = max(1.0, s * 0.03)
+    grad = QLinearGradient(0, 0, 0, s)
+    grad.setColorAt(0.0, QColor(42, 34, 24))
+    grad.setColorAt(0.55, QColor(24, 20, 14))
+    grad.setColorAt(1.0, QColor(13, 11, 9))
+    p.setBrush(grad)
+    p.setPen(QPen(QColor(143, 116, 64), max(1.0, s * 0.035)))
+    rad = s * 0.21
+    p.drawRoundedRect(pad, pad, s - 2 * pad, s - 2 * pad, rad, rad)
+    inset = s * 0.095
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(QPen(QColor(217, 179, 106, 110), max(1.0, s * 0.02)))
+    p.drawRoundedRect(inset, inset, s - 2 * inset, s - 2 * inset, rad * 0.68, rad * 0.68)
 
-    cx = cy = size / 2.0
-    outer = size * 0.30
-    inner = size * 0.105
-    pts: list[QPointF] = []
-    for i in range(8):
-        ang = math.radians(i * 45 - 90)
-        rad = outer if i % 2 == 0 else inner
-        pts.append(QPointF(cx + rad * math.cos(ang), cy + rad * math.sin(ang)))
+    cx = cy = s / 2.0
+
+    def petal(px: float, py: float, rx: float, ry: float, rot: float, base: str) -> None:
+        p.save()
+        p.translate(px, py)
+        p.rotate(rot)
+        g = QLinearGradient(0, -ry, 0, ry)
+        c = QColor(base)
+        g.setColorAt(0.0, c.lighter(125))
+        g.setColorAt(1.0, c)
+        p.setBrush(g)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QRectF(-rx, -ry, 2 * rx, 2 * ry))
+        p.restore()
+
+    # нижние лепестки (в тени), боковые, центральный — «лилия»
+    petal(cx - s * 0.085, cy + s * 0.145, s * 0.040, s * 0.105, 152, "#7a6234")
+    petal(cx + s * 0.085, cy + s * 0.145, s * 0.040, s * 0.105, -152, "#7a6234")
+    petal(cx - s * 0.205, cy + s * 0.055, s * 0.042, s * 0.135, 60, "#8a7038")
+    petal(cx + s * 0.205, cy + s * 0.055, s * 0.042, s * 0.135, -60, "#8a7038")
+    petal(cx - s * 0.102, cy + s * 0.020, s * 0.054, s * 0.185, 34, "#d9b36a")
+    petal(cx + s * 0.102, cy + s * 0.020, s * 0.054, s * 0.185, -34, "#d9b36a")
+    petal(cx, cy - s * 0.030, s * 0.060, s * 0.215, 0, "#f5dda2")
+    # самоцвет в центре
+    p.setPen(QPen(QColor(143, 116, 64), max(0.8, s * 0.018)))
+    p.setBrush(QColor(20, 16, 11))
+    p.drawEllipse(QPointF(cx, cy + s * 0.050), s * 0.048, s * 0.048)
     p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(232, 198, 122, 255))
-    p.drawPolygon(QPolygonF(pts))
-    # small inner highlight
-    p.setBrush(QColor(255, 236, 190, 210))
-    p.drawEllipse(QPointF(cx, cy), size * 0.035, size * 0.035)
+    p.setBrush(QColor(245, 221, 162))
+    p.drawEllipse(QPointF(cx, cy + s * 0.050), s * 0.019, s * 0.019)
+    # верхний финиал: малый ромб
+    p.setBrush(QColor(245, 221, 162))
+    p.setPen(Qt.PenStyle.NoPen)
+    d = s * 0.034
+    ty = cy - s * 0.365
+    p.drawPolygon(
+        QPolygonF(
+            [
+                QPointF(cx, ty - d * 1.5),
+                QPointF(cx + d, ty),
+                QPointF(cx, ty + d * 1.5),
+                QPointF(cx - d, ty),
+            ]
+        )
+    )
+    # нижняя черта-акцент
+    p.setPen(QPen(QColor(143, 116, 64), max(0.8, s * 0.016)))
+    p.drawLine(QPointF(cx - s * 0.10, cy + s * 0.345), QPointF(cx + s * 0.10, cy + s * 0.345))
     p.end()
     return QIcon(pm)
 
 
-# --------------------------------------------------------------------------- 0.3.5 user UI
+# --------------------------------------------------------------------------- 0.7.0 Orokin line glyphs
+def _diamond(p: QPainter, cx: float, cy: float, r: float, *, filled: bool, color: str) -> None:
+    """Ромб (орокинский ромб) — общий элемент навигационных глифов."""
+    pts = [
+        QPointF(cx, cy - r),
+        QPointF(cx + r, cy),
+        QPointF(cx, cy + r),
+        QPointF(cx - r, cy),
+    ]
+    if filled:
+        p.setBrush(QColor(color))
+        p.setPen(Qt.PenStyle.NoPen)
+    p.drawPolygon(QPolygonF(pts))
+    if filled:
+        p.setBrush(Qt.BrushStyle.NoBrush)
+
+
 def nav_icon(kind: str, color: str = "#c9b88f", size: int = 18) -> QPixmap:
-    """Small line-art sidebar icons (inventory / relics / settings / about)."""
+    """0.7.0: орокинские line-глифы сайдбара (inventory / relics / report / settings / about)."""
     from PySide6.QtCore import QRectF
     from PySide6.QtGui import QFont
 
@@ -48,41 +110,56 @@ def nav_icon(kind: str, color: str = "#c9b88f", size: int = 18) -> QPixmap:
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    pen = QPen(QColor(color), max(1.3, s * 0.09))
+    pen = QPen(QColor(color), max(1.25, s * 0.075))
     pen.setCapStyle(Qt.PenCapStyle.RoundCap)
     pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
     p.setPen(pen)
     p.setBrush(Qt.BrushStyle.NoBrush)
     u = s / 18.0
+    c = QPointF(9 * u, 9 * u)
     if kind == "inventory":
-        for x, y in ((2.5, 2.5), (10.0, 2.5), (2.5, 10.0), (10.0, 10.0)):
-            p.drawRoundedRect(QRectF(x * u, y * u, 5.5 * u, 5.5 * u), 1.6 * u, 1.6 * u)
+        # «сокровищница»: 2×2 орокинских ромба
+        rr = 2.45 * u
+        for x, y in ((5.9, 5.9), (12.1, 5.9), (5.9, 12.1), (12.1, 12.1)):
+            _diamond(p, x * u, y * u, rr, filled=False, color=color)
     elif kind == "relics":
-        pts = [QPointF(9 * u, 1.5 * u), QPointF(16.5 * u, 9 * u), QPointF(9 * u, 16.5 * u), QPointF(1.5 * u, 9 * u)]
-        p.drawPolygon(QPolygonF(pts))
+        _diamond(p, c.x(), c.y(), 7.1 * u, filled=False, color=color)
+        _diamond(p, c.x(), c.y(), 2.9 * u, filled=False, color=color)
         p.setBrush(QColor(color))
-        p.drawEllipse(QPointF(9 * u, 9 * u), 1.9 * u, 1.9 * u)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(c, 1.25 * u, 1.25 * u)
+    elif kind == "report":
+        # платина: монета с ромбом-самоцветом и лучами
+        p.drawEllipse(c, 6.9 * u, 6.9 * u)
+        _diamond(p, c.x(), c.y(), 3.3 * u, filled=False, color=color)
+        p.setBrush(QColor(color))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(c, 1.0 * u, 1.0 * u)
+        for ang in (0, 90, 180, 270):
+            a = math.radians(ang)
+            p.drawLine(
+                QPointF(c.x() + 6.9 * u * math.cos(a), c.y() + 6.9 * u * math.sin(a)),
+                QPointF(c.x() + 8.6 * u * math.cos(a), c.y() + 8.6 * u * math.sin(a)),
+            )
     elif kind == "settings":
-        p.drawEllipse(QPointF(9 * u, 9 * u), 4.2 * u, 4.2 * u)
-        p.drawEllipse(QPointF(9 * u, 9 * u), 1.5 * u, 1.5 * u)
+        # орокинское солнце: кольцо + чередующиеся лучи
+        p.drawEllipse(c, 3.2 * u, 3.2 * u)
+        p.drawEllipse(c, 1.05 * u, 1.05 * u)
         for i in range(8):
             ang = math.radians(i * 45)
-            x1 = 9 * u + 5.6 * u * math.cos(ang)
-            y1 = 9 * u + 5.6 * u * math.sin(ang)
-            x2 = 9 * u + 7.6 * u * math.cos(ang)
-            y2 = 9 * u + 7.6 * u * math.sin(ang)
-            p.drawLine(QPointF(x1, y1), QPointF(x2, y2))
-    elif kind == "report":
-        # 0.6.6: столбики — «Отчётность».
-        for x, h in ((3.4, 4.6), (8.4, 8.4), (13.4, 12.2)):
-            p.drawLine(QPointF(x * u, 15.6 * u), QPointF(x * u, (15.6 - h) * u))
-        p.drawLine(QPointF(2.0 * u, 16.2 * u), QPointF(16.0 * u, 16.2 * u))
+            r1 = 5.4 * u
+            r2 = (7.9 if i % 2 == 0 else 6.9) * u
+            p.drawLine(
+                QPointF(c.x() + r1 * math.cos(ang), c.y() + r1 * math.sin(ang)),
+                QPointF(c.x() + r2 * math.cos(ang), c.y() + r2 * math.sin(ang)),
+            )
     elif kind == "about":
-        p.drawEllipse(QPointF(9 * u, 9 * u), 7.0 * u, 7.0 * u)
-        f = QFont("Segoe UI", int(round(8.5 * u)))
+        p.drawEllipse(c, 7.0 * u, 7.0 * u)
+        f = QFont("Oranienbaum", int(round(10.0 * u)))
         f.setBold(True)
         p.setFont(f)
-        p.drawText(QRectF(0, 0, 18 * u, 18 * u), Qt.AlignmentFlag.AlignCenter, "i")
+        p.setPen(QPen(QColor(color)))
+        p.drawText(QRectF(0, -0.4 * u, 18 * u, 18 * u), Qt.AlignmentFlag.AlignCenter, "i")
     p.end()
     return pm
 

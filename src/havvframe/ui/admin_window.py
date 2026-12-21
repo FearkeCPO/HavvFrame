@@ -27,35 +27,12 @@ from PySide6.QtWidgets import (
 
 from .. import __version__
 from ..core.config import HUD_OFFSET_MAX, HUD_OFFSET_MIN
+from . import theme
 from .dialogs import AboutDialog, SelfCheckDialog
 from .icons import make_app_icon
 
-_STYLE = """
-QWidget { background: #0e121a; color: #e8e2d2; font-size: 13px; }
-QLabel#title { font-size: 22px; font-weight: 700; color: #f0d79a; }
-QLabel#subtitle { color: #9aa3b2; font-size: 12px; }
-QLabel#section { color: #c8aa69; font-size: 12px; font-weight: 700; }
-QLabel#field { color: #c8c2b2; font-size: 12px; }
-QLabel#hint { color: #8a94a6; font-size: 11px; }
-QFrame#card { background: #151b26; border: 1px solid #2a3342; border-radius: 10px; }
-QLabel#status { color: #d8d2c0; font-size: 13px; }
-QLabel#notice { color: #9ad0a0; font-size: 12px; }
-QLabel#error { color: #e59a8a; font-size: 12px; }
-QLabel#safety { color: #8a94a6; font-size: 11px; }
-QPushButton { background: #1d2635; color: #e8e2d2; border: 1px solid #3a465a; border-radius: 8px; padding: 8px 12px; }
-QPushButton:hover { background: #263349; }
-QPushButton#primary { background: #3a2f17; border-color: #c8aa69; color: #f6e3b4; font-weight: 700; }
-QPushButton#primary:hover { background: #4a3b1c; }
-QCheckBox { color: #c8c2b2; }
-QLineEdit { background: #0f141d; color: #e8e2d2; border: 1px solid #3a465a; border-radius: 6px; padding: 5px 8px; }
-QLineEdit:focus { border-color: #c8aa69; }
-QSpinBox { background: #0f141d; color: #e8e2d2; border: 1px solid #3a465a; border-radius: 6px; padding: 4px 6px; min-width: 96px; }
-QSpinBox:focus { border-color: #c8aa69; }
-QSpinBox::up-button, QSpinBox::down-button { width: 0px; height: 0px; border: none; background: transparent; }
-QSpinBox::up-arrow, QSpinBox::down-arrow { width: 0px; height: 0px; image: none; }
-QScrollArea { border: none; background: transparent; }
-QScrollArea > QWidget > QWidget { background: #0e121a; }
-"""
+#: 0.7.0: админка на тех же токенах, что и основное окно.
+_STYLE = theme.ADMIN_QSS
 
 
 def _fmt_time(ts: Any) -> str:

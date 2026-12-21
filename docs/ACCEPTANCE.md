@@ -1585,3 +1585,32 @@ WFM); на скриншоте дважды написано количество
 - Тесты (+5): сеты (части, не root; qty_required=2; недостачи частей), агрегированная недостача −2
   + 2 продажи, частичная −1 + продажа 3. Итог 730 passed, 1 skipped; clone 720 passed, 11 skipped.
 - Все 11 находок ревью закрыты; эвристика «старая чужая недостача того же ref» остаётся.
+
+
+## 59. v0.7.0 (2026-12-21): «Тёмный Орокин» — ребренд + пилот «Платина»/«Мои ордера» + онбординг
+
+Ответ на вопрос «пора ли 0.7.0 — хочу связать с дизайном»: да; по итогам дизайн-аудита
+(строгий критик 5.0/10, UX-критик 5/10, инвентаризация: 62 hex, 18 font-size, 111 inline-стилей)
+— полный ребренд + пилот.
+- **Токены/палитра**: `theme.py` полностью переписан — «Тёмный Орокин» (BG #0d0b09, карточки
+  #1a1611, золото #d9b36a/#f5dda2, слоновая кость #f1e8d5, teal только «на продаже»);
+  `QSS`, `DIALOG_QSS`, `ADMIN_QSS` (диалоги/админка на тех же токенах; legacy-палитра удалена).
+- **Шрифты**: assets/fonts: Oranienbaum-Regular, CormorantSC-SemiBold/Bold, GolosText
+  Regular/Medium/SemiBold/Bold + OFL; `theme.load_fonts()` в MainWindow.__init__ и HUD._font;
+  `assets/ui/check.png`, `chevron.png`; `havvframe.ico` пересобран (tools/make_icon.py).
+- **Иконки**: icons.make_app_icon — «Орокинская лилия»; nav_icon — ромбы/монета/солнце/i.
+- **Компоненты**: primary/secondary/ghost/danger/orderSold/orderDanger/orderBtn; QComboBox,
+  QLineEdit, QSlider, QProgressBar, QCheckBox-галочка, фокус; карточки radius 12; кнопки-варианты.
+- **«Платина»** (`pages_report.py` целиком): hero «Сегодня», неделя/месяц, `DayBarChart` 14 дней,
+  цели, баланс одним окном (`ledger.platinum_report`: balance_from_ts/balance_earned/spent —
+  unexplained по окну), «Расхождения с инвентарём» → кнопка в Настройки/ledger, `ManualOpDialog`,
+  топ/последние в две колонки; «Отчётность»→«Платина», «СВЕРКА»→«РАСХОЖДЕНИЯ».
+- **«Мои ордера»**: «Продано» primary, «Отменить» danger, цена антиквой; без «Скоро…».
+- **Онбординг**: `ui/welcome_dialog.py` (3 шага), config.welcome_seen, app.mark_welcome_seen,
+  MainWindow._maybe_show_welcome (QTimer.singleShot 600); «Продано» default 1.
+- **Тесты**: обновлены (nav «Платина», chart вместо _days_box, ManualOpDialog, 1 шт. по умолчанию,
+  РАСХОЖДЕНИЯ, hover/размер окна) + `test_welcome_dialog_steps`, `test_welcome_seen_flag_and_mark`;
+  HUD-шрифт через тему. Итог: 732 passed, 1 skipped; clean clone 722 passed, 11 skipped.
+- **Доки**: docs/DESIGN.md (токены/шрифты/компоненты/принципы), THIRD_PARTY (OFL-шрифты).
+- **Осталось на 0.7.1**: Инвентарь (таблица с шапками/цена-герой), Реликвии, Настройки, About,
+  диалоги продажи (единый шаблон), светлая тема «Светлый Орокин».

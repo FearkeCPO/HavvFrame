@@ -598,20 +598,20 @@ class InventoryLedger:
                     b0 = int(first["balance"])
                     b0_ts = float(first["ts"])
                     partial = True
+            w_earned = 0
+            w_spent = 0
             if b0 is None or b1 is None:
                 bal_delta = None
                 unexplained = None
             else:
                 bal_delta = b1 - b0
-                if partial:
-                    # 0.6.10: окно баланса начинается с первого снимка — для «неучтено» берём
-                    # только операции после него (иначе смешиваются интервалы).
-                    win = [r for r in tx if b0_ts <= float(r.get("ts") or 0) < ts_now + 1.0]
-                    w_earned = sum(int(r["delta"]) for r in win if int(r.get("delta") or 0) > 0)
-                    w_spent = -sum(int(r["delta"]) for r in win if int(r.get("delta") or 0) < 0)
-                    unexplained = bal_delta - (w_earned - w_spent)
-                else:
-                    unexplained = bal_delta - (earned - spent)
+                # 0.6.10/0.7.0: окно баланса — с первого известного снимка (partial) или с начала
+                # периода; «учтено» и «неучтено» считаются по ТОМУ ЖЕ окну (цифры сходятся).
+                win_from = b0_ts if partial else from_ts
+                win = [r for r in tx if win_from <= float(r.get("ts") or 0) < ts_now + 1.0]
+                w_earned = sum(int(r["delta"]) for r in win if int(r.get("delta") or 0) > 0)
+                w_spent = -sum(int(r["delta"]) for r in win if int(r.get("delta") or 0) < 0)
+                unexplained = bal_delta - (w_earned - w_spent)
             return {
                 "from": from_ts,
                 "to": to_ts,
@@ -629,6 +629,9 @@ class InventoryLedger:
                 "balance_end": b1,
                 "balance_delta": bal_delta,
                 "balance_partial": partial,
+                "balance_from_ts": (b0_ts if b0 is not None else None),
+                "balance_earned": w_earned,
+                "balance_spent": w_spent,
                 "unexplained": unexplained,
             }
 

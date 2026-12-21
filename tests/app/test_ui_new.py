@@ -1263,7 +1263,8 @@ def test_market_orders_tab_rows_and_actions(new_window):
     btn_sold.click()
     dlg = page._sold_dialog
     assert dlg is not None and dlg._order_id == "o1"
-    assert dlg._qty_spin.value() == 2  # по умолчанию — весь ордер
+    assert dlg._qty_spin.value() == 1  # 0.7.0: по умолчанию 1 шт. (безопасно)
+    dlg._qty_spin.setValue(2)
     assert "остаток" in dlg._hint.text().lower() or "всё" in dlg._hint.text().lower()
     dlg._qty_spin.setValue(1)
     dlg._btn_sold.click()
@@ -1322,7 +1323,8 @@ def test_inventory_large_grid_fits_viewport_after_resize(new_window):
     assert page._grid_need > 0
 
     # shrink the window -> fewer columns, still nothing clipped
-    w.resize(1000, 700)
+    w.setMinimumSize(900, 600)  # MainWindow min is 1000x660 — снимаем ограничение на время теста
+    w.resize(930, 700)
     QTest.qWait(600)
     vw2 = _check()
     assert vw2 < vw
@@ -1849,18 +1851,18 @@ def test_settings_reconcile_and_manual_edit(new_window):
     ]
     page._reconcile_sig = None
     page._refresh_reconcile()
-    assert page._reconcile_title.text() == "СВЕРКА (2)"
+    assert page._reconcile_title.text() == "РАСХОЖДЕНИЯ (2)"
     row = page._reconcile_box.itemAt(0).widget()
     assert "−3" in [lab.text() for lab in row.findChildren(QLabel)][0]
     btn = [b for b in row.findChildren(QPushButton) if b.text() == "Применить"][0]
     btn.click()
     assert ("resolve_reconcile", 7, "craft") in ctrl.calls
-    assert page._reconcile_title.text() == "СВЕРКА (1)"
+    assert page._reconcile_title.text() == "РАСХОЖДЕНИЯ (1)"
     # empty state
     ctrl.reconcile_items = []
     page._reconcile_sig = None
     page._refresh_reconcile()
-    assert page._reconcile_title.text() == "СВЕРКА"
+    assert page._reconcile_title.text() == "РАСХОЖДЕНИЯ"
     assert "расхождений нет" in page._reconcile_box.itemAt(0).widget().text()
 
     # manual edit: search -> pick -> set qty
@@ -1897,7 +1899,7 @@ def test_report_page_platinum_metrics(new_window):
     w.show_page("report")
     page = w._report_page
     assert w._current == "report"
-    assert w._nav_buttons["report"].text() == "Отчётность"
+    assert w._nav_buttons["report"].text() == "Платина"
     assert w._stack.currentWidget() is page
     assert page._period_cards["today"][0].text().startswith("+14 ")
     assert page._period_cards["week"][0].text().startswith("+84 ")
@@ -1908,7 +1910,7 @@ def test_report_page_platinum_metrics(new_window):
     # 0.6.10: среднее — за прошедшие дни (week elapsed 1 → 84.0; month 21 → 5.7), не за 7/30
     assert "в среднем 84.0" in page._period_cards["week"][2].text()
     assert "в среднем 5.7" in page._period_cards["month"][2].text()
-    assert page._days_box.count() == 2
+    assert len(page._chart._series) == 2  # 0.7.0: график вместо строк-полосок
     assert "Джайра" in page._top_label.text() and "60" in page._top_label.text()
     assert "×2" in page._recent_label.text() and "+14" in page._recent_label.text()
 
@@ -1918,7 +1920,7 @@ def test_report_page_platinum_metrics(new_window):
     assert page._period_cards["today"][0].text().startswith("0 ")
     assert "<img" in page._period_cards["today"][0].text()
     assert "пока" in page._top_label.text() and "пока" in page._recent_label.text()
-    assert page._days_box.count() == 1  # «пока нет продаж за 14 дней»
+    assert page._chart._series == []  # пустой график → «пока нет продаж»
     # кнопка «Обновить» не падает
     page._btn_refresh.click()
 
@@ -1940,7 +1942,10 @@ def test_report_goals_and_manual_ops(new_window):
         "month": {"earned": 120, "spent": 20, "net": 100, "count": 5, "income_count": 4,
                   "categories": {"prime_junk": 40, "trade": 80}, "top": [],
                   "balance_start": 400, "balance_end": 486, "balance_delta": 86, "unexplained": -14},
-        "all_time": {"earned": 200, "spent": 20, "net": 180, "count": 8, "categories": {}, "top": []},
+        "all_time": {"earned": 200, "spent": 20, "net": 180, "count": 8, "categories": {}, "top": [],
+                     "balance_start": 400, "balance_end": 486, "balance_delta": 86,
+                     "unexplained": 62, "balance_partial": False, "balance_from_ts": 1_700_000_000,
+                     "balance_earned": 65, "balance_spent": 0},
         "series": [{"day": "21.12", "ts": 0, "earned": 14, "spent": 0}],
         "recent": [{"ts": 1_700_000_000, "delta": 14, "category": "prime_junk",
                     "item": "X", "qty": 2, "unit_price": 7, "note": ""}],
@@ -1968,16 +1973,19 @@ def test_report_goals_and_manual_ops(new_window):
     ctrl.calls.clear()
     page._goal_spins["week"].setValue(150)
     assert ("set_platinum_goals", None, 150, None) in ctrl.calls
-    # ручная операция: − Расход 25 пл. «Слоты»
+    # ручная операция: 0.7.0 — в диалоге «＋ Добавить операцию» (− Расход 25 пл. «Слоты»)
     manual: list[tuple] = []
     ctrl.add_manual_plat = lambda *a, **kw: manual.append(a) or True
-    page._manual_pl_kind.setCurrentIndex(0)
-    page._manual_pl_amount.setValue(25)
-    page._manual_pl_cat.setCurrentIndex(0)
-    page._manual_pl_item.setText("Слоты")
-    page._btn_manual_pl.click()
+    page._btn_add_op.click()
+    dlg = page._manual_dialog
+    assert dlg is not None
+    dlg._kind.setCurrentIndex(0)
+    dlg._amount.setValue(25)
+    dlg._cat.setCurrentIndex(0)
+    dlg._item.setText("Слоты")
+    assert dlg._amount.suffix() == ""  # без «пл.» — значок рядом
+    dlg._btn_ok.click()
     assert manual and manual[0] == (-25, "purchase", "Слоты", "")
-    assert page._manual_pl_item.text() == ""
 
 
 # --------------------------------------------------------------------------- 0.6.8: без «квадратиков» у spinbox
@@ -2043,13 +2051,36 @@ def test_report_platinum_icon_instead_of_pl_text(new_window):
         assert "пл." not in s, s
     assert "пл." not in page._balance_label.text()
     assert "<img" in page._balance_now_label.text()
-    assert page._day_amount_labels and all("<img" in lab.text() for lab in page._day_amount_labels)
-    assert all("пл." not in lab.text() for lab in page._day_amount_labels)
+    assert page._chart._series  # 0.7.0: график рисует значения сам (без QLabel-«пл.»)
     # у спинбоксов суффикса «пл.» нет — значок отдельным QLabel рядом
     assert page._goal_spins["day"].suffix() == ""
-    assert page._manual_pl_amount.suffix() == ""
+    page._btn_add_op.click()
+    assert page._manual_dialog is not None and page._manual_dialog._amount.suffix() == ""
+    page._manual_dialog.close()
     # пустые состояния не содержат «пл.»
     ctrl.platinum_report_data = None
     page.refresh()
     assert "пл." not in page._period_cards["today"][0].text()
     assert "пл." not in page._records_label.text()
+
+
+# --------------------------------------------------------------------------- 0.7.0: приветствие / быстрый старт
+def test_welcome_dialog_steps(new_window):
+    """0.7.0: WelcomeDialog — три шага (готовность / Демо HUD / запуск) и действия."""
+    from PySide6.QtWidgets import QLabel, QPushButton
+
+    from havvframe.ui.welcome_dialog import WelcomeDialog
+
+    w = new_window
+    ctrl = w._controller
+    dlg = WelcomeDialog(ctrl, window=w)
+    texts = [lab.text() for lab in dlg.findChildren(QLabel)]
+    assert any("Проверь готовность" in s for s in texts)
+    assert any("Посмотри Демо HUD" in s for s in texts)
+    assert any("Запусти Warframe" in s for s in texts)
+    called: list[str] = []
+    ctrl.run_demo = lambda: called.append("demo")
+    btn = next(b for b in dlg.findChildren(QPushButton) if b.text() == "Демо HUD")
+    btn.click()
+    assert called == ["demo"]
+    assert not dlg.isVisible()  # шаг закрывает приветствие

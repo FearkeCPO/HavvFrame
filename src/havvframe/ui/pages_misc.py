@@ -413,24 +413,6 @@ class SettingsPage(QWidget):
         )
         pl.addWidget(c)
 
-        c2 = _card()
-        l2 = QVBoxLayout(c2)
-        l2.setContentsMargins(16, 12, 16, 12)
-        l2.setSpacing(6)
-        l2.addWidget(_section_title("СКОРО"))
-        for label in (
-            "Награды реликвий (новый ролик / кадр HUD)",
-            "Warframe.Market: продажи и новые ордера",
-            "Новые версии HavvFrame",
-        ):
-            cb = QCheckBox(label)
-            cb.setEnabled(False)
-            cb.setToolTip("Появится в будущих обновлениях")
-            l2.addWidget(cb)
-        l2.addWidget(
-            self._hint("Тонкие настройки по типам оповещений появятся в будущих версиях.")
-        )
-        pl.addWidget(c2)
         pl.addStretch(1)
 
     # ---- Система -------------------------------------------------------------
@@ -452,7 +434,7 @@ class SettingsPage(QWidget):
         ur.addStretch(1)
         lu.addLayout(ur)
         self._updates_label = QLabel(
-            "Проверка обновлений — заглушка: в будущем будем смотреть GitHub Releases."
+            "Автопроверка обновлений появится позже — пока версию можно проверить вручную."
         )
         self._updates_label.setObjectName("hint")
         self._updates_label.setWordWrap(True)
@@ -781,7 +763,7 @@ class SettingsPage(QWidget):
         l4 = QVBoxLayout(c4)
         l4.setContentsMargins(16, 12, 16, 12)
         l4.setSpacing(6)
-        self._reconcile_title = _section_title("СВЕРКА")
+        self._reconcile_title = _section_title("РАСХОЖДЕНИЯ")
         l4.addWidget(self._reconcile_title)
         l4.addWidget(
             self._hint(
@@ -980,7 +962,7 @@ class SettingsPage(QWidget):
         except Exception:  # noqa: BLE001
             pass
         try:
-            self._reconcile_title.setText(f"СВЕРКА ({total})" if total else "СВЕРКА")
+            self._reconcile_title.setText(f"РАСХОЖДЕНИЯ ({total})" if total else "РАСХОЖДЕНИЯ")
         except Exception:  # noqa: BLE001
             pass
         if not rows:
@@ -1444,7 +1426,7 @@ class AboutPage(QWidget):
         self._btn_updates.clicked.connect(self._check_updates)
         row.addWidget(self._btn_updates)
         self._updates_label = QLabel(
-            "Проверка обновлений — заглушка: в будущем будем смотреть GitHub Releases."
+            "Автопроверка обновлений появится позже — пока версию можно проверить вручную."
         )
         self._updates_label.setObjectName("muted")
         row.addWidget(self._updates_label, 1)

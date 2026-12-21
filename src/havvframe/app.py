@@ -1078,6 +1078,15 @@ class HavvFrameApp(QObject):
             return {}
 
     # ------------------------------------------------------------------ 0.6.7: цели / ручные операции / уведомления
+    def mark_welcome_seen(self) -> None:
+        """0.7.0: приветствие показано — больше не открывать при старте."""
+        try:
+            if not bool(getattr(self.config, "welcome_seen", False)):
+                self.config.welcome_seen = True
+                self._persist_config()
+        except Exception:  # noqa: BLE001
+            pass
+
     def add_manual_plat(self, delta: int, category: str = "", item: str = "", note: str = "") -> bool:
         """0.6.7: ручная платиновая операция (расход «−» или доход «+»)."""
         try:
@@ -1229,7 +1238,7 @@ class HavvFrameApp(QObject):
             pass
         if y_earned > 0 or y_count > 0:
             self.notice.emit(
-                f"Отчёт за вчера: заработано {y_earned} пл. ({y_count} оп.) — «Торговля → Отчётность»"
+                f"Отчёт за вчера: заработано {y_earned} пл. ({y_count} оп.) — «Торговля → Платина»"
             )
 
     def _aleca_age_s(self) -> Optional[float]:

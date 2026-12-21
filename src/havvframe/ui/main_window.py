@@ -45,6 +45,7 @@ class MainWindow(QWidget):
 
     def __init__(self, controller: Any) -> None:
         super().__init__()
+        theme.load_fonts()  # 0.7.0: Oranienbaum / Cormorant SC / Golos Text
         self._controller = controller
         self._tray: Optional[Any] = None
         self._tray_notified = False
@@ -147,6 +148,28 @@ class MainWindow(QWidget):
         self._refresh_timer.start()
         self._refresh_status()
         self._sync_account_ui()
+        # 0.7.0: приветствие/быстрый старт — один раз (после того как окно показано)
+        QTimer.singleShot(600, self._maybe_show_welcome)
+
+    def _maybe_show_welcome(self) -> None:
+        """0.7.0: первый запуск — «3 шага до HUD» (только для настоящего контроллера)."""
+        try:
+            cfg = getattr(self._controller, "config", None)
+            if bool(getattr(cfg, "welcome_seen", True)):
+                return
+            mark = getattr(self._controller, "mark_welcome_seen", None)
+            if not callable(mark):
+                return
+            from .welcome_dialog import WelcomeDialog
+
+            dlg = WelcomeDialog(self._controller, window=self)
+            self._welcome_dialog = dlg
+            dlg.finished.connect(lambda _r=0: mark())
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+        except Exception:  # noqa: BLE001
+            pass
 
     # ------------------------------------------------------------------ sidebar
     def _build_sidebar(self) -> QWidget:
@@ -224,7 +247,7 @@ class MainWindow(QWidget):
         self._market_card.clicked.connect(lambda: self.show_page("market"))
         lay.addWidget(self._market_card)
         # 0.6.6: «Отчётность» — платиновые показатели (день / неделя / месяц).
-        lay.addWidget(_nav_button("report", "Отчётность"))
+        lay.addWidget(_nav_button("report", "Платина"))
         lay.addSpacing(6)
 
         sec = QLabel("КОЛЛЕКЦИЯ")

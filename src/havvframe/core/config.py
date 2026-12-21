@@ -60,6 +60,8 @@ class AppConfig:
     platinum_goal_day: int = 0
     platinum_goal_week: int = 0
     platinum_goal_month: int = 0
+    #: 0.7.0: приветствие/быстрый старт уже показано (один раз).
+    welcome_seen: bool = False
     #: 0.6.0 LedgerX: источник инвентаря — «alecaframe» (по умолчанию) или «ledgerx».
     inventory_mode: str = "alecaframe"
     #: 0.6.0: вести собственный учёт LedgerX в фоне (shadow ledger).

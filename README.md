@@ -17,51 +17,27 @@
 > Живой HUD на 2 игрока (v0.1.2, 2560×1440, 100%): [docs/screenshots/hud_live_2p.png](docs/screenshots/hud_live_2p.png)
 > — плашки под двумя центрированными карточками; ники игроков обезличены.
 
-## Скриншоты
+## Скриншоты (0.7.0 — «Тёмный Орокин»)
 
-| HUD поверх экрана наград | Инвентарь (0.3.0) |
+| HUD поверх экрана наград | Инвентарь — список |
 |---|---|
 | ![HUD](docs/screenshots/hud_demo.png) | ![Инвентарь](docs/screenshots/ui_inventory.png) |
 
-| Реликвии | Профиль |
+| «Платина» — доход, график, цели | «Мои ордера» — Продано / Отменить |
 |---|---|
-| ![Реликвии](docs/screenshots/ui_relics.png) | ![Профиль](docs/screenshots/ui_profile.png) |
+| ![Платина](docs/screenshots/ui_report.png) | ![Мои ордера](docs/screenshots/ui_market_orders.png) |
 
-| Инвентарь — средний размер | Реликвии — средний размер |
+| Приветствие / быстрый старт | «Продано» — сколько штук |
 |---|---|
-| ![Инвентарь medium](docs/screenshots/ui_inventory_medium.png) | ![Реликвии medium](docs/screenshots/ui_relics_medium.png) |
+| ![Приветствие](docs/screenshots/ui_welcome.png) | ![Продано](docs/screenshots/ui_sold_dialog.png) |
 
-| Реликвии — крупный размер (3 колонки) | |
+| Реликвии | Реликвии — крупный вид |
 |---|---|
-| ![Реликвии large](docs/screenshots/ui_relics_large.png) | |
+| ![Реликвии](docs/screenshots/ui_relics.png) | ![Реликвии large](docs/screenshots/ui_relics_large.png) |
 
-| Мистификаторы — уровень прокачки (список) | Мистификаторы — сортировка по уровню |
+| Профиль | О программе |
 |---|---|
-| ![Мистификаторы](docs/screenshots/ui_inventory_arcanes.png) | ![Мистификаторы rank](docs/screenshots/ui_inventory_arcanes_rank.png) |
-
-| Прайм хлам — подсветка выставленного (логотип WFM) | Warframe.Market — вход в аккаунт |
-|---|---|
-| ![Прайм хлам: WFM-метки](docs/screenshots/ui_inventory_wfm_marks.png) | ![Warframe.Market: вход](docs/screenshots/ui_market_login.png) |
-
-| «Продать» — новый ордер | «Продать» — уже выставленный ордер |
-|---|---|
-| ![Продать: новый ордер](docs/screenshots/ui_sell_dialog_new.png) | ![Продать: существующий ордер](docs/screenshots/ui_sell_dialog_edit.png) |
-
-| Прайм хлам — «Большой» вид (3 колонки, 1130 px) | «Мои ордера» — список с действиями |
-|---|---|
-| ![Прайм хлам: большой вид](docs/screenshots/ui_inventory_large_grid.png) | ![Мои ордера](docs/screenshots/ui_market_orders.png) |
-
-| Прайм хлам — иконки компонентов (subIcon) | |
-|---|---|
-| ![Прайм хлам: иконки компонентов](docs/screenshots/ui_inventory_subicons.png) | |
-
-| Прайм хлам — выбор предметов (вместо «Вид:») | «Продать выбранное» (массовая продажа) |
-|---|---|
-| ![Прайм хлам: выбор](docs/screenshots/ui_inventory_selection.png) | ![Продать выбранное](docs/screenshots/ui_batch_sell_dialog.png) |
-
-| Прайм хлам — выбор в списке | |
-|---|---|
-| ![Прайм хлам: выбор в списке](docs/screenshots/ui_inventory_selection_list.png) | |
+| ![Профиль](docs/screenshots/ui_profile.png) | ![О программе](docs/screenshots/ui_about.png) |
 
 | Настройки — Основные | Настройки — Оверлей |
 |---|---|
@@ -75,17 +51,25 @@
 |---|---|
 | ![Настройки: Инвентарь и учёт](docs/screenshots/ui_settings_ledger.png) | ![Баннер LedgerX](docs/screenshots/ui_aleca_banner.png) |
 
-| Warframe.Market — «Мои ордера» (только чтение) | |
+| Warframe.Market — вход | Прайм хлам: выбор предметов |
 |---|---|
-| ![Warframe.Market: мои ордера](docs/screenshots/ui_market_orders.png) | |
+| ![Warframe.Market: вход](docs/screenshots/ui_market_login.png) | ![Прайм хлам: выбор](docs/screenshots/ui_inventory_selection.png) |
+
+| Массовая продажа | «Продать» — новый ордер |
+|---|---|
+| ![Продать выбранное](docs/screenshots/ui_batch_sell_dialog.png) | ![Продать: новый ордер](docs/screenshots/ui_sell_dialog_new.png) |
+
+| «Продать» — существующий ордер | Прайм хлам — кнопка продажи |
+|---|---|
+| ![Продать: существующий ордер](docs/screenshots/ui_sell_dialog_edit.png) | ![Прайм хлам: продажа](docs/screenshots/ui_inventory_sell_button.png) |
 
 ## Установка и первый запуск
 
 Скачайте последний релиз из **GitHub → Releases**:
 
-- **`HavvFrame-0.6.11-setup.exe`** — установщик (per-user, без прав администратора): ярлыки в
+- **`HavvFrame-0.7.0-setup.exe`** — установщик (per-user, без прав администратора): ярлыки в
   «Пуск» и на рабочем столе, деинсталляция, опция «Запустить HavvFrame».
-- **`HavvFrame-0.6.11-portable.zip`** — портативная сборка: распаковать в любую папку и запустить
+- **`HavvFrame-0.7.0-portable.zip`** — портативная сборка: распаковать в любую папку и запустить
   `HavvFrame.exe` из корня архива (рядом лежат `_internal/`, `docs/`, README).
 - `SHA256SUMS.txt` — контрольные суммы (`Get-FileHash <файл> -Algorithm SHA256`).
 
@@ -129,8 +113,12 @@ Python и права администратора **не нужны** — всё
 > overlay». Инвентарь (файл `lastData.dat`) при этом продолжит обновляться. Если что-то всё же
 > перекрывается — сдвиньте HUD в настройках HavvFrame.
 
-## Возможности (0.6.11)
+## Возможности (0.7.0)
 
+- **Дизайн «Тёмный Орокин» (0.7.0)**: новая палитра (обсидиан + золото + слоновая
+  кость), шрифты Oranienbaum / Cormorant SC / Golos Text, логотип-лилия, орокинские иконки;
+  пилотные экраны **«Платина»** (бывш. «Отчётность») и **«Мои ордера»**; приветствие при первом
+  запуске; «Продано» по умолчанию 1 шт.; карточка «Расхождения».
 - **«Продано» — сколько штук (0.6.10)**: диалог количества; частичная продажа уменьшает
   ордер на WFM (остаток остаётся в лоте), списывает только проданное и пишет платину.
 - **«Отчётность» 0.6.7**: баланс платины и «неучтено», расходы (ручной ввод), рекорды и
@@ -357,7 +345,7 @@ C:\Python311\python.exe -m venv .venv
 Inno Setup установщик, `dist\SHA256SUMS.txt`):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.6.11
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.7.0
 # опционально только проверки: -ChecksOnly
 ```
 

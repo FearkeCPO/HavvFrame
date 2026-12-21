@@ -149,3 +149,14 @@ cached in `%LOCALAPPDATA%\HavvFrame\avatar\`; no avatar images are bundled.
 92×64). It is used only to mark items listed on Warframe.Market (inventory highlight, sidebar entry,
 the Market page). The logo is a trademark of Warframe.Market; it is not covered by the MIT license
 and does not imply endorsement.
+
+
+## Fonts (0.7.0) — SIL Open Font License 1.1
+
+| Шрифт | Файлы | Лицензия |
+|---|---|---|
+| Oranienbaum | `assets/fonts/Oranienbaum-Regular.ttf` | OFL 1.1 — `assets/fonts/OFL-Oranienbaum.txt` |
+| Cormorant SC | `assets/fonts/CormorantSC-SemiBold.ttf`, `CormorantSC-Bold.ttf` | OFL 1.1 — `assets/fonts/OFL-CormorantSC.txt` |
+| Golos Text | `assets/fonts/GolosText-{Regular,Medium,SemiBold,Bold}.ttf` (статические инстансы variable-шрифта) | OFL 1.1 — `assets/fonts/OFL-GolosText.txt` |
+
+Источник: google/fonts (github.com/google/fonts, ofl/oranienbaum, ofl/cormorantsc, ofl/golostext).

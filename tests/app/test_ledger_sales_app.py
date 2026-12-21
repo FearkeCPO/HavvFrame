@@ -661,3 +661,14 @@ def test_sale_after_partial_deficit(temp_data_dir):
         assert sum(e["delta"] for e in evs) == -3
     finally:
         app.shutdown()
+
+
+# --------------------------------------------------------------------------- 0.7.0: онбординг
+def test_welcome_seen_flag_and_mark(temp_data_dir):
+    app = _app()
+    try:
+        assert app.config.welcome_seen is False  # по умолчанию приветствие покажется один раз
+        app.mark_welcome_seen()
+        assert app.config.welcome_seen is True
+    finally:
+        app.shutdown()
