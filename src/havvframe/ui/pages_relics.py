@@ -105,13 +105,8 @@ class RelicsPage(QWidget):
 
         title = QLabel("Реликвии")
         title.setObjectName("pageTitle")
-        sub = QLabel(
-            "Все реликвии игры и твой запас · сортировка по эре и по цене наград "
-            "(типичная онлайн-цена Warframe.Market)"
-        )
-        sub.setObjectName("pageSub")
+        # 0.4.9: the page subtitle is gone — «Реликвии» explains itself.
         root.addWidget(title)
-        root.addWidget(sub)
 
         # mode tabs ----------------------------------------------------------
         mtabs = QHBoxLayout()

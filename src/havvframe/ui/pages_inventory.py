@@ -128,10 +128,8 @@ class InventoryPage(QWidget):
         titles.setSpacing(2)
         title = QLabel("Инвентарь")
         title.setObjectName("pageTitle")
-        sub = QLabel("Что у тебя есть — из кэша AlecaFrame · цены Warframe.Market (типичная онлайн-цена)")
-        sub.setObjectName("pageSub")
+        # 0.4.9: the page subtitle is gone — «Инвентарь» explains itself.
         titles.addWidget(title)
-        titles.addWidget(sub)
         head.addLayout(titles)
         head.addStretch(1)
         self._btn_refresh = QPushButton("↻  Обновить инвентарь")

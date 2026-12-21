@@ -112,7 +112,10 @@ class ProfilePopup(QFrame):
             grid.addWidget(tile, i // 2, i % 2)
         lay.addLayout(grid)
 
-        # mastery progress (0.3.6): estimated Mastery points -> next MR
+        # mastery rank (0.4.9): just the rank — no bar, no «осталось N очков».
+        # The old estimate came from XPInfo (item ranks) + intrinsics only; star-chart
+        # nodes and junctions are not in the AlecaFrame payload, so the bar/remaining
+        # numbers were misleading (the account MR 17 could show «just entered 17»).
         pc_row = QHBoxLayout()
         pc_cap = QLabel("Ранг мастерства")
         pc_cap.setObjectName("tileCaption")
@@ -120,17 +123,9 @@ class ProfilePopup(QFrame):
         pc_row.addStretch(1)
         self._pc = QLabel("")
         self._pc.setStyleSheet(f"color: {theme.GOLD_BRIGHT}; font-weight: 600;")
+        self._pc.setToolTip("Ранг мастерства аккаунта (PlayerLevel из AlecaFrame)")
         pc_row.addWidget(self._pc)
         lay.addLayout(pc_row)
-        self._pc_bar = QFrame()
-        self._pc_bar.setFixedHeight(6)
-        self._pc_bar.setStyleSheet(f"background: {theme.BG_ACTIVE}; border-radius: 3px;")
-        lay.addWidget(self._pc_bar)
-        self._pc_fill = QFrame(self._pc_bar)
-        self._pc_fill.setStyleSheet(f"background: {theme.GOLD}; border-radius: 3px;")
-        self._pc_note = QLabel("")
-        self._pc_note.setObjectName("tileCaption")
-        lay.addWidget(self._pc_note)
         self._prime_line = QLabel("")
         self._prime_line.setObjectName("tileCaption")
         lay.addWidget(self._prime_line)
@@ -138,18 +133,6 @@ class ProfilePopup(QFrame):
         self._stamp = QLabel("")
         self._stamp.setObjectName("tileCaption")
         lay.addWidget(self._stamp)
-        self._pc_pct = 0
-
-    def _place_fill(self) -> None:
-        try:
-            w = int(self._pc_bar.width() * min(1.0, max(0.0, self._pc_pct / 100.0)))
-            self._pc_fill.setGeometry(0, 0, w, 6)
-        except Exception:
-            pass
-
-    def resizeEvent(self, ev: Any) -> None:  # noqa: N802
-        super().resizeEvent(ev)
-        self._place_fill()
 
     def refresh(self) -> None:
         try:
@@ -176,29 +159,7 @@ class ProfilePopup(QFrame):
         self._vals["endo"].setToolTip(
             f"Эндо: {fmt_int(endo)} (FusionPoints из AlecaFrame)" if endo is not None else "Эндо: нет данных"
         )
-        mxp = inv.get("mastery_xp")
-        mr_i = int(lvl) if lvl else 0
-        pct = 0.0
-        if mxp is not None and mr_i > 0:
-            cur = 2500 * mr_i * mr_i
-            nxt = 2500 * (mr_i + 1) * (mr_i + 1)
-            span = max(1, nxt - cur)
-            pct = max(0.0, min(1.0, (int(mxp) - cur) / span))
-            self._pc.setText(f"MR {mr_i} → {mr_i + 1}")
-            remaining = max(0, nxt - int(mxp))
-            self._pc_note.setText(f"осталось ≈ {fmt_int(remaining)} очков мастерства")
-            self._pc_note.setToolTip(
-                "Оценка: ранги предметов (100/200 за ранг) + интринсики (1500 за ранг). "
-                "Звёздная карта и узлы в данных AlecaFrame не учитываются."
-            )
-        elif mxp is not None:
-            self._pc.setText(f"≈ {fmt_int(int(mxp))} очков")
-            self._pc_note.setText("ранг мастерства неизвестен")
-        else:
-            self._pc.setText("MR —")
-            self._pc_note.setText("нет данных об опыте")
-        self._pc_pct = pct * 100.0
-        self._place_fill()
+        self._pc.setText(f"MR {int(lvl)}" if lvl else "MR —")
         try:
             done, total = prime_collection(getattr(self._controller, "db", None), inv)
         except Exception:
@@ -211,7 +172,6 @@ class ProfilePopup(QFrame):
     def showEvent(self, ev: Any) -> None:  # noqa: N802
         super().showEvent(ev)
         self.refresh()
-        QTimer.singleShot(0, self._place_fill)
 
 
 # --------------------------------------------------------------------------- settings page

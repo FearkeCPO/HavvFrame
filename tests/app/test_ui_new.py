@@ -55,7 +55,10 @@ def test_profile_chip_and_popup(new_window):
     assert pop._name.text() != ""
     assert "MR" in pop._pc.text()
     assert pop._prime_line.text().startswith("Прайм-сетов")
-    assert "мастерств" in pop._pc_note.text() or "опыте" in pop._pc_note.text()
+    # 0.4.9: no mastery bar / «осталось N очков» — the XP estimate was misleading
+    assert pop._pc.text() == "MR —"  # fake controller has no player_level
+    assert not hasattr(pop, "_pc_bar") and not hasattr(pop, "_pc_note")
+    assert not hasattr(pop, "_pc_fill")
     assert pop._vals["platinum"].text() != ""
     pop.hide()
 
@@ -1501,3 +1504,16 @@ def test_batch_sell_dialog_shows_item_icons(new_window):
         assert key_for(path) in dlg._icon_labels
     finally:
         dlg.close()
+
+
+def test_page_subtitles_removed(new_window):
+    """0.4.9: no page subtitle under «Инвентарь», «Реликвии» and «Warframe.Market»."""
+    from PySide6.QtWidgets import QLabel
+
+    w = new_window
+    for page in (w._inventory_page, w._relics_page, w._market_page):
+        assert [lab.text() for lab in page.findChildren(QLabel) if lab.objectName() == "pageSub"] == []
+    # …while the settings/about pages keep their subtitles (they list what is inside)
+    assert any(
+        lab.objectName() == "pageSub" for lab in w._settings_page.findChildren(QLabel)
+    )

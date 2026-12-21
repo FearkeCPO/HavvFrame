@@ -1227,3 +1227,26 @@ WFM); на скриншоте дважды написано количество
   673 passed, 1 skipped; чистый клон — 663 passed, 11 skipped.
 - **Скриншоты**: ui_inventory_selection.png, ui_batch_sell_dialog.png (плитки 4→2→9, иконки, кнопка
   «↻ Проверить цены», значок платины), ui_inventory_selection_list.png.
+
+
+## 43. v0.4.9 (2026-12-21): без подзаголовков страниц; в профиле — только ранг мастерства
+
+Фидбек 0.4.8: «Инвентарь (понятно) — зачем эта подпись? убери; релики так же; описание Warframe.Market
+тоже ни к чему; в профиле ранг мастерства багнутый, неправильно отражает — если невозможно починить,
+лучше убери полосу, просто отображай ранг мастерства».
+- **Подзаголовки убраны**: `pages_inventory` (QLabel «Что у тебя есть — из кэша AlecaFrame · цены
+  Warframe.Market…»), `pages_relics` («Все реликвии игры и твой запас · сортировка…»), `pages_market`
+  («Аккаунт и ордера · вход, „Мои ордера“ и продажа…»). Заголовок `pageTitle` остаётся. У Settings и
+  About подзаголовки оставлены (перечисляют секции).
+- **Профиль**: `ProfilePopup` — удалены `_pc_bar`, `_pc_fill`, `_pc_note`, `_pc_pct`, `_place_fill`,
+  `resizeEvent`; в `refresh` вместо расчёта `cur=2500*mr² / nxt=2500*(mr+1)²` и «осталось …» просто
+  `self._pc.setText(f"MR {lvl}")` (tooltip «Ранг мастерства аккаунта (PlayerLevel из AlecaFrame)»).
+  Причина: оценка `estimate_mastery_xp` (XPInfo-ранги + интринсики) не учитывает mastery звёздной
+  карты (узлы ~63 в среднем, джанкшены 1000) — в payload AlecaFrame их нет; у MR 17 оценка давала
+  723 000 при пороге 722 500 → «осталось ≈ 87 000» и пустая полоса. Точный прогресс по доступным
+  данным невозможен → полосу/оценку убрали. `InventorySnapshot.mastery_xp` остаётся в данных (не в UI).
+- **Тесты**: +1 → `test_page_subtitles_removed` (у трёх страниц нет `pageSub`, у Settings — есть);
+  `test_profile_chip_and_popup` обновлён: `pop._pc.text() == "MR —"` (fake), нет `_pc_bar/_pc_note/
+  _pc_fill`. Итог: 674 passed, 1 skipped; чистый клон — 664 passed, 11 skipped.
+- **Скриншоты**: ui_profile.png (без полосы), ui_inventory.png, ui_inventory_subicons.png,
+  ui_relics.png, ui_market_login.png — обновлены.

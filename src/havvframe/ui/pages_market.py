@@ -164,12 +164,8 @@ class MarketPage(QWidget):
         titles.setSpacing(2)
         title = QLabel("Warframe.Market")
         title.setObjectName("pageTitle")
-        sub = QLabel(
-            "Аккаунт и ордера · вход, «Мои ордера» и продажа из «Прайм хлама»"
-        )
-        sub.setObjectName("pageSub")
+        # 0.4.9: the page subtitle is gone — the account card right below explains the rest.
         titles.addWidget(title)
-        titles.addWidget(sub)
         head.addLayout(titles, 1)
         root.addLayout(head)
 
