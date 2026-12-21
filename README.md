@@ -71,9 +71,9 @@
 
 Скачайте последний релиз из **GitHub → Releases**:
 
-- **`HavvFrame-0.4.10-setup.exe`** — установщик (per-user, без прав администратора): ярлыки в
+- **`HavvFrame-0.4.11-setup.exe`** — установщик (per-user, без прав администратора): ярлыки в
   «Пуск» и на рабочем столе, деинсталляция, опция «Запустить HavvFrame».
-- **`HavvFrame-0.4.10-portable.zip`** — портативная сборка: распаковать в любую папку и запустить
+- **`HavvFrame-0.4.11-portable.zip`** — портативная сборка: распаковать в любую папку и запустить
   `HavvFrame.exe` из корня архива (рядом лежат `_internal/`, `docs/`, README).
 - `SHA256SUMS.txt` — контрольные суммы (`Get-FileHash <файл> -Algorithm SHA256`).
 
@@ -117,7 +117,7 @@ Python и права администратора **не нужны** — всё
 > overlay». Инвентарь (файл `lastData.dat`) при этом продолжит обновляться. Если что-то всё же
 > перекрывается — сдвиньте HUD в настройках HavvFrame.
 
-## Возможности (0.4.10)
+## Возможности (0.4.11)
 
 - **Реликвии — точности (0.4.10)**: иконка = реальный уровень улучшения (Intact / Exceptional /
   Flawless / Radiant из арта WFCD), цены — со значком платины и ровными нарисованными ●◆▲,
@@ -325,7 +325,7 @@ C:\Python311\python.exe -m venv .venv
 Inno Setup установщик, `dist\SHA256SUMS.txt`):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.4.10
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.4.11
 # опционально только проверки: -ChecksOnly
 ```
 

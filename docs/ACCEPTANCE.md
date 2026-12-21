@@ -1287,3 +1287,22 @@ WFM); на скриншоте дважды написано количество
   `test_size_selector_and_price_badges_units` (`texts()` = числа). Итог: 677 passed, 1 skipped;
   чистый клон — 667 passed, 11 skipped.
 - **Скриншоты**: ui_relics_large.png / ui_relics.png, ui_relics_list.png (новый).
+
+
+## 45. v0.4.11 (2026-12-21): бейджи реликвий — без рамки вокруг цифры, платина только после «≈», глифы крупнее
+
+Фидбек 0.4.10 (скриншот бейджей): «чото поломалось… убери отсюда значёк платины, и почему цифра
+обведена чем то? значки (кружок ромбик треугольник) увеличь. Значёк платины оставь только после
+знака ≈».
+- **Причина рамки**: в `_PriceBadge._paint` QSS был `QFrame { border… }` — `QLabel` наследуется от
+  `QFrame`, поэтому цифра (и глиф/платина — у них свой stylesheet) получала рамку/фон бейджа.
+  Фикс: `self.setObjectName("priceBadge")` + `QFrame#priceBadge { … } QFrame#priceBadge QLabel { … }`.
+- **Платина**: `_PriceBadge` создаёт `_plat` только для `kind == "avg"` (после «≈»); в
+  gold/silver/bronze — `_plat is None`. Легенда: убран значок после «Цены наград:», добавлен после
+  «≈ среднее».
+- **Глифы крупнее**: `rarity_glyph_pixmap(kind, 14)` (рамка 16×16) в бейджах; в легенде 12 px
+  (14×14). Ширины: `_FULL_WIDTHS` 62/62/62/68, `_COMPACT_WIDTHS` 54/54/54/62 (headers используют те же).
+- Тесты: обновлён `test_rarity_glyphs_same_size_and_platinum_marker` (14 px, `_plat is None` у
+  металлических, `QFrame#priceBadge` в stylesheet и нет голого `QFrame {`, платина — последний
+  элемент легенды). Итог: 677 passed, 1 skipped; чистый клон — 667 passed, 11 skipped.
+- Скриншоты: ui_relics_large.png, ui_relics.png, ui_relics_list.png — обновлены.

@@ -279,8 +279,8 @@ _TIPS = {
     "bronze": "Бронза — самая дорогая обычная (Common) награда реликвии",
     "avg": "≈ Среднее — средняя цена наград реликвии по известным ценам",
 }
-_FULL_WIDTHS = {"gold": 68, "silver": 68, "bronze": 68, "avg": 76}
-_COMPACT_WIDTHS = {"gold": 60, "silver": 60, "bronze": 60, "avg": 68}
+_FULL_WIDTHS = {"gold": 62, "silver": 62, "bronze": 62, "avg": 68}
+_COMPACT_WIDTHS = {"gold": 54, "silver": 54, "bronze": 54, "avg": 62}
 _GLYPH_CACHE: dict[tuple[str, int], Any] = {}
 
 
@@ -356,6 +356,10 @@ class _PriceBadge(QFrame):
     def __init__(self, kind: str, width: int, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._kind = str(kind)
+        # NB: setObjectName — the stylesheet below MUST be scoped to #priceBadge:
+        # QLabel is a QFrame subclass, so a bare «QFrame { border… }» rule drew a
+        # border around the number label too (0.4.10 bug, fixed in 0.4.11).
+        self.setObjectName("priceBadge")
         self.setFixedHeight(24)
         self.setFixedWidth(int(width))
         lay = QHBoxLayout(self)
@@ -365,17 +369,21 @@ class _PriceBadge(QFrame):
         self._glyph: Optional[QLabel] = None
         if self._kind in _GLYPHS:
             g = QLabel()
-            g.setFixedSize(12, 12)
+            g.setFixedSize(16, 16)
             g.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            g.setPixmap(rarity_glyph_pixmap(self._kind, 10))
+            g.setPixmap(rarity_glyph_pixmap(self._kind, 14))  # 0.4.11: bigger glyph
             g.setStyleSheet("background: transparent; border: none;")
             self._glyph = g
             lay.addWidget(g)
         self._num = QLabel("—")
         self._num.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(self._num)
-        self._plat = _plat_label(11)
-        lay.addWidget(self._plat)
+        self._plat: Optional[QLabel] = None
+        if self._kind == "avg":
+            # 0.4.11: the platinum icon stays only after «≈» (the metal badges are
+            # platinum prices by definition; the legend says so too).
+            self._plat = _plat_label(12)
+            lay.addWidget(self._plat)
         lay.addStretch(1)
         self._empty = True
         self._paint()
@@ -399,13 +407,13 @@ class _PriceBadge(QFrame):
         st = _COLORS.get(self._kind, _COLORS["avg"])
         if self._empty:
             self.setStyleSheet(
-                "QFrame { background: transparent; border: 1px solid transparent; border-radius: 6px; } "
-                f"QLabel {{ color: {theme.TEXT_MUTED}; font-size: 13px; font-weight: 600; }}"
+                "QFrame#priceBadge { background: transparent; border: 1px solid transparent; border-radius: 6px; } "
+                f"QFrame#priceBadge QLabel {{ color: {theme.TEXT_MUTED}; font-size: 13px; font-weight: 600; }}"
             )
         else:
             self.setStyleSheet(
-                f"QFrame {{ background: {st['bg']}; border: 1px solid {st['border']}; border-radius: 6px; }} "
-                f"QLabel {{ color: {st['fg']}; font-size: 13px; font-weight: 600; }}"
+                f"QFrame#priceBadge {{ background: {st['bg']}; border: 1px solid {st['border']}; border-radius: 6px; }} "
+                f"QFrame#priceBadge QLabel {{ color: {st['fg']}; font-size: 13px; font-weight: 600; }}"
             )
         for w in (self._glyph, self._plat):
             if w is not None:
@@ -482,13 +490,12 @@ class PriceLegend(QWidget):
             return lab
 
         lay.addWidget(_muted("Цены наград:"))
-        lay.addWidget(_plat_label(12))
         lay.addSpacing(4)
         for key, word in (("gold", "золото"), ("silver", "серебро"), ("bronze", "бронза")):
             g = QLabel()
-            g.setFixedSize(12, 12)
+            g.setFixedSize(14, 14)
             g.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            g.setPixmap(rarity_glyph_pixmap(key, 10))
+            g.setPixmap(rarity_glyph_pixmap(key, 12))
             g.setStyleSheet("background: transparent; border: none;")
             lay.addWidget(g)
             w = QLabel(word)
@@ -500,6 +507,7 @@ class PriceLegend(QWidget):
         lay.addWidget(_muted("·"))
         lay.addSpacing(4)
         lay.addWidget(_muted("≈ среднее"))
+        lay.addWidget(_plat_label(12))  # 0.4.11: platinum icon only after «≈»
         lay.addStretch(1)
 
 

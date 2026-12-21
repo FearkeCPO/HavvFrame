@@ -1522,25 +1522,29 @@ def test_page_subtitles_removed(new_window):
 
 # --------------------------------------------------------------------------- 0.4.10: relics polish
 def test_rarity_glyphs_same_size_and_platinum_marker(qapp):
-    """0.4.10: drawn glyphs (same 10×10 box) + platinum icon on every price badge / legend."""
+    """0.4.10/0.4.11: drawn glyphs (same size, bigger), platinum icon only after «≈»."""
     from PySide6.QtWidgets import QLabel
 
     from havvframe.ui.widgets import PriceBadges, PriceLegend, rarity_glyph_pixmap
 
-    glyphs = [rarity_glyph_pixmap(k, 10) for k in ("gold", "silver", "bronze")]
+    glyphs = [rarity_glyph_pixmap(k, 14) for k in ("gold", "silver", "bronze")]
     for pm in glyphs:
         assert pm is not None and not pm.isNull()
-        assert pm.size().width() == 10 and pm.size().height() == 10  # same size for all three
+        assert pm.size().width() == 14 and pm.size().height() == 14  # same size for all three
 
     badges = PriceBadges()
     badges.set_prices({"gold": 10, "silver": 5, "bronze": 2, "avg": 4.2})
     for key in ("gold", "silver", "bronze"):
         b = badges._badges[key]
         assert b._glyph is not None and not b._glyph.pixmap().isNull()
-        assert b._glyph.pixmap().size().width() == 10
-        assert not b._plat.pixmap().isNull()  # platinum marker inside each badge
+        assert b._glyph.pixmap().size().width() == 14  # 0.4.11: bigger glyph
+        assert b._plat is None  # 0.4.11: no platinum icon inside the metal badges
+        # 0.4.11: the frame QSS is scoped to #priceBadge — QLabel (a QFrame subclass!)
+        # must not inherit the badge border (that outlined the number in 0.4.10)
+        style = b.styleSheet()
+        assert "QFrame#priceBadge" in style and "QFrame {" not in style
     avg = badges._badges["avg"]
-    assert avg._glyph is None and not avg._plat.pixmap().isNull()
+    assert avg._glyph is None and avg._plat is not None and not avg._plat.pixmap().isNull()
     badges.set_prices({"gold": None, "silver": None, "bronze": None, "avg": None})
     assert badges.texts() == {"gold": "—", "silver": "—", "bronze": "—", "avg": "—"}
     assert badges._badges["gold"]._glyph.isHidden() is True  # empty badge: only the dash
@@ -1548,8 +1552,11 @@ def test_rarity_glyphs_same_size_and_platinum_marker(qapp):
     legend = PriceLegend()
     texts = [lab.text() for lab in legend.findChildren(QLabel)]
     assert "золото" in texts and "серебро" in texts and "бронза" in texts
+    assert "≈ среднее" in texts
     icons = [lab for lab in legend.findChildren(QLabel) if not lab.pixmap().isNull()]
-    assert len(icons) >= 4  # 3 rarity glyphs + platinum icon
+    assert len(icons) == 4  # 3 rarity glyphs + one platinum icon (after «≈ среднее»)
+    # the platinum icon is the last thing in the legend (after «≈ среднее»)
+    assert icons[-1] is legend.findChildren(QLabel)[-1]
 
 
 def test_relic_icons_reflect_actual_tier(new_window):
