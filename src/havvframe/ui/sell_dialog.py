@@ -7,6 +7,19 @@ creates hidden orders by default).  If the item already has a sell order
 
 All network calls go through ``controller.market_*`` (worker thread); the result
 arrives via ``controller.order_action_done(action, ok, message)``.
+
+0.8.0 «Warframe UI»: GOLD-CAPS kicker «НОВЫЙ ОРДЕР» / «ТЕКУЩИЙ ОРДЕР», Forum-заголовок
+«ПРОДАТЬ», имя предмета, 1 px BORDER_GOLD hairline, квадратные поля 32 px, summary
+13/600, футер: danger «СНЯТЬ ОРДЕР» слева, справа ghost «ЗАКРЫТЬ» → primary
+«СОХРАНИТЬ» (один primary).
+
+0.8.0 (B3): видимость ордера меняется В ОДНОМ МЕСТЕ — чекбокс «Показывать на
+Warframe.Market», который применяется по «СОХРАНИТЬ»; прежняя кнопка «СКРЫТЬ/ПОКАЗАТЬ»
+из футера убрана (она слала PATCH и закрывала диалог, теряя несохранённые цену/кол-во).
+Тексты, которые проверяют тесты («Выставить ордер», «Сохранить», «Обновить цену»,
+«Обновляю…», «Точно снять…»), сохранены в исходном регистре; визуально они CAPS через
+``_caps_display`` (QFont capitalization), поэтому ``text()`` не меняется.  Юникод-«↻»
+убран (W6): кнопка называется просто «Обновить цену».
 """
 from __future__ import annotations
 
@@ -24,7 +37,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import theme
-from .dialogs import _DIALOG_STYLE
+from .dialogs import _DIALOG_FULL_STYLE, _caps_display, _kicker, _rule
 
 __all__ = ["SellDialog"]
 
@@ -63,8 +76,8 @@ class SellDialog(QDialog):
 
         self.setWindowTitle(f"Продать — {self._name}")
         self.setModal(False)
-        self.resize(480, 330)
-        self.setStyleSheet(_DIALOG_STYLE)
+        self.resize(520, 380)
+        self.setStyleSheet(_DIALOG_FULL_STYLE)
         self._build()
         try:
             controller.order_action_done.connect(self._on_action)
@@ -99,14 +112,21 @@ class SellDialog(QDialog):
 
     # ------------------------------------------------------------------ build
     def _build(self) -> None:
+        is_new = self._order is None
         root = QVBoxLayout(self)
-        root.setContentsMargins(20, 18, 20, 18)
-        root.setSpacing(10)
+        root.setContentsMargins(24, 20, 24, 20)
+        root.setSpacing(8)
 
-        title = QLabel(f"Продать — {self._name}")
+        # --- header: kicker → Forum CAPS title → name → meta → gold hairline
+        root.addWidget(_kicker("Новый ордер" if is_new else "Текущий ордер"))
+        title = QLabel(theme.caps("Продать"))
         title.setObjectName("dialogTitle")
-        title.setWordWrap(True)
         root.addWidget(title)
+
+        name_lbl = QLabel(self._name)
+        name_lbl.setObjectName("dialogName")
+        name_lbl.setWordWrap(True)
+        root.addWidget(name_lbl)
 
         self._sub_label = QLabel(self._subtitle_text())
         self._sub_label.setObjectName("subtitle")
@@ -119,7 +139,7 @@ class SellDialog(QDialog):
                 o_qty = int(self._order.get("quantity") or 0)
             except (TypeError, ValueError):
                 o_price, o_qty = 0, 0
-            state = "видимый" if self._order_visible() else "скрыт"
+            state = "на Warframe.Market" if self._order_visible() else "скрыт"
             other = len(self._orders) - 1
             extra = f" · ещё ордеров: {other}" if other > 0 else ""
             note = QLabel(
@@ -129,17 +149,19 @@ class SellDialog(QDialog):
             note.setWordWrap(True)
             root.addWidget(note)
 
-        card = QLabel("")
-        card.setVisible(False)
-        root.addWidget(card)
+        root.addSpacing(2)
+        root.addWidget(_rule())
 
+        # --- form: 32 px fields, labels in a fixed column so inputs line up
         form = QVBoxLayout()
-        form.setSpacing(6)
+        form.setSpacing(8)
+        _LABEL_W = 136
 
         row1 = QHBoxLayout()
-        row1.setSpacing(8)
+        row1.setSpacing(10)
         lab1 = QLabel("Цена за штуку, пл.:")
         lab1.setObjectName("field")
+        lab1.setFixedWidth(_LABEL_W)
         row1.addWidget(lab1)
         self._price_spin = QSpinBox()
         self._price_spin.setRange(1, 900000)
@@ -152,23 +174,28 @@ class SellDialog(QDialog):
         elif self._price_default:
             default_price = max(1, int(self._price_default))
         self._price_spin.setValue(default_price)
+        self._price_spin.setFixedWidth(110)
         row1.addWidget(self._price_spin)
-        # 0.4.4: «Обновить цену» — check the current price of this very item on WFM
-        self._btn_refresh_price = QPushButton("↻ Обновить цену")
+        # 0.4.4: «Обновить цену» — check the current price of this very item on WFM.
+        # NB: текст «Обновить цену» / «Обновляю…» зафиксирован тестом — не менять;
+        # визуально CAPS делает _caps_display ниже. 0.8.0 (W6): без юникод-«↻».
+        self._btn_refresh_price = QPushButton("Обновить цену")
         self._btn_refresh_price.setObjectName("priceBtn")
         self._btn_refresh_price.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_refresh_price.setToolTip(
             "Запросить актуальную цену этого предмета на Warframe.Market"
         )
         self._btn_refresh_price.clicked.connect(self._refresh_price_clicked)
+        _caps_display(self._btn_refresh_price)
         row1.addWidget(self._btn_refresh_price)
         row1.addStretch(1)
         form.addLayout(row1)
 
         row2 = QHBoxLayout()
-        row2.setSpacing(8)
+        row2.setSpacing(10)
         lab2 = QLabel("Количество:")
         lab2.setObjectName("field")
+        lab2.setFixedWidth(_LABEL_W)
         row2.addWidget(lab2)
         self._qty_spin = QSpinBox()
         upper = max(1, min(9999, self._have if self._have > 0 else 9999))
@@ -180,17 +207,23 @@ class SellDialog(QDialog):
             except (TypeError, ValueError):
                 default_qty = 1
         self._qty_spin.setValue(default_qty)
+        self._qty_spin.setFixedWidth(110)
         row2.addWidget(self._qty_spin)
         if self._have:
             have_lbl = QLabel(f"из {self._have} шт.")
-            have_lbl.setObjectName("subtitle")
+            have_lbl.setObjectName("hint")
             row2.addWidget(have_lbl)
         row2.addStretch(1)
         form.addLayout(row2)
 
-        self._visible_cb = QCheckBox("Видимый (сразу в продаже)")
+        cb_row = QHBoxLayout()
+        cb_row.setSpacing(0)
+        cb_row.addSpacing(_LABEL_W + 10)
+        self._visible_cb = QCheckBox("Показывать на Warframe.Market")
         self._visible_cb.setChecked(self._order_visible())
-        form.addWidget(self._visible_cb)
+        cb_row.addWidget(self._visible_cb)
+        cb_row.addStretch(1)
+        form.addLayout(cb_row)
         root.addLayout(form)
 
         self._summary = QLabel("")
@@ -199,41 +232,49 @@ class SellDialog(QDialog):
         root.addWidget(self._summary)
 
         self._price_note = QLabel("")
+        self._price_note.setObjectName("hint")
         self._price_note.setWordWrap(True)
-        self._price_note.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11.5px;")
         self._price_note.setVisible(False)
         root.addWidget(self._price_note)
 
         self._error = QLabel("")
+        self._error.setObjectName("error")
         self._error.setWordWrap(True)
-        self._error.setStyleSheet(f"color: {theme.RED}; font-size: 12px;")
         self._error.setVisible(False)
         root.addWidget(self._error)
 
         root.addStretch(1)
+        root.addWidget(_rule(soft=True))
 
+        # --- footer: [danger delete] ... [ghost cancel] [primary]; видимость — только чекбокс
         buttons = QHBoxLayout()
         buttons.setSpacing(8)
-        if self._order is None:
-            self._btn_primary = QPushButton("Выставить ордер")
-            self._btn_primary.setObjectName("primary")
-            self._btn_primary.clicked.connect(self._primary_clicked)
-            buttons.addWidget(self._btn_primary)
-        else:
-            self._btn_primary = QPushButton("Сохранить")
-            self._btn_primary.setObjectName("primary")
-            self._btn_primary.clicked.connect(self._primary_clicked)
-            buttons.addWidget(self._btn_primary)
-            self._btn_visible = QPushButton("Скрыть" if self._order_visible() else "Показать")
-            self._btn_visible.clicked.connect(self._toggle_visible)
-            buttons.addWidget(self._btn_visible)
+        if self._order is not None:
             self._btn_delete = QPushButton("Снять ордер")
+            self._btn_delete.setObjectName("danger")
+            self._btn_delete.setCursor(Qt.CursorShape.PointingHandCursor)
             self._btn_delete.clicked.connect(self._delete_clicked)
+            _caps_display(self._btn_delete)
             buttons.addWidget(self._btn_delete)
         buttons.addStretch(1)
+
+        if self._order is None:
+            self._btn_primary = QPushButton("Выставить ордер")
+        else:
+            self._btn_primary = QPushButton("Сохранить")
+        self._btn_primary.setObjectName("primary")
+        self._btn_primary.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_primary.setDefault(True)
+        self._btn_primary.clicked.connect(self._primary_clicked)
+        _caps_display(self._btn_primary)
+
         self._btn_cancel = QPushButton("Закрыть" if self._order is not None else "Отмена")
+        self._btn_cancel.setObjectName("ghost")
+        self._btn_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_cancel.clicked.connect(self.reject)
+        _caps_display(self._btn_cancel)
         buttons.addWidget(self._btn_cancel)
+        buttons.addWidget(self._btn_primary)
         root.addLayout(buttons)
 
         self._price_spin.valueChanged.connect(self._update_summary)
@@ -258,7 +299,7 @@ class SellDialog(QDialog):
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = bool(busy)
-        for name in ("_btn_primary", "_btn_visible", "_btn_delete", "_btn_cancel"):
+        for name in ("_btn_primary", "_btn_delete", "_btn_cancel"):
             w = getattr(self, name, None)
             if w is not None:
                 try:
@@ -318,20 +359,6 @@ class SellDialog(QDialog):
             self._set_busy(False)
             self._show_error(str(exc) or type(exc).__name__)
 
-    def _toggle_visible(self) -> None:
-        if self._order is None or self._busy:
-            return
-        fn = getattr(self._controller, "market_update_order", None)
-        if not callable(fn):
-            return
-        self._error.setVisible(False)
-        self._set_busy(True)
-        try:
-            fn(str(self._order.get("id") or ""), visible=not self._order_visible())
-        except Exception as exc:  # noqa: BLE001
-            self._set_busy(False)
-            self._show_error(str(exc) or type(exc).__name__)
-
     def _delete_clicked(self) -> None:
         if self._order is None or self._busy:
             return
@@ -339,7 +366,9 @@ class SellDialog(QDialog):
             # two-step confirmation (no modal dialog: first click only «arms» it)
             self._confirm_delete = True
             try:
-                self._btn_delete.setText("Точно снять? Нажми ещё раз")
+                # коротко: «Точно снять?» (тест ищет подстроку «Точно снять») — длинная
+                # фраза распирала футер и расширяла диалог с 520 до 594 px.
+                self._btn_delete.setText("Точно снять?")
             except Exception:  # noqa: BLE001
                 pass
             return
@@ -379,7 +408,7 @@ class SellDialog(QDialog):
     def _restore_price_button(self) -> None:
         try:
             self._btn_refresh_price.setEnabled(True)
-            self._btn_refresh_price.setText("↻ Обновить цену")
+            self._btn_refresh_price.setText("Обновить цену")
         except Exception:  # noqa: BLE001
             pass
 
@@ -407,7 +436,7 @@ class SellDialog(QDialog):
             self._price_note.setText(
                 "Не удалось получить актуальную цену" + (f": {err}" if err else "")
             )
-            self._price_note.setStyleSheet(f"color: {theme.RED}; font-size: 11.5px;")
+            self._price_note.setStyleSheet(f"color: {theme.RED};")
             self._price_note.setVisible(True)
             return
         new_price = max(1, int(round(unit)))
@@ -423,7 +452,7 @@ class SellDialog(QDialog):
         else:
             text = f"Цена обновлена: {old_price} → {new_price} пл."
         self._price_note.setText(text)
-        self._price_note.setStyleSheet(f"color: {theme.GREEN}; font-size: 11.5px;")
+        self._price_note.setStyleSheet(f"color: {theme.GREEN};")
         self._price_note.setVisible(True)
         self._update_summary()
 

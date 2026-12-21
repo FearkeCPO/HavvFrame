@@ -49,11 +49,14 @@ def test_format_helpers():
     assert format_level_mark("???") == "•"
 
     html_text = format_checks_html(SAMPLE_CHECKS)
-    assert "✓ Каталог предметов" in html_text
-    assert "⚠ Кэш AlecaFrame" in html_text
-    assert "✗ Windows OCR (ru-RU)" in html_text
-    assert "→ Запусти AlecaFrame и войди в игру" in html_text
-    assert "→ Добавь русский язык" in html_text
+    # 0.8.0 (W6): текстовые метки ОК/ВНИМАНИЕ/ОШИБКА и «Совет: …» вместо глифов ✓/⚠/✗/→.
+    assert ">ОК</span>" in html_text and "Каталог предметов" in html_text
+    assert ">ВНИМАНИЕ</span>" in html_text and "Кэш AlecaFrame" in html_text
+    assert ">ОШИБКА</span>" in html_text and "Windows OCR (ru-RU)" in html_text
+    assert "Совет: Запусти AlecaFrame и войди в игру" in html_text
+    assert "Совет: Добавь русский язык" in html_text
+    assert "✓" not in html_text and "⚠" not in html_text and "✗" not in html_text
+    assert "→" not in html_text
     assert "4009" in html_text
     assert format_checks_html([]).startswith("<span")
 
@@ -76,8 +79,9 @@ def test_format_helpers():
 
     assert format_summary([]) == "Проверка не выполнялась"
     assert "Есть проблемы" in format_summary(SAMPLE_CHECKS)
-    assert "1 ✗" in format_summary(SAMPLE_CHECKS)
-    assert "1 ✓" in format_summary(SAMPLE_CHECKS)
+    assert "1 ошибка" in format_summary(SAMPLE_CHECKS)
+    assert "1 предупреждение" in format_summary(SAMPLE_CHECKS)
+    assert "1 ОК" in format_summary(SAMPLE_CHECKS)
 
     warn_only = [SAMPLE_CHECKS[0], SAMPLE_CHECKS[1]]
     assert "Почти готово" in format_summary(warn_only)
@@ -223,12 +227,14 @@ def test_selfcheck_button_opens_dialog_shows_results_and_retries(
     assert dlg.checks == SAMPLE_CHECKS
     summary = dlg._summary_label.text()
     assert "Есть проблемы" in summary
+    assert "1 ошибка" in summary and "1 ОК" in summary
     body = dlg._content_label.text()
-    assert "✓ Каталог предметов" in body
-    assert "⚠ Кэш AlecaFrame" in body
-    assert "✗ Windows OCR (ru-RU)" in body
-    assert "→ Запусти AlecaFrame и войди в игру" in body
-    assert "→ Добавь русский язык" in body
+    assert ">ОК</span>" in body and "Каталог предметов" in body
+    assert ">ВНИМАНИЕ</span>" in body and "Кэш AlecaFrame" in body
+    assert ">ОШИБКА</span>" in body and "Windows OCR (ru-RU)" in body
+    assert "Совет: Запусти AlecaFrame и войди в игру" in body
+    assert "Совет: Добавь русский язык" in body
+    assert "✓" not in body and "⚠" not in body and "✗" not in body and "→" not in body
     assert dlg.property("overall_level") == "fail"
     assert dlg._retry_button.isEnabled()
 
@@ -290,9 +296,14 @@ def test_about_button_opens_about_dialog(window, qapp):
     dlg = window._about_dialog
     assert dlg is not None and dlg.isVisible()
     assert f"версия {__version__}" in dlg.version_text
-    assert "v0.1.1" in dlg.changelog_text
-    assert "Один экземпляр" in dlg.changelog_text
-    assert "Проверить готовность" in dlg.changelog_text
+    # 0.8.0 (B7/S12): канон «Что нового» — текущий выпуск, один список с About-страницей.
+    assert f"v{__version__}" in dlg.changelog_text
+    assert "v0.8.0" in dlg.changelog_text
+    assert "Новый облик" in dlg.changelog_text
+    assert "Журнал учёта" in dlg.changelog_text
+    for item in ABOUT_CHANGELOG:
+        assert item in dlg.changelog_text
+    assert "Один экземпляр" not in dlg.changelog_text
     texts = "\n".join(label.text() for label in dlg.findChildren(QLabel))
     assert ABOUT_SAFETY in texts
     assert "Безопасный режим" in texts

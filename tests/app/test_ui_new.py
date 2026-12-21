@@ -100,13 +100,13 @@ def test_about_page_and_update_stub(new_window):
     w = new_window
     w.show_page("about")
     page = w._about_page
-    assert page._updates_label.text() != ""
-    page._btn_updates.click()
-    from PySide6.QtTest import QTest
-
-    QTest.qWait(600)
-    assert "Установлена версия" in page._updates_label.text()
-    assert __version__ in page._updates_label.text()
+    # 0.8.0 r2 (B4): фиктивной «проверки обновлений» больше нет — статичная честная строка.
+    assert not hasattr(page, "_btn_updates")
+    text = page._updates_label.text()
+    assert "Установлена версия" in text
+    assert __version__ in text
+    assert "Обновления ставятся вручную" in text
+    assert "Проверяю" not in text and "появится позже" not in text
 
 
 def test_inventory_page_tabs_and_search_work_without_db(new_window):
@@ -676,6 +676,10 @@ def test_market_page_sidebar_nav_and_login_states(new_window):
     w._sync_account_ui()
     assert w._market_card._status.text() == "Вход не выполнен"
     assert "Вход не выполнен" in page._status.text()
+    # 0.8.0 r2 (B6/W7): бейдж — состояние «НЕ В СЕТИ», «Выйти» без входа не показывается.
+    assert page._account_badge.text() == "НЕ В СЕТИ"
+    assert page._account_badge.property("tone") == "muted"
+    assert page._btn_logout.isHidden() is True
     assert page._login_row.isHidden() is False
     assert page._logged_row.isHidden() is True
     assert page._tab == "orders" and page._panels["orders"].isHidden() is False
@@ -701,13 +705,16 @@ def test_market_page_sidebar_nav_and_login_states(new_window):
     page.refresh_account_ui()
     w._sync_account_ui()
     assert "Вход выполнен: Tenno" in page._status.text()
-    assert "sell-ордеров: 2" in page._status.text()
+    assert "ордеров на продажу: 2" in page._status.text()
     assert w._market_card._status.text() == "Вход: Tenno"
-    assert "sell-ордера: 2" in w._market_card.toolTip()
+    assert "ордеров на продажу: 2" in w._market_card.toolTip()
+    assert page._account_badge.text() == "В СЕТИ"
+    assert page._account_badge.property("tone") == "success"
+    assert page._btn_logout.isHidden() is False
     assert page._logged_row.isHidden() is False
     assert page._login_row.isHidden() is True
     assert page._token_row.isHidden() is True
-    assert "sell-ордеров: 1" in page._orders_summary.text()
+    assert "ордеров на продажу: 1" in page._orders_summary.text()
     assert len(page._order_rows) == 1
     row_labels = [lab.text() for lab in page._order_rows[0].findChildren(_QLabel)]
     assert any("8 пл." in s for s in row_labels) and any("×2 шт." in s for s in row_labels)
@@ -724,6 +731,14 @@ def test_market_page_sidebar_nav_and_login_states(new_window):
     ctrl.market_logout = lambda: out.append(1)
     page._btn_logout.click()
     assert out == [1]
+    # выход возвращает бейдж «НЕ В СЕТИ» и убирает «Выйти»
+    ctrl.market_account_status = lambda: {
+        "available": True, "logged_in": False, "name": "", "verified": False, "orders": 0,
+    }
+    page.refresh_account_ui()
+    assert page._account_badge.text() == "НЕ В СЕТИ"
+    assert page._btn_logout.isHidden() is True
+    assert page._login_row.isHidden() is False
 
 
 def test_format_orders_html_groups_prime_junk_first():
@@ -908,7 +923,11 @@ def test_sell_dialog_existing_order_update_and_hide(new_window):
     try:
         assert dlg._btn_primary.text() == "Сохранить"
         assert dlg._price_spin.value() == 8 and dlg._qty_spin.value() == 2
-        assert dlg._btn_visible.text() == "Скрыть"
+        # 0.8.0 r2: отдельной кнопки «Скрыть/Показать» нет — видимость только чекбоксом.
+        assert not hasattr(dlg, "_btn_visible")
+        assert dlg._visible_cb.isChecked() is True
+        assert dlg._visible_cb.text() == "Показывать на Warframe.Market"
+        assert "видимый" in dlg._summary.text()
         assert any(
             "Твой ордер уже есть" in lab.text() for lab in dlg.findChildren(type(dlg._summary))
         )
@@ -922,23 +941,28 @@ def test_sell_dialog_existing_order_update_and_hide(new_window):
     finally:
         dlg.close()
 
-    # hide -> «Скрыть» sends visible=False (PATCH)
+    # hide -> чекбокс + «Сохранить» отправляют visible=False (PATCH)
     dlg2 = SellDialog(ctrl, row, price=8, parent=w)
     try:
-        dlg2._btn_visible.click()
-        assert updates[-1] == ("ord1", {"visible": False})
+        assert not hasattr(dlg2, "_btn_visible")
+        dlg2._visible_cb.setChecked(False)
+        assert "скрытый" in dlg2._summary.text()
+        dlg2._btn_primary.click()
+        assert updates[-1] == ("ord1", {"platinum": 8, "quantity": 2, "visible": False})
+        assert dlg2._busy is True
         dlg2._on_action("update", True, "")
         assert int(dlg2.result()) == 1
     finally:
         dlg2.close()
 
-    # a hidden order -> the toggle says «Показать»
+    # a hidden order -> the checkbox is unchecked and the summary says «скрытый»
     hidden = dict(order, visible=False)
     ctrl.my_sell_orders_for = lambda item_id: [dict(hidden)]
     dlg3 = SellDialog(ctrl, row, price=8, parent=w)
     try:
-        assert dlg3._btn_visible.text() == "Показать"
+        assert not hasattr(dlg3, "_btn_visible")
         assert dlg3._visible_cb.isChecked() is False
+        assert "скрытый" in dlg3._summary.text()
     finally:
         dlg3.close()
 
@@ -993,14 +1017,14 @@ def test_inventory_selection_bar_and_sell(new_window):
     assert page._sel_bar.isHidden() is False
     assert page._size_sel.isHidden() is True  # «Вид:» replaced by the selection bar
     assert page._size_caption.isHidden() is True
-    assert page._sel_label.text() == "Выбрано 1 (2 всего)"  # 1 стек, а к продаже 2 шт.
+    assert page._sel_label.text() == "1 позиция · 2 шт."  # 1 стек, а к продаже 2 шт.
     assert page._sel_total.text() == "≈ 8"  # 4 пл. × 2 шт. — 0.4.7: number + platinum icon
     assert page._sel_icon.isHidden() is False
     assert page._btn_sell_selected.text() == "Продать"  # 0.4.7: no item count on the button
 
     row2 = page._item_widgets["p2"][0]
     row2.clicked.emit()
-    assert page._sel_label.text() == "Выбрано 2 (3 всего)"
+    assert page._sel_label.text() == "2 позиции · 3 шт."
     assert page._sel_total.text() == "≈ 17"  # 4×2 + 9×1
     assert page._btn_sell_selected.text() == "Продать"
 
@@ -1048,7 +1072,7 @@ def test_inventory_selection_bar_and_sell(new_window):
     card.clicked.emit()
     assert page._selected == {"p2"} and card.property("selected") is True
     assert page._sel_bar.isHidden() is False
-    assert page._sel_label.text() == "Выбрано 1 (1 всего)"  # card p2: ×1 шт.
+    assert page._sel_label.text() == "1 позиция · 1 шт."  # card p2: ×1 шт.
 
     # switching tab clears the selection
     page.set_tab("mods")
@@ -1105,11 +1129,12 @@ def test_batch_sell_dialog_builds_orders_and_reports(new_window):
     ]
     dlg = BatchSellDialog(ctrl, items, parent=w)
     try:
-        # 0.4.8: stat tiles instead of the sentence — copies → new lots → total lots
-        assert dlg._stat_copies.text() == "3"  # 2 + 1 копий к продаже
-        assert "предмета к продаже" in dlg._stat_copies_cap.text()
-        assert dlg._stat_new.text() == "2" and "новых лота" in dlg._stat_new_cap.text()
-        assert dlg._stat_total.text() == "2" and "лота всего" in dlg._stat_total_cap.text()
+        # 0.4.8: stat tiles instead of the sentence — copies → new orders → total orders.
+        # 0.8.0 r2: «шт. к продаже» и «ордер/ордера/ордеров» вместо «предметов»/«лотов».
+        assert dlg._stat_copies.text() == "3"  # 2 + 1 шт. к продаже
+        assert dlg._stat_copies_cap.text() == "шт. к продаже"  # число — в плитке _stat_copies
+        assert dlg._stat_new.text() == "2" and dlg._stat_new_cap.text() == "новых ордера"
+        assert dlg._stat_total.text() == "2" and dlg._stat_total_cap.text() == "ордера всего"
         assert dlg._sub.isHidden() is True  # no extra sentence
         assert dlg._btn_sell.text() == "Продать"
         assert "17" in dlg._total.text()
@@ -1136,8 +1161,59 @@ def test_batch_sell_dialog_builds_orders_and_reports(new_window):
         dlg.close()
 
 
+def test_batch_sell_dialog_custom_quantity(new_window):
+    """0.8.0 (B2): количество в строке (1..count) уходит в payload и показывает остаток."""
+    from havvframe.ui.batch_sell_dialog import BatchSellDialog
+
+    w = new_window
+    ctrl = w._controller
+    ctrl.my_sell_orders_for = lambda item_id: []
+    ctrl.my_sell_orders = lambda: []
+    calls = []
+    ctrl.market_batch_sell = lambda items: calls.append(items)
+    dlg = BatchSellDialog(
+        ctrl,
+        [
+            {"item_id": "p1", "name": "Бёрстон Прайм: Приёмник", "count": 2, "price": 4},
+            {"item_id": "p2", "name": "Брэйтон Прайм (Чертеж)", "count": 2, "price": 9},
+        ],
+        parent=w,
+    )
+    try:
+        # по умолчанию в ордер идут все копии: поле количества = count
+        assert [(it["item_id"], spin.value(), spin.maximum()) for it, spin, _ in dlg._qty_spins] == [
+            ("p1", 2, 2),
+            ("p2", 2, 2),
+        ]
+        assert [sub.text() for _it, _spin, sub in dlg._qty_spins] == ["×2 шт.", "×2 шт."]
+        assert dlg._stat_copies.text() == "4"
+        assert dlg._stat_copies_cap.text() == "шт. к продаже"
+        assert dlg._qty_hint.isHidden() is True
+        assert "26" in dlg._total.text()  # 4×2 + 9×2
+
+        # уменьшаем количество в первой строке до 1 → остаток 1 шт. и quantity=1 в payload
+        dlg._qty_spins[0][1].setValue(1)
+        assert dlg._qty_spins[0][2].text() == "×2 шт. · останется 1 шт."
+        assert dlg._qty_spins[1][2].text() == "×2 шт."  # вторая строка не тронута
+        assert dlg._qty_hint.isHidden() is False
+        assert "Останется в инвентаре: 1 шт." in dlg._qty_hint.text()
+        assert dlg._stat_copies.text() == "3"  # 1 + 2 к продаже
+        assert dlg._stat_copies_cap.text() == "шт. к продаже"
+        assert "22" in dlg._total.text()  # 4×1 + 9×2
+
+        dlg._btn_sell.click()
+        assert calls == [[
+            {"item_id": "p1", "name": "Бёрстон Прайм: Приёмник", "platinum": 4,
+             "quantity": 1, "visible": True},
+            {"item_id": "p2", "name": "Брэйтон Прайм (Чертеж)", "platinum": 9,
+             "quantity": 2, "visible": True},
+        ]]
+    finally:
+        dlg.close()
+
+
 def test_batch_sell_dialog_counts_existing_lots(new_window):
-    """0.4.7: «Всего будет Z лотов (то есть с теми, что уже есть)» = existing + new."""
+    """0.4.7: плитки «X шт. к продаже → Y новых ордеров → Z ордеров всего» = existing + new."""
     from havvframe.ui.batch_sell_dialog import BatchSellDialog
 
     w = new_window
@@ -1155,10 +1231,13 @@ def test_batch_sell_dialog_counts_existing_lots(new_window):
     )
     try:
         assert dlg._stat_copies.text() == "4"  # 2+1+1 копий
-        assert "предмета к продаже" in dlg._stat_copies_cap.text()  # 4 предмета
-        assert dlg._stat_new.text() == "3" and "новых лота" in dlg._stat_new_cap.text()
-        assert dlg._stat_total.text() == "10" and "лотов всего" in dlg._stat_total_cap.text()
-        assert "7" in dlg._stat_total_tile.toolTip()
+        assert dlg._stat_copies_cap.text() == "шт. к продаже"
+        assert dlg._stat_new.text() == "3" and dlg._stat_new_cap.text() == "новых ордера"
+        assert dlg._stat_total.text() == "10" and dlg._stat_total_cap.text() == "ордеров всего"
+        # 0.8.0 r2: подсказка плитки тоже говорит «ордера», а не «лоты».
+        assert dlg._stat_total_tile.toolTip() == (
+            "Всего 10 ордеров: 3 новых + 7 уже на продаже"
+        )
     finally:
         dlg.close()
 
@@ -1189,9 +1268,12 @@ def test_batch_sell_dialog_skips_items_already_on_sale(new_window):
         assert dlg._btn_sell.text() == "Продать"
         # 0.4.8: X=1 new lot, Z=1 existing + 1 new = 2 lots, copies = only p2 (1 шт.)
         assert dlg._stat_copies.text() == "1"
+        assert dlg._stat_copies_cap.text() == "шт. к продаже"
         assert dlg._stat_new.text() == "1"
+        assert dlg._stat_new_cap.text() == "новый ордер"
         assert dlg._stat_total.text() == "2"
-        assert dlg._sub.isHidden() is False and "пропуск" in dlg._sub.text()
+        assert dlg._stat_total_cap.text() == "ордера всего"
+        assert dlg._sub.isHidden() is False and dlg._sub.text() == "Уже на продаже — пропуск: 1 шт."
         dlg._btn_sell.click()
         assert [it["item_id"] for it in calls[0]] == ["p2"]
     finally:
@@ -1349,7 +1431,7 @@ def test_sell_dialog_refresh_price(new_window):
     ctrl.market_refresh_item_price = lambda item_id: refreshes.append(item_id)
     dlg = SellDialog(ctrl, {"id": "p1", "ru_name": "Бёрстон Прайм: Приёмник", "count": 3}, price=8, parent=w)
     try:
-        assert dlg._btn_refresh_price.text() == "↻ Обновить цену"
+        assert dlg._btn_refresh_price.text() == "Обновить цену"
         dlg._btn_refresh_price.click()
         assert refreshes == ["p1"]
         assert dlg._btn_refresh_price.isEnabled() is False
@@ -1444,7 +1526,7 @@ def test_inventory_and_order_icons_prefer_component_sub_icon(new_window):
 
 
 def test_batch_sell_dialog_refresh_prices(new_window):
-    """0.4.8: «↻ Проверить цены» refreshes only the items being sold."""
+    """0.4.8: «Проверить цены» refreshes only the items being sold."""
     from types import SimpleNamespace
 
     from havvframe.ui.batch_sell_dialog import BatchSellDialog
@@ -1461,7 +1543,7 @@ def test_batch_sell_dialog_refresh_prices(new_window):
     ]
     dlg = BatchSellDialog(ctrl, items, parent=w)
     try:
-        assert dlg._btn_refresh.text() == "↻ Проверить цены"
+        assert dlg._btn_refresh.text() == "Проверить цены"
         assert dlg._btn_refresh.isEnabled() is True
         dlg._btn_refresh.click()
         assert calls == [["p1", "p2"]]
@@ -1729,12 +1811,12 @@ def test_settings_tesseract_block_states(new_window):
     assert page._tess_downloading is False
     assert page._btn_tess_remove.isHidden() is False
 
-    # update check lives in «Система» now
-    page._btn_updates.click()
-    from PySide6.QtTest import QTest
-
-    QTest.qWait(600)
-    assert "Установлена версия" in page._updates_label.text()
+    # 0.8.0 r2 (B4): в «Системе» — статичная честная строка, без кнопки/«Проверяю…»
+    assert not hasattr(page, "_btn_updates")
+    text = page._updates_label.text()
+    assert "Установлена версия" in text and __version__ in text
+    assert "Обновления ставятся вручную" in text
+    assert "Проверяю" not in text and "появится позже" not in text
 
 
 # --------------------------------------------------------------------------- 0.6.0: LedgerX core
@@ -1790,7 +1872,12 @@ def test_settings_ledger_status_labels(new_window):
     page._refresh_ledger_status()
     assert "не отвечает" in page._aleca_status_label.text()
     assert "1042" in page._ledger_status_label.text()
-    assert "награда релика" in page._ledger_events_label.text()
+    journal = page._ledger_events_label.text()
+    assert "награда релика" in journal
+    # B1: сырой id не печатается в таблице — вместо него «Неизвестный предмет»,
+    # а внутренний код остаётся в tooltip строки журнала.
+    assert "Неизвестный предмет" in journal and "Recipe/Foo" not in journal
+    assert "/Lotus/Types/Recipe/Foo" in page._ledger_events_label.toolTip()
     # missing AlecaFrame
     ctrl.inventory_health_override = {
         "alecaframe": {"state": "missing", "message": "файл AlecaFrame не найден",
@@ -1803,6 +1890,45 @@ def test_settings_ledger_status_labels(new_window):
     ctrl.inventory_health_override = None
     page._refresh_ledger_status()
     assert page._aleca_status_label.text().startswith("AlecaFrame: свежая")
+
+
+def test_ledger_journal_resolves_item_names(new_window):
+    """0.8.0 r2 (B1): журнал показывает русские имена, сырой game ref — только в tooltip."""
+    w = new_window
+    page = w._settings_page
+    ctrl = w._controller
+    page.set_tab("ledger")
+    raw_known = "/Lotus/Types/Items/MiscItems/Kuva"
+    raw_unknown = "/Lotus/Types/Items/MiscItems/T1VoidProjectionSomething"
+    ctrl.ledger_state = {
+        "items": 2,
+        "events": 2,
+        "recent": [
+            {"ts": 1_700_000_100, "delta": 1, "ref": raw_known, "reason": "reward"},
+            {"ts": 1_700_000_000, "delta": -2, "ref": raw_unknown, "reason": "craft"},
+        ],
+    }
+
+    class _Catalog:
+        def find_item_by_game_ref(self, ref):
+            return {"ru_name": "Кува"} if ref == raw_known else None
+
+        def relic_by_uid(self, ref):
+            return None
+
+        def item_for_product(self, ref):
+            return None
+
+    ctrl.catalog = _Catalog()
+    page._refresh_ledger_status()
+    journal = page._ledger_events_label.text()
+    assert "Кува" in journal  # каталог резолвит ref в русское имя
+    assert "Неизвестный предмет" in journal  # неизвестный ref — без сырого id
+    assert "T1VoidProjection" not in journal
+    assert "/Lotus/" not in journal
+    assert "награда релика" in journal and "крафт" in journal
+    tip = page._ledger_events_label.toolTip()
+    assert raw_known in tip and raw_unknown in tip  # коды доступны для сверки в tooltip
 
 
 def test_aleca_dead_banner_offers_ledgerx(new_window):
@@ -1818,7 +1944,17 @@ def test_aleca_dead_banner_offers_ledgerx(new_window):
     w._refresh_status()
     assert w._aleca_banner.isHidden() is False
     txt = w._aleca_banner_label.text()
-    assert "AlecaFrame не отвечает" in txt and "LedgerX" in txt and "42" in txt
+    # 0.8.0 r2: человеческая формулировка, «1 913» с разрядной группировкой и падежом.
+    assert txt == (
+        "AlecaFrame не отвечает (данные AlecaFrame старше 12 дн.). "
+        "Встроенный учёт (LedgerX) знает 42 предмета — перейти на него?"
+    )
+    ctrl.inventory_health_override["ledger"]["items"] = 1913
+    w._refresh_status()
+    assert w._aleca_banner_label.text() == (
+        "AlecaFrame не отвечает (данные AlecaFrame старше 12 дн.). "
+        "Встроенный учёт (LedgerX) знает 1 913 предметов — перейти на него?"
+    )
     # «Позже» hides it for this session
     w._btn_aleca_banner_later.click()
     assert w._aleca_banner.isHidden() is True
@@ -1907,10 +2043,14 @@ def test_report_page_platinum_metrics(new_window):
     assert "<img" in page._period_cards["today"][0].text()  # 0.6.9: значок платины, не «пл.»
     assert "Потрачено: 20" in page._period_cards["month"][1].text()
     assert "прайм-хлам 40" in page._period_cards["month"][2].text()
-    # 0.6.10: среднее — за прошедшие дни (week elapsed 1 → 84.0; month 21 → 5.7), не за 7/30
-    assert "в среднем 84.0" in page._period_cards["week"][2].text()
-    assert "в среднем 5.7" in page._period_cards["month"][2].text()
+    # 0.6.10: среднее — за прошедшие дни (week elapsed 1 → 84,0; month 21 → 5,7), не за 7/30
+    # 0.8.0 r2: десятичные через запятую (русская локаль).
+    assert "в среднем 84,0" in page._period_cards["week"][2].text()
+    assert "в среднем 5,7" in page._period_cards["month"][2].text()
     assert len(page._chart._series) == 2  # 0.7.0: график вместо строк-полосок
+    # 0.8.0 r2: 14-дневный график из тонких рисок — данные дня и заработок доходят до виджета.
+    assert [s["day"] for s in page._chart._series] == ["20.12", "21.12"]
+    assert page._chart._series[-1]["earned"] == 14
     assert "Джайра" in page._top_label.text() and "60" in page._top_label.text()
     assert "×2" in page._recent_label.text() and "+14" in page._recent_label.text()
 
@@ -1961,7 +2101,8 @@ def test_report_goals_and_manual_ops(new_window):
     w.show_page("report")
     page = w._report_page
     assert "486" in page._balance_now_label.text()
-    assert "400" in page._balance_label.text() and "неучтено" in page._balance_label.text()
+    # 0.8.0 r2: «не учтено» пишется раздельно.
+    assert "400" in page._balance_label.text() and "не учтено" in page._balance_label.text()
     assert page._goal_spins["day"].value() == 10
     assert page._goal_progs["day"].value() == 10  # earned 14 ≥ goal 10 → прогресс полон
     assert "выполнено" in page._goal_txts["day"].text()
@@ -1986,6 +2127,29 @@ def test_report_goals_and_manual_ops(new_window):
     assert dlg._amount.suffix() == ""  # без «пл.» — значок рядом
     dlg._btn_ok.click()
     assert manual and manual[0] == (-25, "purchase", "Слоты", "")
+
+
+def test_report_shows_inventory_reconcile_card(new_window):
+    """0.8.0 r2: «Не сходится с инвентарём» — карточка по unresolved из ledger_status."""
+    w = new_window
+    ctrl = w._controller
+    ctrl.ledger_state = {"unresolved": 2}
+    w.show_page("report")
+    page = w._report_page
+    assert page._reconcile_card.isHidden() is False
+    assert page._reconcile_card.property("tone") == "warning"
+    txt = page._reconcile_text.text()
+    assert "Не сходится с инвентарём: 2 позиции." in txt
+    assert "крафт, продажа или трейд" in txt
+
+    # одно расхождение → единственное число; ноль → карточка скрыта
+    ctrl.ledger_state = {"unresolved": 1}
+    page.refresh()
+    assert page._reconcile_card.isHidden() is False
+    assert "Не сходится с инвентарём: 1 позиция." in page._reconcile_text.text()
+    ctrl.ledger_state = {"unresolved": 0}
+    page.refresh()
+    assert page._reconcile_card.isHidden() is True
 
 
 # --------------------------------------------------------------------------- 0.6.8: без «квадратиков» у spinbox
@@ -2066,7 +2230,7 @@ def test_report_platinum_icon_instead_of_pl_text(new_window):
 
 # --------------------------------------------------------------------------- 0.7.0: приветствие / быстрый старт
 def test_welcome_dialog_steps(new_window):
-    """0.7.0: WelcomeDialog — три шага (готовность / Демо HUD / запуск) и действия."""
+    """0.7.0: WelcomeDialog — три шага; 0.8.0 r2: новые тексты и роли кнопок (один primary)."""
     from PySide6.QtWidgets import QLabel, QPushButton
 
     from havvframe.ui.welcome_dialog import WelcomeDialog
@@ -2074,13 +2238,50 @@ def test_welcome_dialog_steps(new_window):
     w = new_window
     ctrl = w._controller
     dlg = WelcomeDialog(ctrl, window=w)
+    titles = [lab.text() for lab in dlg.findChildren(QLabel) if lab.objectName() == "stepTitle"]
+    assert titles == [
+        "Проверь, что всё работает",
+        "Посмотри, как выглядит HUD",
+        "Запусти Warframe",
+    ]
     texts = [lab.text() for lab in dlg.findChildren(QLabel)]
-    assert any("Проверь готовность" in s for s in texts)
-    assert any("Посмотри Демо HUD" in s for s in texts)
+    assert any("Проверь, что всё работает" in s for s in texts)
+    assert any("Посмотри, как выглядит HUD" in s for s in texts)
     assert any("Запусти Warframe" in s for s in texts)
+    # 0.8.0 r2: один primary на диалог — «НАЧАТЬ»; шаг 03 — secondary, остальные — ghost.
+    roles = {b.text(): b.objectName() for b in dlg.findChildren(QPushButton)}
+    assert roles["ПРОВЕРИТЬ ГОТОВНОСТЬ"] == "ghost"
+    assert roles["Демо HUD"] == "ghost"
+    assert roles["ЗАПУСТИТЬ WARFRAME"] == "secondary"
+    assert roles["НАЧАТЬ"] == "primary"
+    assert [
+        b.text() for b in dlg.findChildren(QPushButton) if b.objectName() == "primary"
+    ] == ["НАЧАТЬ"]
+
     called: list[str] = []
     ctrl.run_demo = lambda: called.append("demo")
     btn = next(b for b in dlg.findChildren(QPushButton) if b.text() == "Демо HUD")
     btn.click()
     assert called == ["demo"]
     assert not dlg.isVisible()  # шаг закрывает приветствие
+
+    # шаг 03 (secondary, не primary) запускает игру и закрывает приветствие
+    ctrl.launch_game = lambda: called.append("launch")
+    dlg2 = WelcomeDialog(ctrl, window=w)
+    try:
+        next(b for b in dlg2.findChildren(QPushButton) if b.text() == "ЗАПУСТИТЬ WARFRAME").click()
+        assert called == ["demo", "launch"]
+        assert not dlg2.isVisible()
+    finally:
+        dlg2.close()
+
+    # шаг 01 открывает проверку готовности
+    opened: list[str] = []
+    w.open_selfcheck_dialog = lambda: opened.append("selfcheck")
+    dlg3 = WelcomeDialog(ctrl, window=w)
+    try:
+        next(b for b in dlg3.findChildren(QPushButton) if b.text() == "ПРОВЕРИТЬ ГОТОВНОСТЬ").click()
+        assert opened == ["selfcheck"]
+        assert not dlg3.isVisible()
+    finally:
+        dlg3.close()

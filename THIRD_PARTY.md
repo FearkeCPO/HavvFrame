@@ -151,11 +151,15 @@ the Market page). The logo is a trademark of Warframe.Market; it is not covered 
 and does not imply endorsement.
 
 
-## Fonts (0.7.0; 0.7.1 — Oranienbaum убран) — SIL Open Font License 1.1
+## Fonts (0.8.0) — SIL Open Font License 1.1
 
-| Шрифт | Файлы | Лицензия |
-|---|---|---|
-| Cormorant SC (только вордмарк/логотип, 0.7.1) | `assets/fonts/CormorantSC-SemiBold.ttf`, `CormorantSC-Bold.ttf` | OFL 1.1 — `assets/fonts/OFL-CormorantSC.txt` |
-| Golos Text | `assets/fonts/GolosText-{Regular,Medium,SemiBold,Bold}.ttf` (статические инстансы variable-шрифта) | OFL 1.1 — `assets/fonts/OFL-GolosText.txt` |
+| Шрифт | Файлы | Роль | Лицензия |
+|---|---|---|---|
+| Fira Sans (400/500/600/700) | `assets/fonts/FiraSans-{Regular,Medium,SemiBold,Bold}.ttf` | body, имена, цифры, поля, подсказки | OFL 1.1 — `assets/fonts/OFL-FiraSans.txt` |
+| Exo 2 (variable, `wght`) | `assets/fonts/Exo2-VF.ttf` (из `Exo2[wght].ttf`, переименован; семейство в Qt — «Exo 2») | CAPS: секции, навигация, кнопки, бейджи, шапка таблицы | OFL 1.1 — `assets/fonts/OFL-Exo2.txt` |
+| Forum (Regular) | `assets/fonts/Forum-Regular.ttf` | H1, заголовки диалогов, вордмарк (только крупно, ≥20 px) | OFL 1.1 — `assets/fonts/OFL-Forum.txt` |
+| Golos Text (400/500/600/700) | `assets/fonts/GolosText-{Regular,Medium,SemiBold,Bold}.ttf` (статические инстансы variable-шрифта) | fallback в QSS-стеках `STACK_BODY`/`STACK_CAPS`/`STACK_DISPLAY` | OFL 1.1 — `assets/fonts/OFL-GolosText.txt` |
 
-Источник: google/fonts (github.com/google/fonts, ofl/cormorantsc, ofl/golostext).
+Источник: google/fonts (github.com/google/fonts: `ofl/firasans`, `ofl/exo2`, `ofl/forum`, `ofl/golostext`).
+Файлы без модификаций; тексты лицензий лежат рядом в `assets/fonts/`. `theme.load_fonts()` регистрирует все
+`*.ttf` из `assets/fonts/` при старте.

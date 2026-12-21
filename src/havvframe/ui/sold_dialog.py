@@ -2,6 +2,11 @@
 
 Если продано меньше, чем в ордере, — остаток остаётся в лоте (PATCH quantity), а в LedgerX
 списывается только проданное. Если продано всё — ордер снимается с WFM (как раньше).
+
+0.8.0 «Warframe UI»: GOLD-CAPS kicker «ОРДЕР НА ПРОДАЖУ», Forum-заголовок «ПРОДАНО»,
+под ним имя предмета и суть «Ордер: N шт. × P пл. · сколько штук продано?», 1 px
+BORDER_GOLD hairline, спинбокс количества (по умолчанию 1 шт.), подсказка #hint и
+футер ghost «ОТМЕНА» → primary «ОТМЕТИТЬ ПРОДАЖУ».
 """
 from __future__ import annotations
 
@@ -18,7 +23,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .dialogs import _DIALOG_STYLE
+from . import theme
+from .dialogs import _DIALOG_FULL_STYLE, _kicker, _rule
 
 __all__ = ["SoldDialog"]
 
@@ -49,34 +55,38 @@ class SoldDialog(QDialog):
         )
         self.setWindowTitle("Продано")
         self.setModal(False)
-        self.resize(470, 250)
-        self.setStyleSheet(_DIALOG_STYLE)
+        self.resize(500, 300)
+        self.setStyleSheet(_DIALOG_FULL_STYLE)
         self._build()
 
     # ------------------------------------------------------------------ build
     def _build(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(20, 18, 20, 18)
-        root.setSpacing(10)
+        root.setContentsMargins(24, 20, 24, 20)
+        root.setSpacing(8)
 
-        title = QLabel("Продано")
+        root.addWidget(_kicker("Ордер на продажу"))
+        title = QLabel(theme.caps("Продано"))
         title.setObjectName("dialogTitle")
         root.addWidget(title)
 
-        sub = QLabel(self._name)
-        sub.setObjectName("subtitle")
-        sub.setWordWrap(True)
-        root.addWidget(sub)
+        name = QLabel(self._name)
+        name.setObjectName("dialogName")
+        name.setWordWrap(True)
+        root.addWidget(name)
 
         info = QLabel(
-            f"В ордере: {self._order_qty} шт. × {self._price} пл.  ·  сколько штук продано?"
+            f"Ордер: {self._order_qty} шт. × {self._price} пл.  ·  сколько штук продано?"
         )
         info.setObjectName("summary")
         info.setWordWrap(True)
         root.addWidget(info)
 
+        root.addSpacing(2)
+        root.addWidget(_rule())
+
         row = QHBoxLayout()
-        row.setSpacing(8)
+        row.setSpacing(10)
         lab = QLabel("Продано, шт.:")
         lab.setObjectName("field")
         row.addWidget(lab)
@@ -91,18 +101,22 @@ class SoldDialog(QDialog):
         root.addLayout(row)
 
         self._hint = QLabel("")
-        self._hint.setObjectName("subtitle")
+        self._hint.setObjectName("hint")
         self._hint.setWordWrap(True)
         root.addWidget(self._hint)
 
         root.addStretch(1)
+        root.addWidget(_rule(soft=True))
 
         btns = QHBoxLayout()
+        btns.setSpacing(8)
         btns.addStretch(1)
-        self._btn_cancel = QPushButton("Отмена")
+        self._btn_cancel = QPushButton("ОТМЕНА")
+        self._btn_cancel.setObjectName("ghost")
+        self._btn_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_cancel.clicked.connect(self.reject)
         btns.addWidget(self._btn_cancel)
-        self._btn_sold = QPushButton("Продано")
+        self._btn_sold = QPushButton("ОТМЕТИТЬ ПРОДАЖУ")
         self._btn_sold.setObjectName("primary")
         self._btn_sold.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_sold.setDefault(True)
@@ -111,6 +125,7 @@ class SoldDialog(QDialog):
         root.addLayout(btns)
 
         self._update_hint()
+        self._qty_spin.setFocus()
 
     # ------------------------------------------------------------------ logic
     def _update_hint(self, *_args: Any) -> None:
@@ -121,13 +136,14 @@ class SoldDialog(QDialog):
         total = q * self._price
         if q >= self._order_qty:
             self._hint.setText(
-                f"Продано всё → ордер снимется с Warframe.Market. В LedgerX: −{q} шт., +{total} пл."
+                f"Продано всё: ордер снимется с Warframe.Market.\n"
+                f"В LedgerX: −{q} шт., +{total} пл."
             )
         else:
             rem = self._order_qty - q
             self._hint.setText(
-                f"Продано частично → остаток {rem} шт. останется в лоте (количество ордера "
-                f"уменьшится). В LedgerX: −{q} шт., +{total} пл."
+                f"Продано частично: остаток {rem} шт. останется в ордере (количество "
+                f"уменьшится).\nВ LedgerX: −{q} шт., +{total} пл."
             )
 
     def _submit(self) -> None:

@@ -1,10 +1,29 @@
-"""HavvFrame main window (0.3.0 user UI).
+"""HavvFrame main window — 0.8.0 Warframe UI shell.
 
-AlecaFrame-like layout: a left sidebar (user chip + section nav + launch
-button + settings/about), a stacked content area with Inventory / Relics /
-Warframe.Market / Settings / About pages, a profile popover (Platinum / Credits / Ducats / Endo)
-and the old status window kept as the developer Admin panel
-(Ctrl+Shift+A or Settings -> «Админ-панель (для разработки)»).
+Layout after ANALYSIS §5.0 / §4.5: a solid ``BG_SIDEBAR`` left rail (Forum
+wordmark + flat geometric mark, ``#userChip`` profile card, ``#marketCard``,
+CAPS section headers, CAPS ``#nav`` rows with a 2 px gold active bar, a large
+faint watermark in the empty stretch area, a demoted secondary launch button
+with a gold play glyph and the Settings / About rows pinned at the bottom), and
+a stacked content area with
+Inventory / Relics / Warframe.Market / Settings / About pages.  The profile
+popover (Platinum / Credits / Ducats / Endo) opens from the user chip, and the
+old status window is kept as the developer Admin panel (Ctrl+Shift+A or
+Settings -> «Админ-панель (для разработки)»).
+
+Round 2 (CRITIQUE_design_round1 §4 W9 / §3 Б1): the launch button is no longer
+``#primary[cta=true]`` — a gold-framed rail CTA competed with each page's own
+primary («ДОБАВИТЬ ОПЕРАЦИЮ», «ПРОДАТЬ»).  It is now a secondary button
+(BG_CARD + 1 px BORDER, gold label, hover = gold frame/text, h40).  The empty
+rail stretch carries ``icons.make_watermark_pixmap`` at 7 % opacity, painted
+behind the layout (mouse-transparent, takes the old stretch slot).
+
+The brief in theme.py: QSS has no ``text-transform``, so the sidebar's CAPS
+labels are displayed with ``QFont.setCapitalization(AllUppercase)``.  The
+stored ``.text()`` stays Title-case on purpose: automation/tests that read
+``_nav_buttons[key].text()`` keep working, while the pixels are CAPS.  For the
+same reason the launch CTA keeps the 0.7.x «▶  Запустить Warframe» text (test
+hook ``startswith("▶")``); it renders as a small gold triangle in Exo 2.
 """
 from __future__ import annotations
 
@@ -12,12 +31,22 @@ import sys
 import time
 from typing import Any, Optional
 
-from PySide6.QtCore import QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut, QPixmap
+from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QCloseEvent,
+    QFont,
+    QIcon,
+    QKeySequence,
+    QPainter,
+    QPixmap,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
+    QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -25,14 +54,14 @@ from PySide6.QtWidgets import (
 
 from .. import __version__
 from . import theme
-from .icons import make_app_icon
+from .icons import make_app_icon, nav_icon, wfm_logo_pixmap
 from .pages_inventory import InventoryPage
 from .pages_market import MarketPage
 from .pages_misc import AboutPage, ProfilePopup, SettingsPage
 from .pages_relics import RelicsPage
 from .pages_report import ReportPage
-from .theme import QSS, fmt_compact
-from .widgets import UserChip
+from .theme import QSS, fmt_compact, fmt_int
+from .widgets import MarketNavCard, UserChip
 
 _NAV = [
     ("inventory", "Инвентарь"),
@@ -40,12 +69,112 @@ _NAV = [
 ]
 
 
+def _plural_ru(n: int, one: str, few: str, many: str) -> str:
+    """Russian plural form for a count: 1 предмет / 42 предмета / 1 913 предметов."""
+    try:
+        n = abs(int(n))
+    except (TypeError, ValueError):
+        return many
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
+        return few
+    return many
+
+
+class _SidebarWatermark(QWidget):
+    """0.8.0 round 2 (CRITIQUE §3 Б1): large faint geometric mark in the empty rail.
+
+    A paint-only widget that *is* the old ``addStretch(1)`` slot: it consumes the
+    free space between the navigation and the pinned bottom, so it neither moves
+    nor overlaps any widget.  It is mouse-transparent and takes no focus; the
+    pixmap comes from ``icons.make_watermark_pixmap(size, opacity=0.07)`` and is
+    cached per size.  If ``icons.py`` has not got the watermark yet, the flat app
+    mark is drawn at 7 % as a graceful fallback.
+    """
+
+    OPACITY = 0.07
+    MAX_SIZE = 160
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("sidebarWatermark")
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setMinimumHeight(0)
+        self._cache: dict[int, QPixmap] = {}
+
+    @classmethod
+    def _build_pixmap(cls, size: int) -> QPixmap:
+        try:
+            from .icons import make_watermark_pixmap  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 - icons.py may not ship it yet
+            make_watermark_pixmap = None
+        if callable(make_watermark_pixmap):
+            # accept both (size, opacity=...) and (size, opacity) signatures
+            for args, kwargs in (
+                ((size,), {"opacity": cls.OPACITY}),
+                ((size, cls.OPACITY), {}),
+                ((size,), {}),
+            ):
+                try:
+                    pm = make_watermark_pixmap(*args, **kwargs)
+                    if pm is not None and not pm.isNull():
+                        return pm
+                except Exception:  # noqa: BLE001
+                    continue
+        # Fallback: the flat geometric app mark at 7 % opacity (until icons.py lands).
+        try:
+            src = make_app_icon(max(48, size)).pixmap(size, size)
+            pm = QPixmap(src.size())
+            pm.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(pm)
+            painter.setOpacity(cls.OPACITY)
+            painter.drawPixmap(0, 0, src)
+            painter.end()
+            return pm
+        except Exception:  # noqa: BLE001
+            return QPixmap()
+
+    def _pixmap_for(self, size: int) -> QPixmap:
+        pm = self._cache.get(size)
+        if pm is None:
+            pm = self._build_pixmap(size)
+            if not pm.isNull() and max(pm.width(), pm.height()) > size:
+                pm = pm.scaled(
+                    size,
+                    size,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            self._cache[size] = pm
+        return pm
+
+    def paintEvent(self, event: Any) -> None:  # noqa: N802
+        try:
+            w, h = self.width(), self.height()
+            if w < 32 or h < 40:
+                return
+            # 1200×780: stretch area ≈ 180 px → full 160 px mark; at the 1000×660
+            # minimum it scales down to fit instead of pushing/eliding rail rows.
+            size = min(self.MAX_SIZE, max(80, h - 14))
+            pm = self._pixmap_for(size)
+            if pm.isNull():
+                return
+            painter = QPainter(self)
+            painter.drawPixmap((w - pm.width()) // 2, (h - pm.height()) // 2, pm)
+            painter.end()
+        except Exception:  # noqa: BLE001 - decoration must never break painting
+            pass
+
+
 class MainWindow(QWidget):
     selfcheck_requested = Signal()
 
     def __init__(self, controller: Any) -> None:
         super().__init__()
-        theme.load_fonts()  # 0.7.0: Golos Text (UI) + Cormorant SC (wordmark)
+        theme.load_fonts()  # 0.8.0: Fira Sans (body) + Exo 2 (CAPS) + Forum (display/wordmark)
         self._controller = controller
         self._tray: Optional[Any] = None
         self._tray_notified = False
@@ -172,42 +301,171 @@ class MainWindow(QWidget):
             pass
 
     # ------------------------------------------------------------------ sidebar
+    def _caps_font(self, widget: Any) -> None:
+        """Render ``widget``'s label in CAPS visually without changing ``.text()``.
+
+        0.8.0: QSS has no ``text-transform``; ``QFont.setCapitalization`` is the
+        mechanism theme.py points to.  The stored text stays Title-case so the
+        automation hooks (``_nav_buttons[key].text()``, ``_btn_launch.text()``)
+        keep their 0.7.x values while the sidebar reads in CAPS.
+        """
+        try:
+            font = widget.font()
+            font.setCapitalization(QFont.Capitalization.AllUppercase)
+            widget.setFont(font)
+        except Exception:  # noqa: BLE001 - never let a font quirk break the shell
+            pass
+
+    def _section_header(self, title: str) -> QWidget:
+        """Sidebar section: Exo 2 CAPS label + 1 px rule running to the right (0.8.0 §4.5)."""
+        row = QWidget()
+        row.setObjectName("navSectionRow")
+        lay = QHBoxLayout(row)
+        lay.setContentsMargins(14, 12, 0, 3)
+        lay.setSpacing(8)
+        label = QLabel(title)
+        label.setObjectName("navSection")
+        lay.addWidget(label)
+        rule = QFrame()
+        rule.setObjectName("navSectionRule")
+        rule.setFixedHeight(1)
+        rule.setStyleSheet(f"background: {theme.BORDER_SOFT}; border: none;")
+        lay.addWidget(rule, 1, Qt.AlignmentFlag.AlignVCenter)
+        return row
+
+    def _style_user_chip(self) -> None:
+        """0.8.0 tokens for the chip's inner labels (the frame is styled by theme QSS).
+
+        ``UserChip`` lives in widgets.py and still carried 0.7.x inline styles
+        (13.5/700 name, rounded gold pill, 10.5 muted credits).  We only re-point
+        the three labels at the 0.8.0 roles here, without touching widgets.py:
+        name Fira 13/600 off-white, flat gold «MR 17» meta, Fira 11/500 muted credits.
+        """
+        chip = getattr(self, "_user_chip", None)
+        if chip is None:
+            return
+        try:
+            lay = chip.layout()
+            if lay is not None:
+                lay.setContentsMargins(10, 8, 10, 8)
+                lay.setSpacing(10)
+            chip._name.setStyleSheet(
+                f'color: {theme.TEXT}; background: transparent; font-family: "{theme.FONT_BODY}";'
+                " font-size: 13px; font-weight: 600;"
+            )
+            chip._mr.setStyleSheet(
+                f'color: {theme.GOLD_BRIGHT}; background: transparent; border: none; padding: 0;'
+                f' font-family: "{theme.FONT_CAPS}"; font-size: 10.5px; font-weight: 600;'
+                " letter-spacing: 1.0px;"
+            )
+            chip._sub.setStyleSheet(
+                f'color: {theme.TEXT_MUTED}; background: transparent; font-family: "{theme.FONT_BODY}";'
+                " font-size: 11px; font-weight: 500;"
+            )
+        except Exception:  # noqa: BLE001 - widgets.py API drift must not break the shell
+            pass
+
+    def _style_market_card(self, logged_in: Optional[bool] = None) -> None:
+        """0.8.0 tokens for the WFM card: 20 px mark (dimmed when inactive), Fira title/status.
+
+        The official Warframe.Market mark is kept (it is the recognisable brand asset,
+        cyan = WFM/info accent); on the active page it is shown at full strength and
+        dimmed on the other pages.  ``set_account_state()`` re-writes the status label
+        inline style on every sync, so this runs again from ``_sync_account_ui``.
+        """
+        card = getattr(self, "_market_card", None)
+        if card is None:
+            return
+        try:
+            lay = card.layout()
+            if lay is not None:
+                lay.setContentsMargins(10, 9, 10, 9)
+                lay.setSpacing(10)
+            active = bool(card.property("active"))
+            card._logo.setFixedSize(28, 20)
+            pm = wfm_logo_pixmap(20, dim=not active)
+            if not pm.isNull():
+                card._logo.setPixmap(pm)
+            card._title.setStyleSheet(
+                f'color: {theme.TEXT}; background: transparent; font-family: "{theme.FONT_BODY}";'
+                " font-size: 13px; font-weight: 600;"
+            )
+            if logged_in is None:
+                logged_in = "не выполнен" not in card._status.text()
+            card._status.setStyleSheet(
+                f'color: {theme.GREEN if logged_in else theme.TEXT_MUTED}; background: transparent;'
+                f' font-family: "{theme.FONT_BODY}"; font-size: 11px; font-weight: 500;'
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _set_user_chip_active(self, active: bool) -> None:
+        """Reflect the open profile popover with the ``userChip[active=true]`` gold frame."""
+        chip = getattr(self, "_user_chip", None)
+        if chip is None:
+            return
+        try:
+            chip.setProperty("active", bool(active))
+            chip.style().unpolish(chip)
+            chip.style().polish(chip)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _set_launch_hover(self, hovered: bool) -> None:
+        """Toggle the launch button's gold hover frame (``#secondary[hovered=true]``)."""
+        btn = getattr(self, "_btn_launch", None)
+        if btn is None:
+            return
+        try:
+            hovered = bool(hovered)
+            if bool(btn.property("hovered")) == hovered:
+                return
+            btn.setProperty("hovered", hovered)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _build_sidebar(self) -> QWidget:
         from PySide6.QtCore import QSize
-        from PySide6.QtGui import QIcon
-        from PySide6.QtWidgets import QFrame
-
-        from .icons import nav_icon
 
         side = QFrame()
         side.setObjectName("sidebar")
-        side.setFixedWidth(232)
+        side.setFixedWidth(theme.SIDEBAR_W)
         lay = QVBoxLayout(side)
         lay.setContentsMargins(14, 16, 14, 14)
-        lay.setSpacing(8)
+        lay.setSpacing(6)
 
+        # -- brand: Forum CAPS wordmark + flat geometric mark -----------------------
         brand = QHBoxLayout()
-        brand.setSpacing(10)
+        brand.setSpacing(9)
         icon = QLabel()
+        icon.setObjectName("brandMark")
+        icon.setFixedSize(36, 36)
         icon.setPixmap(make_app_icon(36).pixmap(36, 36))
+        icon.setStyleSheet("background: transparent; border: none;")
         brand.addWidget(icon)
         bt = QVBoxLayout()
-        bt.setSpacing(0)
-        bname = QLabel("HavvFrame")
+        bt.setSpacing(1)
+        bname = QLabel(theme.caps("HavvFrame"))
         bname.setObjectName("brand")
-        bsub = QLabel(f"v{__version__} · Warframe-компаньон")
+        # CAPS variant kept short so it fits the 159 px text column: the old
+        # «v0.7.1 · Warframe-компаньон» was 157.6 px at 10 px — one glyph from clipping,
+        # and «… · WARFRAME-КОМПАНЬОН» in CAPS would need 171.6 px.
+        bsub = QLabel(theme.caps(f"v{__version__} · Компаньон"))
         bsub.setObjectName("brandSub")
         bt.addWidget(bname)
         bt.addWidget(bsub)
-        brand.addLayout(bt)
-        brand.addStretch(1)
+        brand.addLayout(bt, 1)
         lay.addLayout(brand)
-        lay.addSpacing(6)
+        lay.addSpacing(4)
 
+        # -- profile chip -----------------------------------------------------------
         self._user_chip = UserChip()
         self._user_chip.clicked.connect(self._show_profile)
+        self._style_user_chip()
         lay.addWidget(self._user_chip)
-        lay.addSpacing(10)
+        lay.addSpacing(6)
 
         self._nav_icons: dict[str, dict[str, QIcon]] = {}
         self._nav_kinds = {
@@ -225,65 +483,106 @@ class MainWindow(QWidget):
             b.setIconSize(QSize(18, 18))
             kind = self._nav_kinds.get(key, "inventory")
             self._nav_icons[key] = {
-                "dim": QIcon(nav_icon(kind, theme.TEXT_DIM)),
+                "dim": QIcon(nav_icon(kind, theme.TEXT_MUTED)),
+                "hover": QIcon(nav_icon(kind, theme.GOLD)),
                 "active": QIcon(nav_icon(kind, theme.GOLD_BRIGHT)),
             }
             b.setIcon(self._nav_icons[key]["active" if key == self._current else "dim"])
             b.setProperty("active", key == self._current)
+            self._caps_font(b)
+            b.installEventFilter(self)
             b.clicked.connect(lambda _=False, k=key: self.show_page(k))
             self._nav_buttons[key] = b
             return b
 
-        # 0.4.2: classified sidebar — sections with headers, and the Market gets its
-        # own boxed «window» (MarketNavCard, like the profile chip) instead of a nav
-        # row whose wide logo icon shifted the text to the right.
-        from .widgets import MarketNavCard
-
-        sec_m = QLabel("ТОРГОВЛЯ")
-        sec_m.setObjectName("navSection")
-        sec_m.setContentsMargins(16, 0, 0, 0)
-        lay.addWidget(sec_m)
+        # -- ТОРГОВЛЯ: boxed Market card + «Платина» (report) -----------------------
+        lay.addWidget(self._section_header(theme.caps("Торговля")))
         self._market_card = MarketNavCard()
         self._market_card.clicked.connect(lambda: self.show_page("market"))
+        self._style_market_card()
         lay.addWidget(self._market_card)
-        # 0.6.6: «Отчётность» — платиновые показатели (день / неделя / месяц).
         lay.addWidget(_nav_button("report", "Платина"))
-        lay.addSpacing(6)
+        lay.addSpacing(4)
 
-        sec = QLabel("КОЛЛЕКЦИЯ")
-        sec.setObjectName("navSection")
-        sec.setContentsMargins(16, 0, 0, 0)
-        lay.addWidget(sec)
-
+        # -- КОЛЛЕКЦИЯ --------------------------------------------------------------
+        lay.addWidget(self._section_header(theme.caps("Коллекция")))
         for key, label in _NAV:
             lay.addWidget(_nav_button(key, label))
 
-        lay.addStretch(1)
+        # -- watermark: the old stretch slot, now carrying the faint rail emblem -----
+        # CRITIQUE §3 Б1 / W9: a large translucent geometric mark adds Warframe depth
+        # to the empty rail.  It is a paint-only, mouse-transparent widget taking the
+        # free space, so no nav / bottom row is moved or overlapped.
+        self._watermark = _SidebarWatermark()
+        lay.addWidget(self._watermark, 1)
 
-        self._notice_label = QLabel("")
-        self._notice_label.setObjectName("notice")
-        self._notice_label.setWordWrap(True)
-        self._notice_label.setContentsMargins(16, 0, 0, 0)
-        lay.addWidget(self._notice_label)
-
-        # launch button (prominent)
+        # -- pinned bottom: demoted launch button, status line, СИСТЕМА --------------
+        # W9: not #primary[cta=true] any more — a second gold frame here competed with
+        # the page primary («ДОБАВИТЬ ОПЕРАЦИЮ», «ПРОДАТЬ»).  Secondary style:
+        # BG_CARD + 1 px BORDER, gold play glyph + label, hover = gold frame/text, h40.
+        # 0.8.0 §4.1 allows a thin play glyph: the 0.7.x «▶» prefix stays in .text()
+        # (test_ui_new.py:37 asserts startswith("▶")); _caps_font makes it CAPS.
         self._btn_launch = QPushButton("▶  Запустить Warframe")
-        self._btn_launch.setObjectName("primary")
+        self._btn_launch.setObjectName("secondary")
         self._btn_launch.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._caps_font(self._btn_launch)
+        # Local secondary role (theme's base #secondary is 12 px / h32): 13 px CAPS,
+        # 0.8 px tracking + 6 px side padding fit the 204 px rail in one line
+        # (~196 px); 13/+1.6 with 16 px padding would elide.  min-height 38 + 2×1 px
+        # border = 40 px, like the former CTA.
+        self._btn_launch.setStyleSheet(
+            f"QPushButton#secondary {{"
+            f" background: {theme.BG_CARD}; border: 1px solid {theme.BORDER};"
+            f" color: {theme.GOLD_BRIGHT}; padding: 0 6px; min-height: 38px;"
+            f" font-family: {theme.STACK_CAPS}; font-size: 13px; font-weight: 600;"
+            f" letter-spacing: 0.8px;"
+            f" }}"
+            f"QPushButton#secondary:hover {{"
+            f" background: {theme.BG_HOVER}; border-color: {theme.BORDER_GOLD};"
+            f" color: {theme.GOLD_TEXT_HOVER};"
+            f" }}"
+            f'QPushButton#secondary[hovered="true"] {{'
+            f" background: {theme.BG_HOVER}; border-color: {theme.BORDER_GOLD};"
+            f" color: {theme.GOLD_TEXT_HOVER};"
+            f" }}"
+            f"QPushButton#secondary:pressed {{"
+            f" background: {theme.BG_ACTIVE}; border-color: {theme.BORDER_GOLD};"
+            f" color: {theme.GOLD_TEXT_HOVER};"
+            f" }}"
+            f"QPushButton#secondary:focus {{ border-color: {theme.GOLD_BRIGHT}; }}"
+            f"QPushButton#secondary:disabled {{"
+            f" background: transparent; border-color: {theme.BORDER_SOFT};"
+            f" color: {theme.TEXT_FAINT};"
+            f" }}"
+        )
+        # Enter/Leave toggles the «hovered» property too: Qt stylesheet :hover is hard
+        # to verify offscreen, and this keeps the gold hover frame deterministic.
+        self._btn_launch.installEventFilter(self)
         try:
             self._btn_launch.clicked.connect(self._controller.launch_game)
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
         lay.addWidget(self._btn_launch)
 
-        sep = QFrame()
-        sep.setFixedHeight(1)
-        sep.setStyleSheet(f"background: {theme.BORDER_SOFT}; border: none;")
-        lay.addWidget(sep)
-        sec_s = QLabel("СИСТЕМА")
-        sec_s.setObjectName("navSection")
-        sec_s.setContentsMargins(16, 0, 0, 0)
-        lay.addWidget(sec_s)
+        # status line (ANALYSIS §4.5): 5 px square (GREEN success / RED error) + 11 px
+        # text, no frame or fill; hidden while empty so the rail keeps no blank row.
+        self._notice_row = QWidget()
+        self._notice_row.setObjectName("noticeRow")
+        nrow = QHBoxLayout(self._notice_row)
+        nrow.setContentsMargins(14, 0, 0, 0)
+        nrow.setSpacing(7)
+        self._notice_dot = QLabel()
+        self._notice_dot.setFixedSize(5, 5)
+        self._notice_dot.setStyleSheet(f"background: {theme.GREEN}; border: none;")
+        nrow.addWidget(self._notice_dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._notice_label = QLabel("")
+        self._notice_label.setObjectName("notice")
+        self._notice_label.setWordWrap(True)
+        nrow.addWidget(self._notice_label, 1)
+        self._notice_row.setVisible(False)
+        lay.addWidget(self._notice_row)
+
+        lay.addWidget(self._section_header(theme.caps("Система")))
         for key, label in (("settings", "Настройки"), ("about", "О программе")):
             lay.addWidget(_nav_button(key, label))
         return side
@@ -293,7 +592,9 @@ class MainWindow(QWidget):
             b.setProperty("active", k == key)
             icons = getattr(self, "_nav_icons", {}).get(k)
             if icons:
-                b.setIcon(icons["active" if k == key else "dim"])
+                # hovered-but-not-active row keeps the GOLD hover icon (0.8.0 §4.5)
+                state = "active" if k == key else ("hover" if b.underMouse() else "dim")
+                b.setIcon(icons[state])
             b.style().unpolish(b)
             b.style().polish(b)
         card = getattr(self, "_market_card", None)
@@ -301,6 +602,9 @@ class MainWindow(QWidget):
             card.setProperty("active", key == "market")
             card.style().unpolish(card)
             card.style().polish(card)
+            # active card = full-colour WFM mark, inactive = dimmed; also re-asserts
+            # the 0.8.0 label styles after polish.
+            self._style_market_card()
 
     # ------------------------------------------------------------------ Warframe.Market account (0.4.0)
     def _account_state(self) -> dict[str, Any]:
@@ -331,6 +635,9 @@ class MainWindow(QWidget):
                 str(state.get("name") or ""),
                 int(state.get("orders") or 0),
             )
+            # set_account_state() rewrites the status label with 0.7.x inline styles;
+            # re-apply the 0.8.0 role (Fira 11, muted / GREEN) right after it.
+            self._style_market_card(logged_in=bool(state.get("logged_in")))
         except Exception:  # noqa: BLE001
             pass
 
@@ -418,17 +725,67 @@ class MainWindow(QWidget):
         except Exception:
             pass
 
+    def showEvent(self, event: Any) -> None:  # noqa: N802
+        super().showEvent(event)
+        if getattr(self, "_initial_focus_done", False):
+            return
+        self._initial_focus_done = True
+        # 0.8.0: window activation must not park keyboard focus on the first nav row
+        # («Платина») — its #nav:focus 2 px bar would read as a second active item.
+        QTimer.singleShot(0, self._focus_content)
+
+    def _focus_content(self) -> None:
+        """Hand the initial keyboard focus to the content stack, not to a nav button."""
+        try:
+            self._stack.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            self._stack.setFocus(Qt.FocusReason.OtherFocusReason)
+        except Exception:  # noqa: BLE001
+            pass
+
     # ------------------------------------------------------------------ profile popup
     def _show_profile(self) -> None:
         try:
             if self._profile_popup is None:
                 self._profile_popup = ProfilePopup(self, self._controller)
+                # 0.8.0: keep the chip on its gold «active» frame while the popover is open.
+                self._profile_popup.installEventFilter(self)
             self._profile_popup.refresh()
             pos = self._user_chip.mapToGlobal(QPoint(-4, self._user_chip.height() + 6))
             self._profile_popup.move(pos)
             self._profile_popup.show()
+            self._set_user_chip_active(True)
         except Exception:
             pass
+
+    def eventFilter(self, obj: Any, event: Any) -> bool:  # noqa: N802
+        """0.8.0 hover/popover feedback for the shell.
+
+        * nav rows: hover swaps the muted line icon for the GOLD one (§4.5); the
+          background/text change is already done by QSS ``#nav:hover``;
+        * launch button: Enter/Leave toggles the gold hover frame/text (W9 — the
+          button is a secondary now, so the gold frame appears only on hover);
+        * profile popover: hiding it clears the user chip's gold «active» frame.
+        """
+        try:
+            if obj is getattr(self, "_profile_popup", None) and event.type() == QEvent.Type.Hide:
+                self._set_user_chip_active(False)
+            elif obj is getattr(self, "_btn_launch", None) and event.type() in (
+                QEvent.Type.Enter,
+                QEvent.Type.Leave,
+            ):
+                self._set_launch_hover(event.type() == QEvent.Type.Enter)
+            elif isinstance(obj, QPushButton) and obj.objectName() == "nav":
+                key = next((k for k, b in self._nav_buttons.items() if b is obj), None)
+                if key is not None and not bool(obj.property("active")):
+                    icons = getattr(self, "_nav_icons", {}).get(key)
+                    if icons:
+                        if event.type() == QEvent.Type.Enter:
+                            obj.setIcon(icons["hover"])
+                        elif event.type() == QEvent.Type.Leave:
+                            obj.setIcon(icons["dim"])
+        except Exception:  # noqa: BLE001
+            pass
+        return bool(super().eventFilter(obj, event))
 
     # ------------------------------------------------------------------ status / notices
     def _schedule_refresh(self) -> None:
@@ -436,20 +793,28 @@ class MainWindow(QWidget):
 
     # ------------------------------------------------------------------ 0.6.0 LedgerX banner
     def _build_aleca_banner(self) -> Any:
-        from PySide6.QtWidgets import QFrame
-
         b = QFrame()
         b.setObjectName("alecaBanner")
+        # 0.8.0: cold BG_PANEL + 1 px BORDER_GOLD hairline (no warm filled strip) and a
+        # 5 px AMBER warning square, matching the sidebar status-line language (§4.5).
         b.setStyleSheet(
-            f"QFrame#alecaBanner {{ background: {theme.BG_ACTIVE}; border: none;"
-            f" border-bottom: 1px solid {theme.BORDER}; }}"
+            f"QFrame#alecaBanner {{ background: {theme.BG_PANEL}; border: none;"
+            f" border-bottom: 1px solid {theme.BORDER_GOLD}; }}"
         )
         lay = QHBoxLayout(b)
         lay.setContentsMargins(28, 8, 28, 8)
         lay.setSpacing(10)
+        marker = QLabel()
+        marker.setObjectName("alecaBannerMark")
+        marker.setFixedSize(5, 5)
+        marker.setStyleSheet(f"background: {theme.AMBER}; border: none;")
+        lay.addWidget(marker, 0, Qt.AlignmentFlag.AlignVCenter)
         self._aleca_banner_label = QLabel("")
         self._aleca_banner_label.setWordWrap(True)
-        self._aleca_banner_label.setStyleSheet(f"color: {theme.TEXT}; font-size: 12px;")
+        self._aleca_banner_label.setStyleSheet(
+            f'color: {theme.TEXT}; background: transparent; font-family: "{theme.FONT_BODY}";'
+            " font-size: 12px; font-weight: 400;"
+        )
         lay.addWidget(self._aleca_banner_label, 1)
         self._btn_aleca_banner_switch = QPushButton("Перейти на LedgerX")
         self._btn_aleca_banner_switch.setObjectName("primary")
@@ -493,14 +858,22 @@ class MainWindow(QWidget):
             return
         msg = str((health.get("alecaframe") or {}).get("message") or "AlecaFrame не отвечает")
         items = int((health.get("ledger") or {}).get("items") or 0)
+        # UX round 2: human wording (no «собственный учёт инвентаря» jargon), readable
+        # count with digit grouping and the right plural form.  Test hooks kept:
+        # «AlecaFrame не отвечает», «LedgerX» and the raw number (42 / 1 913).
+        count = fmt_int(items)
+        noun = _plural_ru(items, "предмет", "предмета", "предметов")
         self._aleca_banner_label.setText(
-            f"AlecaFrame не отвечает ({msg}). LedgerX знает {items} позиций — перейти на собственный учёт инвентаря?"
+            f"AlecaFrame не отвечает ({msg}). Встроенный учёт (LedgerX) знает {count} {noun} — перейти на него?"
         )
         self._aleca_banner.setVisible(True)
 
     def _refresh_status(self) -> None:
         if time.monotonic() > self._notice_until and self._notice_label.text():
             self._notice_label.setText("")
+            row = getattr(self, "_notice_row", None)
+            if row is not None:
+                row.setVisible(False)
         try:
             self._sync_aleca_banner()
         except Exception:  # noqa: BLE001
@@ -579,11 +952,24 @@ class MainWindow(QWidget):
         self._show_notice(text)
 
     def _show_notice(self, text: str) -> None:
-        self._notice_label.setObjectName("error" if self._notice_is_error else "notice")
+        error = bool(self._notice_is_error)
+        self._notice_label.setObjectName("error" if error else "notice")
+        # 0.8.0 §4.5: colour lives in the 5 px square (GREEN / RED); the text is 11 px
+        # muted (errors stay RED so the message reads as an error at a glance).
+        self._notice_label.setStyleSheet(
+            f'color: {theme.RED if error else theme.TEXT_DIM}; background: transparent;'
+            f' font-family: "{theme.FONT_BODY}"; font-size: 11px; font-weight: 500;'
+        )
+        dot = getattr(self, "_notice_dot", None)
+        if dot is not None:
+            dot.setStyleSheet(f"background: {theme.RED if error else theme.GREEN}; border: none;")
         self._notice_label.style().unpolish(self._notice_label)
         self._notice_label.style().polish(self._notice_label)
         self._notice_label.setText(text)
-        self._notice_until = time.monotonic() + (12.0 if self._notice_is_error else 6.0)
+        row = getattr(self, "_notice_row", None)
+        if row is not None:
+            row.setVisible(bool(text))
+        self._notice_until = time.monotonic() + (12.0 if error else 6.0)
 
     # ------------------------------------------------------------------ tray hooks
     def set_tray(self, tray: Any) -> None:

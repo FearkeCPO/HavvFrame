@@ -1,20 +1,47 @@
-"""Relics page (0.3.x): «Все реликвии» / «Мои реликвии», era filter, price sorts, block size.
+"""Relics page (0.8.0 round 2 «Warframe UI»): «РЕЛИКВИИ» — kicker + H1, ≤3 control rows, list/grid, rail.
 
-Sorts (per the user's spec):
-- first, era: Все / Акси / Нео / Мезо / Лит / Реквием (+ Вангард);
-- then: Все (owned count desc, then era/code), Золото, Серебро, Бронза (max price of
-  that rarity in the relic) or Среднее значение (mean price of its rewards).
+Layout follows the Inventory page / ANALYSIS §5.4 (same language as ref6), round-2 critique:
+- header: gold CAPS kicker «КОЛЛЕКЦИЯ РЕЛИКВИЙ» + H1 «РЕЛИКВИИ» (Forum CAPS, GOLD_BRIGHT) + ghost
+  «ОБНОВИТЬ»; 1 px gold rule with a diamond at the end (``chrome.GoldRule``);
+- row 1: mode tabs «ВСЕ РЕЛИКВИИ» / «МОИ РЕЛИКВИИ» (#tab, CAPS) + collection counters on the right:
+  «СОБРАНО 146 из 840» (distinct relic bases owned of all in game) and «СИЯЮЩИХ 14 из 146»
+  (of your collected bases — how many are refined to Radiant);
+- row 2: era filter chips (#chip, CAPS) + «?» help button (price/sort/counter legend in its tooltip,
+  no legend line) + count label;
+- row 3: toolbar — #search (gold frame), #sort, price-direction #chip, «Вид:» + #seg sizes (right);
+- content: list (#row, 44 px, hairline, price-badge columns) or tile grid (#tile: medium 4 / large 3 columns
+  at 1200 px, 3 columns at 1000 px, fixed height) on the left + fixed 232 px rail on the right
+  (``chrome.ChamferPanel`` when available, else #rail);
+- tiles never expand: the reward composition is shown only in the right rail and in the tooltip.
+  When a search matches rewards, the matched rewards are highlighted in the rail (gold, weight 600),
+  the rail header shows «СОВПАЛО: N» and the first hit is auto-selected; the tooltip marks them «→»;
+- rail empty state: large translucent emblem (``icons.make_watermark_pixmap``) + «ВЫБЕРИТЕ РЕЛИКВИЮ»
++ «Чтобы посмотреть доступные награды, выберите реликвию слева.»;
+- rail selected: name, era / ×N, badges (tier, «В ХРАНИЛИЩЕ», «НА WFM»), rewards grouped by rarity
+  (Rare/Uncommon/Common with RARITY_* squares) and platinum prices, «СРЕДНЯЯ ЦЕНА» + platinum mark,
+  ghost «СНЯТЬ ВЫДЕЛЕНИЕ». Clicking a row/tile selects it, clicking again clears the selection.
+- empty search: message + ghost «СБРОСИТЬ ПОИСК» (clears query and filters); non-search emptiness offers
+  «ПОКАЗАТЬ ВСЕ РЕЛИКВИИ».
+- 1000 px: list rows become two-line (name + ×N, then era + compact badges), table head hidden;
+  the grid stays 3 columns without horizontal scrolling.
 
-0.3.2: block size small (list) | medium (2-column cards) | large (3-column cards);
-prices shown as colour-coded badges (gold / silver / bronze / ≈ average) with a
-legend + column captions — the old "З 10 / С 5 / Б 2" letters were hard to read.
+Data / sorting / price prefetch logic is unchanged since 0.4.x:
+- sorts: «УЖЕ ЕСТЬ» (owned desc, then era/code), ЗОЛОТО / СЕРЕБРО / БРОНЗА (max price of that rarity in the
+  relic) or СРЕДНЯЯ ЦЕНА (mean price of its rewards — not expected value), «ФАРМ ОТГОЛОСКОВ»
+  (cheapest rewards first);
+- small = list; medium = 4 columns (at 1200); large = 3 columns with a wider tile and bigger icons;
+- prices are prefetched only for «Мои реликвии» / a price sort / a search (no boot-time market flooding).
+
+Test hooks kept: RelicsPage, set_mode / set_era, _mode / _era / _sort / _reverse / _size, _size_sel, _sort_box,
+_dir_btn, _search / _query, _relics / _view, _filtered / _sorted / _reward_line / _rebuild / _select, _price_of,
+_count_label, _make_icon, _tooltip, _relic_tier, _relic_icon_file.
 """
 from __future__ import annotations
 
 import time
 from typing import Any, Optional
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -24,6 +51,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -33,15 +61,10 @@ from . import theme
 from .data import ERA_ORDER, ERA_RU, RARITY_RU, apply_owned, relic_data, relic_prices
 from .item_icons import key_for as icon_key_for
 from .widgets import (
-    SIZE_COLUMNS,
-    SIZE_ICON,
     SIZE_LIMIT,
     PriceBadges,
     SizeSelector,
-    columns_for,
     normalize_size,
-    price_headers,
-    price_legend,
 )
 
 MAX_ROWS = 250
@@ -58,17 +81,204 @@ _RELIC_ERA_ART = {
 #: WFCD letters: A = Exceptional, B = Flawless, C = Radiant, D = Intact.
 _RELIC_TIER_LETTER = {"Exceptional": "A", "Flawless": "B", "Radiant": "C", "Intact": "D"}
 _RELIC_TIER_RANK = {"Intact": 0, "Exceptional": 1, "Flawless": 2, "Radiant": 3}
+_RELIC_TIER_RU = {
+    "Intact": "Неповреждённая",
+    "Exceptional": "Улучшенная",
+    "Flawless": "Безупречная",
+    "Radiant": "Сияющая",
+}
 _RELIC_PIXMAPS: dict[str, Any] = {}
+#: era-art letter -> resolved asset path (assets_dir() is not re-resolved per row).
+_RELIC_ART_PATHS: dict[tuple[str, str], str] = {}
+#: small generic pixmap cache (watermark emblem).
+_PX_CACHE: dict[Any, Any] = {}
 _SORT_MODES = [
-    ("default", "По умолчанию"),
-    ("gold", "Золото"),
-    ("silver", "Серебро"),
-    ("bronze", "Бронза"),
-    ("avg", "Среднее значение"),
+    ("default", "УЖЕ ЕСТЬ"),
+    ("gold", "ЗОЛОТО"),
+    ("silver", "СЕРЕБРО"),
+    ("bronze", "БРОНЗА"),
+    ("avg", "СРЕДНЯЯ ЦЕНА"),
     # 0.3.10: cheapest rewards first — the junk relics you crack for Void Traces
     # («Отголоски Бездны»), not for loot.
-    ("farm", "Для фарма отголосков"),
+    ("farm", "ФАРМ ОТГОЛОСКОВ"),
 ]
+#: price-badge columns of the list view: (key, CAPS caption, fixed width px).
+#: Widths are passed explicitly to PriceBadges so the table header lines up.
+_PRICE_COLS = (
+    ("gold", "ЗОЛОТО", 62),
+    ("silver", "СЕРЕБРО", 62),
+    ("bronze", "БРОНЗА", 62),
+    ("avg", "СРЕДНЯЯ ЦЕНА", 100),
+)
+_PRICE_WIDTHS = {key: width for key, _caption, width in _PRICE_COLS}
+#: compact badges for the two-line list rows on narrow (1000 px) windows.
+_PRICE_COMPACT = {"gold": 54, "silver": 54, "bronze": 54, "avg": 68}
+_RARITY_ORDER = ("Rare", "Uncommon", "Common")
+_RARITY_COLOR = {
+    "Rare": theme.RARITY_GOLD,
+    "Uncommon": theme.RARITY_SILVER,
+    "Common": theme.RARITY_BRONZE,
+}
+#: relic art size (px) per view: list icon 28; tile icons 64 (medium) / 84 (large).
+_ICON_PX = {"small": 28, "medium": 64, "large": 84}
+#: tile grid: 1200 px → medium 4 columns × ~156, large 3 × ~212; 1000 px → 3 columns.
+_GRID_COLUMNS = {"medium": 4, "large": 3}
+_TILE_MIN_W = {"medium": 140, "large": 140}
+#: fixed tile height (critique Б4: the tile must never grow with a search query).
+_TILE_H = {"medium": 170, "large": 190}
+_LIST_HEAD_H = 28
+#: list rows: 40 → 44 px (critique W4).
+_ROW_H = 44
+#: below this viewport width the list switches to two-line rows and the table head is hidden.
+_NARROW_W = 650
+#: width of the fixed icon column in the list (icon + 4 px padding in _make_icon).
+_LIST_ICON_W = _ICON_PX["small"] + 4
+_LIST_ERA_W = 56
+_LIST_OWNED_W = 52
+_KICKER_TEXT = "Коллекция реликвий"
+_HELP_TEXT = (
+    "Цены — платина Warframe.Market:\n"
+    "• ЗОЛОТО / СЕРЕБРО / БРОНЗА — самая дорогая награда этой редкости;\n"
+    "• ≈ — средняя цена всех наград реликвии (не ожидаемая ценность).\n"
+    "В плитке показана средняя цена; состав и цены наград — в панели справа.\n\n"
+    "СОБРАНО — сколько разных реликвий есть у тебя из всех, что есть в игре.\n"
+    "СИЯЮЩИХ — сколько из твоих собранных реликвий улучшено до «Сияющей».\n"
+    "Сортировка «Средняя цена» — по средней цене наград, а не по шансу выпадения."
+)
+_RAIL_EMPTY_TITLE = "Выберите реликвию"
+_RAIL_EMPTY_HINT = "Чтобы посмотреть доступные награды, выберите реликвию слева."
+
+
+def _caps_qss(color: str, px: float = 11.0, tracking: float = 1.2) -> str:
+    """Inline QSS for a short CAPS label (Exo 2, 600, letter-spaced)."""
+    return (
+        f"font-family: {theme.STACK_CAPS}; color: {color}; font-size: {px}px;"
+        f" font-weight: 600; letter-spacing: {tracking}px; background: transparent;"
+    )
+
+
+def _make_kicker(text: str) -> QLabel:
+    """Gold 10 px CAPS kicker above H1 (``chrome.kicker`` when present; local fallback)."""
+    try:
+        from .chrome import kicker as _chrome_kicker
+
+        return _chrome_kicker(text)
+    except Exception:  # noqa: BLE001
+        lab = QLabel(theme.caps(text))
+        lab.setObjectName("kicker")
+        lab.setStyleSheet(_caps_qss(theme.GOLD, 10, 2.0))
+        return lab
+
+
+class _LocalGoldRule(QWidget):
+    """Fallback for ``chrome.GoldRule``: 1 px BORDER_GOLD rule + 5 px gold diamond at the end."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(8)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def paintEvent(self, ev: Any) -> None:  # noqa: N802
+        from PySide6.QtCore import QPointF
+        from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
+
+        p = QPainter(self)
+        try:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            y = self.height() / 2.0
+            w = self.width()
+            p.setPen(QPen(QColor(theme.BORDER_GOLD), 1))
+            p.drawLine(QPointF(0.0, y), QPointF(max(0.0, w - 9.0), y))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(theme.GOLD))
+            cx = w - 5.0
+            r = 2.5
+            p.drawPolygon(
+                QPolygonF(
+                    [QPointF(cx, y - r), QPointF(cx + r, y), QPointF(cx, y + r), QPointF(cx - r, y)]
+                )
+            )
+        finally:
+            p.end()
+
+
+def _make_gold_rule() -> QWidget:
+    """1 px gold rule with a diamond at the right end (``chrome.GoldRule`` when present)."""
+    try:
+        from .chrome import GoldRule as _ChromeGoldRule
+
+        return _ChromeGoldRule()
+    except Exception:  # noqa: BLE001
+        return _LocalGoldRule()
+
+
+def _watermark_pixmap(size: int = 108, opacity: float = 0.09) -> Any:
+    """Translucent emblem for the empty rail (``icons.make_watermark_pixmap``; local fallback)."""
+    key = ("watermark", int(size), str(round(float(opacity), 3)))
+    cached = _PX_CACHE.get(key)
+    if cached is not None:
+        return cached
+    pm = None
+    try:
+        from . import icons as _icons
+
+        fn = getattr(_icons, "make_watermark_pixmap", None)
+        if callable(fn):
+            try:
+                pm = fn(int(size), float(opacity))
+            except TypeError:
+                pm = fn(int(size))
+    except Exception:  # noqa: BLE001
+        pm = None
+    if pm is None or pm.isNull():
+        try:
+            from PySide6.QtGui import QPainter, QPixmap
+
+            from .icons import make_app_icon
+
+            src = make_app_icon(int(size)).pixmap(int(size), int(size))
+            out = QPixmap(int(size), int(size))
+            out.fill(Qt.GlobalColor.transparent)
+            p = QPainter(out)
+            try:
+                p.setOpacity(max(0.0, min(1.0, float(opacity))))
+                p.drawPixmap(0, 0, src)
+            finally:
+                p.end()
+            pm = out
+        except Exception:  # noqa: BLE001
+            pm = None
+    if pm is None:
+        from PySide6.QtGui import QPixmap
+
+        pm = QPixmap()
+    _PX_CACHE[key] = pm
+    return pm
+
+
+class _ClickFrame(QFrame):
+    """Clickable flat row/tile (0.4.6 pattern, local so the page does not depend on widgets.py)."""
+
+    clicked = Signal()
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+
+    def mouseReleaseEvent(self, ev: Any) -> None:  # noqa: N802
+        try:
+            from PySide6.QtCore import QPointF
+
+            pos = ev.position() if hasattr(ev, "position") else QPointF(ev.pos())
+            if ev.button() == Qt.MouseButton.LeftButton and self.rect().contains(pos.toPoint()):
+                self.clicked.emit()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            super().mouseReleaseEvent(ev)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 class RelicsPage(QWidget):
@@ -91,12 +301,21 @@ class RelicsPage(QWidget):
         self._mode_buttons: dict[str, QPushButton] = {}
         self._era_buttons: dict[str, QPushButton] = {}
         self._price_labels: list[tuple[str, PriceBadges]] = []
+        self._tile_price_labels: list[tuple[str, QLabel]] = []
         self._icon_labels: dict[str, list[QLabel]] = {}
+        #: 0.8.0: selected relic (base_name) shown in the right rail; None → empty hint.
+        self._selected: Optional[str] = None
+        self._row_widgets: dict[str, _ClickFrame] = {}
+        self._name_labels: dict[str, QLabel] = {}
+        #: 0.8.0: visible Warframe.Market sell orders for relics (base_name -> order), if any.
+        self._listed: dict[str, dict[str, Any]] = {}
+        #: 0.8.0 round 2: narrow window → two-line list rows + no table head.
+        self._narrow = False
         self._icons = getattr(controller, "icons", None)
         if self._icons is not None:
             try:
                 self._icons.icon_ready.connect(self._on_icon_ready)
-            except Exception:
+            except Exception:  # noqa: BLE001
                 pass
         self._cols = 0
         self._resize_timer = QTimer(self)
@@ -115,70 +334,112 @@ class RelicsPage(QWidget):
     # ------------------------------------------------------------------ build
     def _build(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(28, 22, 28, 18)
-        root.setSpacing(10)
+        root.setContentsMargins(int(theme.PAGE_PAD_X), 18, int(theme.PAGE_PAD_X), 16)
+        root.setSpacing(0)
 
-        title = QLabel("Реликвии")
+        # header: kicker + H1 + ghost refresh, then the gold rule with a diamond ------
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        titles = QVBoxLayout()
+        titles.setSpacing(2)
+        self._kicker = _make_kicker(_KICKER_TEXT)
+        titles.addWidget(self._kicker)
+        title = QLabel(theme.caps("Реликвии"))
         title.setObjectName("pageTitle")
-        # 0.4.9: the page subtitle is gone — «Реликвии» explains itself.
-        root.addWidget(title)
+        titles.addWidget(title)
+        head.addLayout(titles)
+        head.addStretch(1)
+        self._btn_refresh = QPushButton(theme.caps("Обновить"))
+        self._btn_refresh.setObjectName("ghost")
+        self._btn_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_refresh.setToolTip("Обновить инвентарь и цены реликвий")
+        self._btn_refresh.clicked.connect(self._on_refresh)
+        head.addWidget(self._btn_refresh, 0, Qt.AlignmentFlag.AlignVCenter)
+        root.addLayout(head)
 
-        # mode tabs ----------------------------------------------------------
-        mtabs = QHBoxLayout()
-        mtabs.setSpacing(2)
+        root.addSpacing(5)
+        root.addWidget(_make_gold_rule())
+        root.addSpacing(3)
+
+        # row 1: mode tabs + collection counters --------------------------------------
+        tabs_row = QHBoxLayout()
+        tabs_row.setContentsMargins(0, 0, 0, 0)
+        tabs_row.setSpacing(4)
         for key, label in (("all", "Все реликвии"), ("mine", "Мои реликвии")):
-            b = QPushButton(label)
+            b = QPushButton(theme.caps(label))
             b.setObjectName("tab")
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setProperty("active", key == self._mode)
             b.clicked.connect(lambda _=False, k=key: self.set_mode(k))
             self._mode_buttons[key] = b
-            mtabs.addWidget(b)
-        mtabs.addStretch(1)
-        root.addLayout(mtabs)
-        line = QFrame()
-        line.setFixedHeight(1)
-        line.setStyleSheet(f"background: {theme.BORDER_SOFT}; border: none;")
-        root.addWidget(line)
+            tabs_row.addWidget(b)
+        tabs_row.addStretch(1)
+        tabs_row.addWidget(self._make_counters(), 0, Qt.AlignmentFlag.AlignVCenter)
+        root.addLayout(tabs_row)
+        tabs_line = QFrame()
+        tabs_line.setFixedHeight(1)
+        tabs_line.setStyleSheet(f"background: {theme.BORDER}; border: none;")
+        root.addWidget(tabs_line)
+        root.addSpacing(10)
 
-        # search (0.3.8): relic name / era / reward name ----------------------
-        search_row = QHBoxLayout()
-        search_row.setSpacing(8)
-        self._search = QLineEdit()
-        self._search.setObjectName("search")
-        self._search.setPlaceholderText("Поиск реликвии или награды: Axi A1 · Акси · Бёрстон…")
-        self._search.setClearButtonEnabled(True)
-        self._search.setToolTip(
-            "Ищи по названию реликвии (например, Axi A1), эре (Акси) или награде (Бёрстон) — "
-            "найденные реликвии показывают свой состав."
-        )
-        self._search.textChanged.connect(self._on_search)
-        search_row.addWidget(self._search, 1)
-        root.addLayout(search_row)
-
-        # era chips ----------------------------------------------------------
-        era_row = QHBoxLayout()
-        era_row.setSpacing(6)
+        # row 2: era chips + «?» help + count hint ------------------------------------
+        chips_row = QHBoxLayout()
+        chips_row.setContentsMargins(0, 0, 0, 0)
+        chips_row.setSpacing(6)
         era_choices = [("all", "Все")] + [(e, ERA_RU.get(e, e)) for e in ERA_ORDER]
         for key, label in era_choices:
-            b = QPushButton(label)
+            b = QPushButton(theme.caps(label))
             b.setObjectName("chip")
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setProperty("active", key == self._era)
             b.clicked.connect(lambda _=False, k=key: self.set_era(k))
             self._era_buttons[key] = b
-            era_row.addWidget(b)
-        era_row.addStretch(1)
-        root.addLayout(era_row)
+            chips_row.addWidget(b)
+        chips_row.addStretch(1)
+        self._help_btn = QPushButton("?")
+        self._help_btn.setObjectName("chip")
+        self._help_btn.setFixedSize(30, 28)
+        self._help_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._help_btn.setToolTip(_HELP_TEXT)
+        self._help_btn.setAccessibleName("Подсказка: цены наград, счётчики и сортировка")
+        chips_row.addWidget(self._help_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._count_label = QLabel("")
+        self._count_label.setObjectName("muted")
+        chips_row.addWidget(self._count_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        root.addLayout(chips_row)
+        root.addSpacing(8)
 
-        # sort + size ---------------------------------------------------------
+        # row 3: toolbar — search, sort, direction … «Вид:» + #seg sizes --------------
+        # NB: the «Вид:» caption and the selector must stay right-aligned with a
+        # spacer right before the caption (test_relics_view_selector_is_right_aligned).
         sort_row = QHBoxLayout()
+        sort_row.setContentsMargins(0, 0, 0, 0)
         sort_row.setSpacing(8)
-        lab = QLabel("Сортировка:")
-        lab.setObjectName("field")
-        sort_row.addWidget(lab)
+        self._search = QLineEdit()
+        self._search.setObjectName("search")
+        self._search.setPlaceholderText("Поиск реликвии или награды…")
+        self._search.setClearButtonEnabled(True)
+        self._search.setFixedHeight(34)
+        self._search.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        # min 60: the row must still fit the 1000 px window when the price-direction
+        # chip and the 3-button size selector are both visible.
+        self._search.setMinimumWidth(60)
+        self._search.setMaximumWidth(340)
+        self._search.setToolTip(
+            "Ищи по названию реликвии (например, Axi A1), эре (Акси) или награде (Бёрстон). "
+            "Совпадение по награде подсвечивается в панели справа и в подсказке."
+        )
+        self._search.textChanged.connect(self._on_search)
+        sort_row.addWidget(self._search, 3)
         self._sort_box = QComboBox()
         self._sort_box.setObjectName("sort")
+        self._sort_box.setFixedHeight(32)
+        self._sort_box.setToolTip(
+            "Сортировка реликвий. «Средняя цена» — среднее по наградам, а не ожидаемая ценность."
+        )
+        # fixed 200: long «ФАРМ ОТГОЛОСКОВ» would otherwise stretch the combo to 238 px
+        # and squeeze the search field on the 1000 px window.
+        self._sort_box.setFixedWidth(200)
         for key, label in _SORT_MODES:
             self._sort_box.addItem(label, key)
         self._sort_box.currentIndexChanged.connect(self._on_sort)
@@ -186,29 +447,32 @@ class RelicsPage(QWidget):
         self._dir_btn = QPushButton("↓ дорогие")
         self._dir_btn.setObjectName("chip")
         self._dir_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        # text() stays lowercase (tests assert «↓ дорогие» / «↑ дешёвые»), display is CAPS
+        # like the other chips: QSS has no text-transform, QFont capitalization does.
+        try:
+            from PySide6.QtGui import QFont
+
+            f = self._dir_btn.font()
+            f.setCapitalization(QFont.Capitalization.AllUppercase)
+            self._dir_btn.setFont(f)
+        except Exception:  # noqa: BLE001
+            pass
         self._dir_btn.clicked.connect(self._toggle_reverse)
         sort_row.addWidget(self._dir_btn)
-        sort_row.addStretch(1)  # 0.4.10: «Вид:» is right-aligned like on the inventory page
+        sort_row.addStretch(1)
         vlab = QLabel("Вид:")
-        vlab.setObjectName("field")
+        vlab.setObjectName("tileCaption")
         sort_row.addWidget(vlab)
         self._size_sel = SizeSelector(self._size)
         self._size_sel.changed.connect(self._on_size)
         sort_row.addWidget(self._size_sel)
         root.addLayout(sort_row)
+        root.addSpacing(8)
 
-        # price legend (coloured dots + ≈ mean) + count ---------------------------
-        self._legend = price_legend()
-        self._count_label = QLabel("")
-        self._count_label.setObjectName("muted")
-        legend_row = QHBoxLayout()
-        legend_row.setSpacing(10)
-        legend_row.addWidget(self._legend)
-        legend_row.addStretch(1)
-        legend_row.addWidget(self._count_label)
-        root.addLayout(legend_row)
-
-        # list ---------------------------------------------------------------
+        # content: list / grid on the left, rail on the right --------------------------
+        content = QHBoxLayout()
+        content.setContentsMargins(0, 0, 0, 0)
+        content.setSpacing(16)
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -220,8 +484,90 @@ class RelicsPage(QWidget):
         self._list_layout.setSpacing(0)
         self._list_layout.addStretch(1)
         self._scroll.setWidget(holder)
-        root.addWidget(self._scroll, 1)
+        content.addWidget(self._scroll, 1)
+
+        rail: Optional[QFrame] = None
+        try:
+            from .chrome import ChamferPanel
+
+            rail = ChamferPanel()
+            rail.setFixedWidth(int(theme.RAIL_W))
+        except Exception:  # noqa: BLE001
+            rail = None
+        if rail is None:
+            rail = QFrame()
+            rail.setObjectName("rail")
+            rail.setFixedWidth(int(theme.RAIL_W))
+        rail.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
+        self._rail = rail
+        self._rail_layout = QVBoxLayout(self._rail)
+        self._rail_layout.setContentsMargins(16, 14, 16, 14)
+        self._rail_layout.setSpacing(6)
+        content.addWidget(self._rail)
+        root.addLayout(content, 1)
+
         self._sync_dir_btn()
+        self._rebuild_rail()
+
+    # ---- small builders ------------------------------------------------------
+    @staticmethod
+    def _hline(color: str, *, parent: Optional[QWidget] = None) -> QFrame:
+        line = QFrame(parent)
+        line.setFixedHeight(1)
+        line.setStyleSheet(f"background: {color}; border: none;")
+        return line
+
+    @staticmethod
+    def _ghost_button(text: str, slot: Any) -> QPushButton:
+        b = QPushButton(theme.caps(text))
+        b.setObjectName("ghost")
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.clicked.connect(lambda _=False, fn=slot: fn())
+        return b
+
+    @staticmethod
+    def _make_counter(title: str) -> tuple[QWidget, QLabel, QLabel]:
+        """One collection metric: CAPS GOLD caption + off-white tabular value + muted «из N»."""
+        box = QWidget()
+        lay = QHBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        cap = QLabel(theme.caps(title))
+        cap.setObjectName("sectionCap")
+        lay.addWidget(cap)
+        val = QLabel("0")
+        val.setMinimumWidth(28)
+        val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        val.setFont(theme.tabular_font(13, 600))
+        val.setStyleSheet(f"color: {theme.TEXT};")
+        lay.addWidget(val)
+        total = QLabel("из 0")
+        total.setFont(theme.tabular_font(12, 600))
+        total.setStyleSheet(f"color: {theme.TEXT_MUTED};")
+        lay.addWidget(total)
+        return box, val, total
+
+    def _make_counters(self) -> QWidget:
+        box = QWidget()
+        lay = QHBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(10)
+        gathered, self._gathered_value, self._gathered_total = self._make_counter("Собрано")
+        gathered.setToolTip(
+            "Сколько разных реликвий есть в твоём инвентаре из всех, что есть в игре (840)."
+        )
+        lay.addWidget(gathered)
+        sep = QFrame()
+        sep.setFixedSize(1, 16)
+        sep.setStyleSheet(f"background: {theme.BORDER}; border: none;")
+        lay.addWidget(sep, 0, Qt.AlignmentFlag.AlignVCenter)
+        radiant, self._radiant_value, self._radiant_total = self._make_counter("Сияющих")
+        radiant.setToolTip(
+            "Сколько из твоих собранных реликвий улучшено до состояния «Сияющая».\n"
+            "Знаменатель — число собранных, а не всех реликвий в игре."
+        )
+        lay.addWidget(radiant)
+        return box
 
     # ------------------------------------------------------------------ state
     def reload(self) -> None:
@@ -230,20 +576,69 @@ class RelicsPage(QWidget):
             self._relics = relic_data(db)
             try:
                 counts = dict(getattr(self._controller, "snapshot", None).relic_counts or {})
-            except Exception:
+            except Exception:  # noqa: BLE001
                 counts = {}
             apply_owned(self._relics, counts, db)
-        except Exception:
+        except Exception:  # noqa: BLE001
             self._relics = []
+        self._listed = self._load_listed()
         market = self._market()
         if market is not None and hasattr(market, "warm_cache_from_store"):
             try:
                 market.warm_cache_from_store()
-            except Exception:
+            except Exception:  # noqa: BLE001
                 pass
         self._prices = {}
         self._rebuild()
         self._stale = False
+
+    def _on_refresh(self) -> None:
+        fn = getattr(self._controller, "refresh_inventory", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _listed_order(self, r: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """My visible Warframe.Market sell order for this relic, if any (listed state)."""
+        order = self._listed.get(str(r.get("base_name") or ""))
+        if not isinstance(order, dict) or order.get("visible") is False:
+            return None
+        return order
+
+    def _load_listed(self) -> dict[str, dict[str, Any]]:
+        """0.8.0: match my WFM sell orders to relics via items.slug == relic.market_slug."""
+        fn = getattr(self._controller, "my_sell_orders_by_item", None)
+        if not callable(fn):
+            return {}
+        try:
+            orders = dict(fn() or {})
+        except Exception:  # noqa: BLE001
+            return {}
+        if not orders:
+            return {}
+        db = getattr(self._controller, "db", None)
+        if db is None:
+            return {}
+        try:
+            rows = db.query(
+                "SELECT id, slug FROM items WHERE category = 'relic' AND slug IS NOT NULL"
+            )
+        except Exception:  # noqa: BLE001
+            return {}
+        id_by_slug = {
+            str(row.get("slug") or ""): str(row.get("id") or "")
+            for row in rows
+            if row.get("slug")
+        }
+        out: dict[str, dict[str, Any]] = {}
+        for r in self._relics:
+            oid = id_by_slug.get(str(r.get("market_slug") or ""))
+            order = orders.get(oid) if oid else None
+            if isinstance(order, dict) and order.get("visible") is not False:
+                out[str(r.get("base_name") or "")] = order
+        return out
 
     def set_mode(self, key: str) -> None:
         if key == self._mode:
@@ -273,9 +668,8 @@ class RelicsPage(QWidget):
     def _sync_dir_btn(self) -> None:
         """0.3.12: the ↓/↑ button exists only for the price sorts.
 
-        «По умолчанию» has its own order and «Для фарма отголосков» is always
-        cheapest-first — the button is pointless there, so it is hidden (and the
-        row becomes just «Сортировка: [...]»).
+        «УЖЕ ЕСТЬ» has its own order and «ФАРМ ОТГОЛОСКОВ» is always
+        cheapest-first — the button is pointless there, so it is hidden.
         """
         btn = getattr(self, "_dir_btn", None)
         if btn is None:
@@ -299,6 +693,43 @@ class RelicsPage(QWidget):
         self._query = (text or "").strip().casefold()
         self._rebuild()
 
+    def _reset_filters(self) -> None:
+        """Empty-state CTA: clear the query (and era/mode) and show everything again."""
+        self._query = ""
+        try:
+            self._search.blockSignals(True)
+            self._search.clear()
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            try:
+                self._search.blockSignals(False)
+            except Exception:  # noqa: BLE001
+                pass
+        if self._era != "all":
+            self._era = "all"
+            self._paint_toggles(self._era_buttons, "all")
+        if self._mode != "all":
+            self._mode = "all"
+            self._paint_toggles(self._mode_buttons, "all")
+        self._rebuild()
+
+    def _query_tokens(self) -> list[str]:
+        if not self._query:
+            return []
+        return [tok for tok in self._query.replace("ё", "е").split() if tok]
+
+    def _reward_matches_query(self, rw: dict[str, Any]) -> bool:
+        """True when the search query matches this reward's name (pair with _query)."""
+        tokens = self._query_tokens()
+        if not tokens:
+            return False
+        name = str(rw.get("ru_name") or "").casefold().replace("ё", "е")
+        return any(tok in name for tok in tokens)
+
+    def _matched_rewards(self, r: dict[str, Any]) -> list[dict[str, Any]]:
+        return [rw for rw in (r.get("rewards") or []) if self._reward_matches_query(rw)]
+
     def _matches(self, r: dict[str, Any], tokens: list[str]) -> bool:
         hay = " ".join(
             [
@@ -318,7 +749,7 @@ class RelicsPage(QWidget):
             key = str(rw.get("rarity") or "")
             groups.setdefault(key, []).append(str(rw.get("ru_name") or "—"))
         parts: list[str] = []
-        for key in ("Rare", "Uncommon", "Common"):
+        for key in _RARITY_ORDER:
             names = groups.get(key) or []
             if names:
                 parts.append(f"{RARITY_RU.get(key, key)}: {', '.join(names)}")
@@ -332,7 +763,7 @@ class RelicsPage(QWidget):
                 fn(self._size)
             elif getattr(self._controller, "config", None) is not None:
                 self._controller.config.item_view_size = self._size
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
         self._rebuild()
 
@@ -344,31 +775,80 @@ class RelicsPage(QWidget):
             self._rebuild()
 
     def _icon_px(self) -> int:
-        return int(SIZE_ICON.get(self._size, 30))
+        return int(_ICON_PX.get(self._size, 28))
 
-    # ------------------------------------------------------------------ responsive columns
+    @staticmethod
+    def _display_name(r: dict[str, Any]) -> str:
+        """«Реликвия Мезо V10» — the in-game style name; falls back to base_name."""
+        era = str(r.get("era") or "")
+        code = str(r.get("code") or "")
+        base = str(r.get("base_name") or "")
+        era_ru = ERA_RU.get(era) or era
+        if era_ru and code:
+            return f"Реликвия {era_ru} {code}"
+        return base or "—"
+
+    # ------------------------------------------------------------------ responsive
     def _viewport_width(self) -> int:
         try:
             w = int(self._scroll.viewport().width())
-        except Exception:
+        except Exception:  # noqa: BLE001
             w = 0
         if w < 50:
-            w = max(0, int(self.width()) - 64)
+            # before the first layout pass: page width minus paddings, rail and gap
+            w = max(
+                0,
+                int(self.width())
+                - 2 * int(theme.PAGE_PAD_X)
+                - int(theme.RAIL_W)
+                - 16
+                - 10,
+            )
         return w
 
+    def _is_narrow(self) -> bool:
+        """Narrow viewport (1000 px window): two-line list rows, no table head."""
+        return self._viewport_width() < _NARROW_W
+
+    def _grid_columns(self) -> int:
+        """Tile columns: medium up to 4, large up to 3; fewer on narrow windows."""
+        base = int(_GRID_COLUMNS.get(self._size, 4))
+        min_w = int(_TILE_MIN_W.get(self._size, 140))
+        gap = int(theme.GRID_GAP)
+        w = self._viewport_width()
+        if w <= 0:
+            return base
+        fit = max(1, int((w + gap) // (min_w + gap)))
+        return max(1, min(base, fit))
+
+    def _sync_placeholder(self) -> None:
+        """Short placeholder when the field is narrow (1000 px window / direction chip on)."""
+        try:
+            short = self._narrow or self._sort != "default"
+            self._search.setPlaceholderText("Поиск…" if short else "Поиск реликвии или награды…")
+        except Exception:  # noqa: BLE001
+            pass
+
     def _on_view_resize(self) -> None:
-        if not self.isVisible() or self._size == "small":
+        if not self.isVisible():
             return
-        want = columns_for(self._size, self._viewport_width())
-        if want != self._cols:
+        narrow = self._is_narrow()
+        if self._size == "small":
+            if narrow != self._narrow:
+                self._rebuild()
+            return
+        want = self._grid_columns()
+        if want != self._cols or narrow != self._narrow:
             self._rebuild()
+        else:
+            self._sync_placeholder()
 
     def resizeEvent(self, ev: Any) -> None:  # noqa: N802
         super().resizeEvent(ev)
         try:
-            if self._size != "small":
-                self._resize_timer.start()
-        except Exception:
+            # NB: also for the list — it switches between one-/two-line rows at 1000 px.
+            self._resize_timer.start()
+        except Exception:  # noqa: BLE001
             pass
 
     @staticmethod
@@ -403,7 +883,7 @@ class RelicsPage(QWidget):
             return None
         try:
             return fn(item_id)
-        except Exception:
+        except Exception:  # noqa: BLE001
             return None
 
     def _lookup_any(self, item_id: Optional[str]) -> Any:
@@ -415,7 +895,7 @@ class RelicsPage(QWidget):
             return None
         try:
             return market.cached_quote(item_id)
-        except Exception:
+        except Exception:  # noqa: BLE001
             return None
 
     def _filtered(self) -> list[dict[str, Any]]:
@@ -425,7 +905,7 @@ class RelicsPage(QWidget):
         if self._era != "all":
             rows = [r for r in rows if r.get("era") == self._era]
         if self._query:
-            tokens = [tok for tok in self._query.replace("ё", "е").split() if tok]
+            tokens = self._query_tokens()
             rows = [r for r in rows if self._matches(r, tokens)]
         return list(rows)
 
@@ -469,59 +949,470 @@ class RelicsPage(QWidget):
             rows.sort(key=lambda r: 0 if (r.get("base_name") or "").casefold() == exact else 1)
         return rows
 
-    # ------------------------------------------------------------------ render
-    def _clear_body(self) -> None:
-        while self._list_layout.count():
-            item = self._list_layout.takeAt(0)
+    # ------------------------------------------------------------------ selection / rail
+    def _on_relic_clicked(self, base: str) -> None:
+        self._select(None if self._selected == base else base)
+
+    def _select(self, key: Any) -> None:
+        """Select a relic for the right rail (dict or base_name); ``None`` clears it."""
+        if isinstance(key, dict):
+            base = str(key.get("base_name") or "")
+        else:
+            base = str(key or "")
+        if base and all((r.get("base_name") or "") != base for r in self._relics):
+            base = ""
+        old = self._selected
+        if old == (base or None):
+            return
+        self._selected = base or None
+        self._apply_selected(old, False)
+        self._apply_selected(base, True)
+        self._rebuild_rail()
+
+    def _apply_selected(self, base: Optional[str], on: bool) -> None:
+        if not base:
+            return
+        w = self._row_widgets.get(base)
+        if w is not None:
+            try:
+                w.setProperty("selected", bool(on))
+                w.style().unpolish(w)
+                w.style().polish(w)
+                w.update()
+            except Exception:  # noqa: BLE001
+                pass
+        name = self._name_labels.get(base)
+        if name is not None:
+            try:
+                kind = "tile" if name.objectName() == "tileName" else "row"
+                name.setStyleSheet(self._name_style(kind, bool(on)))
+                name.update()
+            except Exception:  # noqa: BLE001
+                pass
+
+    @staticmethod
+    def _clear_layout(layout: Any) -> None:
+        while layout.count():
+            item = layout.takeAt(0)
             w = item.widget()
             if w is not None:
                 w.deleteLater()
+            elif item.layout() is not None:
+                RelicsPage._clear_layout(item.layout())
+
+    @staticmethod
+    def _badge(text: str, tone: str, tip: str = "") -> QLabel:
+        b = QLabel(theme.caps(text))
+        b.setObjectName("badge")
+        b.setProperty("tone", tone)
+        if tip:
+            b.setToolTip(tip)
+        return b
+
+    def _make_watermark(self) -> QLabel:
+        wm = QLabel()
+        wm.setPixmap(_watermark_pixmap(108, 0.09))
+        wm.setFixedSize(108, 108)
+        wm.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        wm.setStyleSheet("background: transparent; border: none;")
+        wm.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        return wm
+
+    def _rebuild_rail(self) -> None:
+        lay = getattr(self, "_rail_layout", None)
+        if lay is None:
+            return
+        self._clear_layout(lay)
+        relic: Optional[dict[str, Any]] = None
+        if self._selected:
+            for r in self._relics:
+                if (r.get("base_name") or "") == self._selected:
+                    relic = r
+                    break
+        if relic is None:
+            self._selected = None
+            # W5: big translucent emblem + CAPS heading + one-sentence hint.
+            lay.addStretch(1)
+            lay.addWidget(self._make_watermark(), 0, Qt.AlignmentFlag.AlignHCenter)
+            lay.addSpacing(8)
+            if self._relics:
+                cap = QLabel(theme.caps(_RAIL_EMPTY_TITLE))
+                cap.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+                cap.setWordWrap(True)
+                cap.setStyleSheet(_caps_qss(theme.GOLD, 11.5, 1.0))
+                lay.addWidget(cap)
+                sub = QLabel(_RAIL_EMPTY_HINT)
+                sub.setObjectName("muted")
+                sub.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+                sub.setWordWrap(True)
+                sub.setStyleSheet(
+                    f"color: {theme.TEXT_MUTED}; font-size: 11.5px; background: transparent;"
+                )
+                lay.addWidget(sub)
+            else:
+                cap = QLabel(theme.caps("Нет данных о реликвиях"))
+                cap.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+                cap.setWordWrap(True)
+                cap.setStyleSheet(_caps_qss(theme.GOLD, 11.5, 1.0))
+                lay.addWidget(cap)
+                sub = QLabel("Загрузи инвентарь (кэш AlecaFrame) или нажми «Обновить».")
+                sub.setObjectName("muted")
+                sub.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+                sub.setWordWrap(True)
+                sub.setStyleSheet(
+                    f"color: {theme.TEXT_MUTED}; font-size: 11.5px; background: transparent;"
+                )
+                lay.addWidget(sub)
+            lay.addStretch(1)
+            return
+
+        # --- selected relic: name, meta, badges ------------------------------------
+        cap = QLabel(theme.caps("Выбранная реликвия"))
+        cap.setObjectName("sectionCap")
+        lay.addWidget(cap)
+        name = QLabel(self._display_name(relic))
+        name.setWordWrap(True)
+        name.setStyleSheet(f"color: {theme.TEXT}; font-size: 16px; font-weight: 600;")
+        lay.addWidget(name)
+
+        meta = QHBoxLayout()
+        meta.setSpacing(8)
+        era = QLabel(ERA_RU.get(str(relic.get("era") or ""), str(relic.get("era") or "")))
+        era.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-size: 12px;")
+        meta.addWidget(era)
+        owned = int(relic.get("owned") or 0)
+        own = QLabel(f"×{owned}")
+        own.setFont(theme.tabular_font(12, 600))
+        own.setStyleSheet(f"color: {theme.GOLD if owned else theme.TEXT_MUTED};")
+        own.setToolTip("Сколько копий этой реликвии у тебя в инвентаре, шт.")
+        meta.addWidget(own)
+        meta.addStretch(1)
+        lay.addLayout(meta)
+
+        tier = self._relic_tier(relic)
+        order = self._listed_order(relic)
+        badges: list[QLabel] = []
+        if tier != "Intact":
+            badges.append(
+                self._badge(
+                    _RELIC_TIER_RU.get(tier, tier),
+                    "gold",
+                    "Основное состояние улучшения среди твоих копий (по иконке реликвии)",
+                )
+            )
+        if relic.get("vaulted"):
+            badges.append(
+                self._badge(
+                    "В хранилище",
+                    "muted",
+                    "Реликвия в хранилище (Vaulted): недоступна в обычном дропе.",
+                )
+            )
+        if order is not None:
+            try:
+                lp = int(order.get("platinum") or 0)
+                lq = int(order.get("quantity") or 0)
+            except (TypeError, ValueError):
+                lp, lq = 0, 0
+            badges.append(
+                self._badge(
+                    "На WFM",
+                    "listed",
+                    f"Выставлено на Warframe.Market: продажа {lp} пл. ×{lq} шт.",
+                )
+            )
+        if badges:
+            # greedy flow: 1 row normally, a second row only when the rare «НА WFM» badge
+            # does not fit next to the tier / vault badges (rail inner width ≈ 200 px).
+            rows: list[list[QLabel]] = []
+            cur: list[QLabel] = []
+            cur_w = 0
+            for b in badges:
+                try:
+                    b.ensurePolished()
+                    bw = int(b.sizeHint().width())
+                except Exception:  # noqa: BLE001
+                    bw = 80
+                if cur and cur_w + 6 + bw > 188:
+                    rows.append(cur)
+                    cur = []
+                    cur_w = 0
+                cur.append(b)
+                cur_w += (6 if cur_w else 0) + bw
+            if cur:
+                rows.append(cur)
+            for rlist in rows:
+                brow = QHBoxLayout()
+                brow.setSpacing(6)
+                for b in rlist:
+                    brow.addWidget(b, 0, Qt.AlignmentFlag.AlignVCenter)
+                brow.addStretch(1)
+                lay.addLayout(brow)
+
+        lay.addWidget(self._hline(theme.BORDER_SOFT))
+
+        # --- rewards by rarity -------------------------------------------------------
+        matched = self._matched_rewards(relic) if self._query else []
+        rewards_head = QHBoxLayout()
+        rewards_head.setSpacing(8)
+        rewards_cap = QLabel(theme.caps("Награды"))
+        rewards_cap.setObjectName("sectionCap")
+        rewards_head.addWidget(rewards_cap)
+        rewards_head.addStretch(1)
+        if matched:
+            hit = QLabel(theme.caps(f"Совпало: {len(matched)}"))
+            hit.setStyleSheet(_caps_qss(theme.GOLD, 10, 1.1))
+            hit.setToolTip(
+                "Поиск совпал с наградами: " + " · ".join(str(rw.get("ru_name") or "—") for rw in matched)
+            )
+            rewards_head.addWidget(hit, 0, Qt.AlignmentFlag.AlignVCenter)
+        lay.addLayout(rewards_head)
+
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for rw in relic.get("rewards") or []:
+            groups.setdefault(str(rw.get("rarity") or ""), []).append(rw)
+        any_group = False
+        for rarity in _RARITY_ORDER:
+            items = groups.get(rarity) or []
+            if not items:
+                continue
+            any_group = True
+            color = _RARITY_COLOR.get(rarity, theme.TEXT_DIM)
+            head_row = QHBoxLayout()
+            head_row.setSpacing(6)
+            head_row.setContentsMargins(0, 2, 0, 0)
+            sq = QFrame()
+            sq.setFixedSize(5, 5)
+            sq.setStyleSheet(f"background: {color}; border: none;")
+            head_row.addWidget(sq, 0, Qt.AlignmentFlag.AlignVCenter)
+            rl = QLabel(theme.caps(RARITY_RU.get(rarity, rarity)))
+            rl.setObjectName("railRarity")
+            rl.setStyleSheet(
+                f"color: {color}; font-family: {theme.STACK_CAPS};"
+                " font-size: 10px; font-weight: 600; letter-spacing: 1.1px;"
+            )
+            head_row.addWidget(rl)
+            head_row.addStretch(1)
+            lay.addLayout(head_row)
+            for rw in items:
+                is_match = bool(self._query) and self._reward_matches_query(rw)
+                row = QFrame()
+                row.setObjectName("railRow")
+                row.setStyleSheet(
+                    "QFrame#railRow { background: transparent; border: none;"
+                    f" border-bottom: 1px solid {theme.BORDER_SOFT}; }}"
+                )
+                row.setMinimumHeight(28)
+                rh = QHBoxLayout(row)
+                rh.setContentsMargins(0, 3, 0, 3)
+                rh.setSpacing(8)
+                nm = QLabel(str(rw.get("ru_name") or "—"))
+                nm.setWordWrap(True)
+                # matched reward → GOLD_BRIGHT / 600 (search-by-reward highlight in the rail)
+                nm.setStyleSheet(
+                    f"color: {theme.GOLD_BRIGHT if is_match else theme.TEXT}; font-size: 12px;"
+                    + (" font-weight: 600;" if is_match else "")
+                )
+                nm.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+                if is_match:
+                    nm.setToolTip("Совпадение с поисковым запросом")
+                rh.addWidget(nm, 1)
+                price = self._reward_price(rw.get("item_id"))
+                pl = QLabel("—" if price is None else theme.price_text(price))
+                pl.setFont(theme.tabular_font(12, 600))
+                pl.setStyleSheet(f"color: {theme.GOLD if price is not None else theme.TEXT_MUTED};")
+                pl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                pl.setToolTip("Цена награды на Warframe.Market, платина")
+                rh.addWidget(pl, 0, Qt.AlignmentFlag.AlignVCenter)
+                lay.addWidget(row)
+        if not any_group:
+            empty = QLabel("Нет данных о наградах этой реликвии.")
+            empty.setObjectName("muted")
+            empty.setWordWrap(True)
+            lay.addWidget(empty)
+
+        lay.addStretch(1)
+        lay.addWidget(self._hline(theme.BORDER_SOFT))
+
+        # --- mean reward price + ghost clear ------------------------------------------
+        pm = self._price_of(relic)
+        avg = pm.get("avg")
+        srow = QHBoxLayout()
+        srow.setSpacing(6)
+        scap = QLabel(theme.caps("Средняя цена"))
+        scap.setStyleSheet(_caps_qss(theme.GOLD, 11, 1.4))
+        scap.setToolTip(
+            "Средняя цена наград реликвии по известным ценам Warframe.Market.\n"
+            "Это не ожидаемая ценность: шансы выпадения и продажа не учитываются."
+        )
+        srow.addWidget(scap, 0, Qt.AlignmentFlag.AlignBottom)
+        srow.addStretch(1)
+        if avg is not None:
+            av = QLabel(self._avg_text(avg))
+            av.setFont(theme.tabular_font(18, 600))
+            av.setStyleSheet(f"color: {theme.TEXT};")
+            srow.addWidget(av, 0, Qt.AlignmentFlag.AlignVCenter)
+            ic = self._plat_icon(14)
+            if ic is not None:
+                srow.addWidget(ic, 0, Qt.AlignmentFlag.AlignVCenter)
+        else:
+            av = QLabel("—")
+            av.setFont(theme.tabular_font(18, 600))
+            av.setStyleSheet(f"color: {theme.TEXT_MUTED};")
+            srow.addWidget(av, 0, Qt.AlignmentFlag.AlignVCenter)
+        lay.addLayout(srow)
+
+        brow = QHBoxLayout()
+        brow.setSpacing(0)
+        brow.addStretch(1)
+        btn = QPushButton(theme.caps("Снять выделение"))
+        btn.setObjectName("ghost")
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolTip("Снять выделение с реликвии")
+        btn.clicked.connect(lambda _=False: self._select(None))
+        brow.addWidget(btn)
+        brow.addStretch(1)
+        lay.addLayout(brow)
+
+    def _reward_price(self, item_id: Optional[str]) -> Optional[int]:
+        """Platinum quote for one reward (memory first, then the persisted cache)."""
+        q = self._lookup_any(item_id)
+        if q is None or getattr(q, "platinum", None) is None:
+            return None
+        try:
+            return int(q.platinum)
+        except (TypeError, ValueError):
+            return None
+
+    # ------------------------------------------------------------------ render
+    def _clear_body(self) -> None:
+        self._clear_layout(self._list_layout)
+
+    @staticmethod
+    def _avg_text(avg: Any) -> str:
+        if avg is None:
+            return "—"
+        return f"≈ {float(avg):.1f}".replace(".", ",")
+
+    @staticmethod
+    def _name_style(kind: str, selected: bool) -> str:
+        """Inline style for a row/tile name (selected → GOLD_BRIGHT, as in §5.3/§5.4)."""
+        color = theme.GOLD_BRIGHT if selected else theme.TEXT
+        size = 13 if kind == "row" else 12
+        return f"color: {color}; font-size: {size}px; font-weight: 500;"
+
+    def _update_counters(self) -> None:
+        total = len(self._relics)
+        gathered = 0
+        radiant = 0
+        for r in self._relics:
+            if int(r.get("owned") or 0) > 0:
+                gathered += 1
+            tiers = r.get("tiers") or {}
+            if isinstance(tiers, dict) and int(tiers.get("Radiant") or 0) > 0:
+                radiant += 1
+        for attr, val, tot_txt in (
+            ("_gathered", gathered, f"из {total}"),
+            # S6: «СИЯЮЩИХ» is a subset of the collected bases — denominator = gathered.
+            ("_radiant", radiant, f"из {gathered}"),
+        ):
+            lab = getattr(self, f"{attr}_value", None)
+            if lab is not None:
+                lab.setText(str(val))
+            tot = getattr(self, f"{attr}_total", None)
+            if tot is not None:
+                tot.setText(tot_txt)
+
+    def _make_empty_state(self) -> QWidget:
+        wrap = QWidget()
+        wrap.setMinimumHeight(230)
+        v = QVBoxLayout(wrap)
+        v.setContentsMargins(24, 28, 24, 24)
+        v.setSpacing(8)
+        v.addStretch(1)
+        if self._query:
+            title = f"Ничего не найдено по запросу «{self._query}»"
+            hint = "Попробуй «Axi A1», «Акси» или название награды — например, «Бёрстон»."
+            btn_text = "Сбросить поиск"
+        elif self._mode == "mine" and self._era != "all":
+            title = "В этой эре нет твоих реликвий"
+            hint = "Выбери другую эру или покажи все реликвии."
+            btn_text = "Показать все реликвии"
+        elif self._mode == "mine":
+            title = "В инвентаре пока нет реликвий"
+            hint = "Загрузи инвентарь (кэш AlecaFrame) или открой «Все реликвии»."
+            btn_text = "Показать все реликвии"
+        else:
+            title = "Здесь пусто"
+            hint = "Загрузи инвентарь (кэш AlecaFrame) или обнови данные."
+            btn_text = ""
+        t = QLabel(title)
+        t.setWordWrap(True)
+        t.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        t.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 13px; font-weight: 500;")
+        v.addWidget(t)
+        h = QLabel(hint)
+        h.setObjectName("muted")
+        h.setWordWrap(True)
+        h.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        h.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-size: 11.5px; background: transparent;")
+        v.addWidget(h)
+        if btn_text and self._relics:
+            v.addSpacing(4)
+            btn = self._ghost_button(btn_text, self._reset_filters)
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.addStretch(1)
+            row.addWidget(btn)
+            row.addStretch(1)
+            v.addLayout(row)
+        v.addStretch(1)
+        return wrap
 
     def _rebuild(self) -> None:
         self._clear_body()
         self._price_labels = []
+        self._tile_price_labels = []
         self._icon_labels = {}
+        self._row_widgets = {}
+        self._name_labels = {}
         self._sort_dirty = False
         rows = self._sorted(self._filtered())
         limit = int(SIZE_LIMIT.get(self._size, MAX_ROWS))
         shown = rows[:limit]
         self._view = shown
+        self._narrow = self._is_narrow()
+        self._sync_placeholder()
+        shown_bases = {str(r.get("base_name") or "") for r in shown}
+        if self._selected and self._selected not in shown_bases:
+            self._selected = None
+        if self._query and not self._selected and shown:
+            # search by name/reward: surface the first hit in the rail so the matching
+            # reward can be highlighted there (critique Б4).
+            self._selected = str(shown[0].get("base_name") or "") or None
         if self._size == "small":
-            header = QWidget()
-            hl = QHBoxLayout(header)
-            hl.setContentsMargins(10, 0, 10, 4)
-            hl.setSpacing(10)
-            hl.addStretch(1)
-            hl.addWidget(price_headers())
-            self._list_layout.addWidget(header)
+            self._cols = 1
+            if shown and not self._narrow:
+                self._list_layout.addWidget(self._make_table_head())
             for r in shown:
                 self._list_layout.addWidget(self._make_row(r))
         else:
+            cols = self._grid_columns()
+            self._cols = cols
             grid = QGridLayout()
             grid.setContentsMargins(0, 0, 0, 0)
-            grid.setHorizontalSpacing(10)
-            grid.setVerticalSpacing(10)
-            cols = columns_for(self._size, self._viewport_width())
-            self._cols = cols
+            grid.setHorizontalSpacing(int(theme.GRID_GAP))
+            grid.setVerticalSpacing(int(theme.GRID_GAP))
             for i, r in enumerate(shown):
-                grid.addWidget(self._make_card(r), i // cols, i % cols)
+                grid.addWidget(self._make_tile(r), i // cols, i % cols)
+            for c in range(cols):
+                grid.setColumnStretch(c, 1)
             wrapper = QWidget()
             wrapper.setObjectName("page")
             wrapper.setLayout(grid)
             self._list_layout.addWidget(wrapper)
         if not shown:
-            if self._query:
-                msg = (
-                    f"Ничего не найдено по запросу «{self._query}». "
-                    "Попробуй «Axi A1», «Акси» или название награды (например, «Бёрстон»)."
-                )
-            else:
-                msg = "Здесь пусто. Загрузи инвентарь (кэш AlecaFrame) или выбери другую эру."
-            empty = QLabel(msg)
-            empty.setObjectName("dim")
-            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty.setMinimumHeight(120)
-            self._list_layout.addWidget(empty)
+            self._list_layout.addWidget(self._make_empty_state())
         elif len(rows) > len(shown):
             if self._query:
                 more_text = (
@@ -534,7 +1425,9 @@ class RelicsPage(QWidget):
                 )
             more = QLabel(more_text)
             more.setObjectName("muted")
+            more.setWordWrap(True)
             more.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            more.setContentsMargins(0, 8, 0, 4)
             self._list_layout.addWidget(more)
         self._list_layout.addStretch(1)
         total = len(self._relics)
@@ -547,6 +1440,8 @@ class RelicsPage(QWidget):
             self._count_label.setText(f"показано {len(shown)} из {len(rows)}")
         else:
             self._count_label.setText(f"{len(rows)} шт. · всего в игре {total}")
+        self._update_counters()
+        self._rebuild_rail()
         self._last_rebuild_ts = time.monotonic()
         # Prices are only prefetched when they are actually useful on screen:
         # «Мои реликвии» (few rows) or a price-based sort.  Opening the page on
@@ -557,107 +1452,202 @@ class RelicsPage(QWidget):
         try:
             self._list_layout.activate()
             self._scroll.widget().updateGeometry()
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
+
+    # ---- list table head -----------------------------------------------------
+    def _make_table_head(self) -> QWidget:
+        head = QWidget()
+        vbox = QVBoxLayout(head)
+        vbox.setContentsMargins(0, 0, 0, 0)
+        vbox.setSpacing(0)
+        labels = QWidget()
+        labels.setFixedHeight(_LIST_HEAD_H - 1)
+        lay = QHBoxLayout(labels)
+        lay.setContentsMargins(10, 0, 10, 0)
+        lay.setSpacing(8)
+
+        def col(text: str, width: Optional[int] = None, align: Qt.AlignmentFlag = Qt.AlignmentFlag.AlignLeft) -> QLabel:
+            lab = QLabel(theme.caps(text))
+            lab.setObjectName("tblCol")
+            # W4: 11 px TEXT_DIM (7,6:1) instead of 10,5 px TEXT_MUTED — table heads readable.
+            lab.setStyleSheet(_caps_qss(theme.TEXT_DIM, 11, 1.3))
+            lab.setAlignment(align | Qt.AlignmentFlag.AlignVCenter)
+            if width is not None:
+                lab.setFixedWidth(int(width))
+            return lab
+
+        gap = QWidget()
+        gap.setFixedWidth(_LIST_ICON_W)
+        lay.addWidget(gap)
+        lay.addWidget(col("Реликвия"), 1)
+        lay.addWidget(col("Эра", _LIST_ERA_W))
+        owned_col = col(
+            "У тебя",
+            _LIST_OWNED_W,
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+        )
+        owned_col.setToolTip("Сколько копий реликвии у тебя в инвентаре, шт.")
+        lay.addWidget(owned_col)
+        prices = QWidget()
+        pl = QHBoxLayout(prices)
+        pl.setContentsMargins(0, 0, 0, 0)
+        pl.setSpacing(4)
+        for key, caption, width in _PRICE_COLS:
+            lab = col(caption, width, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+            lab.setToolTip(
+                "Максимальная цена награды этой редкости, платина"
+                if key != "avg"
+                else "Средняя цена наград реликвии по известным ценам Warframe.Market "
+                "(не ожидаемая ценность)"
+            )
+            pl.addWidget(lab)
+        lay.addWidget(prices)
+        vbox.addWidget(labels)
+        vbox.addWidget(self._hline(theme.BORDER))
+        return head
 
     # ---- small/list row -----------------------------------------------------
     def _make_row(self, r: dict[str, Any]) -> QWidget:
-        w = QFrame()
+        base = r.get("base_name") or ""
+        order = self._listed_order(r)
+        narrow = self._narrow
+        w = _ClickFrame()
         w.setObjectName("row")
-        w.setMinimumHeight(42)
-        lay = QHBoxLayout(w)
-        lay.setContentsMargins(10, 4, 10, 4)
-        lay.setSpacing(8)
+        w.setMinimumHeight(_ROW_H)
+        w.setProperty("selected", base == self._selected)
+        w.setProperty("listed", order is not None)
 
-        lay.addWidget(self._make_icon(r))
-
-        name = QLabel(r.get("base_name") or "—")
-        name.setMinimumWidth(120)
-        name.setStyleSheet(f"color: {theme.TEXT}; font-weight: 600;")
-        if self._query:
-            nv = QVBoxLayout()
-            nv.setSpacing(1)
-            nv.addWidget(name)
-            rw_lbl = QLabel(self._reward_line(r))
-            rw_lbl.setWordWrap(True)
-            rw_lbl.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11px;")
-            nv.addWidget(rw_lbl)
-            lay.addLayout(nv, 1)
-        else:
-            lay.addWidget(name)
+        icon = self._make_icon(r)
+        name = QLabel(self._display_name(r))
+        name.setObjectName("rowName")
+        name.setStyleSheet(self._name_style("row", base == self._selected))
 
         era = QLabel(ERA_RU.get(r.get("era") or "", r.get("era") or ""))
-        era.setFixedWidth(64)
-        era.setStyleSheet(f"color: {theme.TEXT_DIM};")
-        lay.addWidget(era)
-
-        if r.get("vaulted"):
-            v = QLabel("хранилище")
-            v.setObjectName("badge")
-            v.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            v.setMaximumHeight(22)
-            lay.addWidget(v)
+        era.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 12px;")
 
         owned = int(r.get("owned") or 0)
-        own = QLabel(f"×{owned}" if owned else "")
-        own.setFixedWidth(40)
+        own = QLabel(f"×{owned}")
         own.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        own.setStyleSheet(f"color: {theme.GOLD if owned else theme.TEXT_MUTED}; font-weight: 600;")
-        lay.addWidget(own)
-        if not self._query:
-            lay.addStretch(1)
+        own.setFont(theme.tabular_font(12, 600))
+        # W4: «×0» is meaningful text — TEXT_MUTED (5,2:1), not TEXT_FAINT (3,2:1).
+        own.setStyleSheet(f"color: {theme.GOLD if owned else theme.TEXT_MUTED};")
+        own.setToolTip("Сколько копий этой реликвии у тебя в инвентаре, шт.")
 
-        badges = PriceBadges()
-        base = r.get("base_name") or ""
+        badges = PriceBadges(widths=_PRICE_COMPACT if narrow else _PRICE_WIDTHS)
         self._price_labels.append((base, badges))
         badges.set_prices(self._price_of(r))
-        lay.addWidget(badges)
+        self._row_widgets[base] = w
+        self._name_labels[base] = name
+
+        if narrow:
+            # 1000 px window: two-line row — name + ×N on top, era + compact prices below.
+            outer = QVBoxLayout(w)
+            outer.setContentsMargins(10, 5, 10, 5)
+            outer.setSpacing(2)
+            top = QHBoxLayout()
+            top.setContentsMargins(0, 0, 0, 0)
+            top.setSpacing(8)
+            top.addWidget(icon, 0, Qt.AlignmentFlag.AlignVCenter)
+            top.addWidget(name, 1)
+            top.addWidget(own, 0, Qt.AlignmentFlag.AlignVCenter)
+            outer.addLayout(top)
+            bot = QHBoxLayout()
+            bot.setContentsMargins(_LIST_ICON_W + 8, 0, 0, 0)
+            bot.setSpacing(8)
+            bot.addWidget(era, 0, Qt.AlignmentFlag.AlignVCenter)
+            bot.addStretch(1)
+            bot.addWidget(badges, 0, Qt.AlignmentFlag.AlignVCenter)
+            outer.addLayout(bot)
+        else:
+            lay = QHBoxLayout(w)
+            lay.setContentsMargins(10, 6, 10, 6)
+            lay.setSpacing(8)
+            lay.addWidget(icon, 0, Qt.AlignmentFlag.AlignVCenter)
+            name.setMinimumWidth(120)
+            lay.addWidget(name, 1)
+            era.setFixedWidth(_LIST_ERA_W)
+            lay.addWidget(era)
+            own.setFixedWidth(_LIST_OWNED_W)
+            lay.addWidget(own)
+            lay.addWidget(badges, 0, Qt.AlignmentFlag.AlignVCenter)
 
         w.setToolTip(self._tooltip(r))
+        w.clicked.connect(lambda b=base: self._on_relic_clicked(b))
         return w
 
-    # ---- medium/large card ---------------------------------------------------
-    def _make_card(self, r: dict[str, Any]) -> QWidget:
-        card = QFrame()
-        card.setObjectName("card")
+    # ---- medium/large tile ---------------------------------------------------
+    def _make_tile(self, r: dict[str, Any]) -> QWidget:
+        base = r.get("base_name") or ""
         big = self._size == "large"
-        lay = QVBoxLayout(card)
-        lay.setContentsMargins(12, 10, 12, 10)
-        lay.setSpacing(8)
+        order = self._listed_order(r)
+        tile = _ClickFrame()
+        tile.setObjectName("tile")
+        tile.setProperty("selected", base == self._selected)
+        tile.setProperty("listed", order is not None)
+        # Б4: fixed height — the tile never grows (even when the search query is active).
+        tile.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        tile.setFixedHeight(int(_TILE_H.get("large" if big else "medium", 170)))
+        lay = QVBoxLayout(tile)
+        lay.setContentsMargins(10, 8, 10, 10)
+        lay.setSpacing(4)
+
+        # top: owned ×N (GOLD / muted for 0) on the left, refinement tier badge on the right
         top = QHBoxLayout()
-        top.setSpacing(10)
-        top.addWidget(self._make_icon(r))
-        texts = QVBoxLayout()
-        texts.setSpacing(2)
-        name = QLabel(r.get("base_name") or "—")
-        name.setStyleSheet(f"color: {theme.TEXT}; font-size: {16 if big else 14}px; font-weight: 700;")
-        texts.addWidget(name)
+        top.setSpacing(6)
         owned = int(r.get("owned") or 0)
-        meta_parts = [f"<span style='color:{theme.TEXT_DIM}'>{ERA_RU.get(r.get('era') or '', r.get('era') or '')}</span>"]
-        if owned:
-            meta_parts.append(f"<span style='color:{theme.GOLD}; font-weight:600'>×{owned}</span>")
-        if r.get("vaulted"):
-            meta_parts.append(f"<span style='color:{theme.TEXT_MUTED}'>хранилище</span>")
-        meta = QLabel("&nbsp;&nbsp;·&nbsp;&nbsp;".join(meta_parts))
-        meta.setTextFormat(Qt.TextFormat.RichText)
-        texts.addWidget(meta)
-        texts.addStretch(1)
-        top.addLayout(texts, 1)
+        cnt = QLabel(f"×{owned}")
+        cnt.setFont(theme.tabular_font(12, 600))
+        cnt.setStyleSheet(f"color: {theme.GOLD if owned else theme.TEXT_MUTED};")
+        cnt.setToolTip("Сколько копий этой реликвии у тебя в инвентаре, шт.")
+        top.addWidget(cnt, 0, Qt.AlignmentFlag.AlignVCenter)
+        top.addStretch(1)
+        tier = self._relic_tier(r)
+        if tier != "Intact":
+            tb = QLabel(theme.caps(_RELIC_TIER_RU.get(tier, tier)))
+            tb.setObjectName("badge")
+            tb.setProperty("tone", "gold")
+            tb.setToolTip("Основное состояние улучшения среди твоих копий")
+            top.addWidget(tb, 0, Qt.AlignmentFlag.AlignVCenter)
         lay.addLayout(top)
-        badges = PriceBadges(compact=True)
-        self._price_labels.append((r.get("base_name") or "", badges))
-        badges.set_prices(self._price_of(r))
-        row = QHBoxLayout()
-        row.addWidget(badges)
-        row.addStretch(1)
-        lay.addLayout(row)
-        if self._query:
-            rw_lbl = QLabel(self._reward_line(r))
-            rw_lbl.setWordWrap(True)
-            rw_lbl.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: {12 if big else 11}px;")
-            lay.addWidget(rw_lbl)
-        card.setToolTip(self._tooltip(r))
-        return card
+
+        lay.addWidget(self._make_icon(r), 0, Qt.AlignmentFlag.AlignHCenter)
+
+        name = QLabel(self._display_name(r))
+        name.setObjectName("tileName")
+        name.setStyleSheet(self._name_style("tile", base == self._selected))
+        name.setWordWrap(True)
+        name.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+        name.setMinimumHeight(32)
+        lay.addWidget(name)
+
+        # price under the name: mean reward price + platinum mark (composition — rail/tooltip only)
+        pm = self._price_of(r)
+        avg = pm.get("avg")
+        prow = QHBoxLayout()
+        prow.setSpacing(3)
+        prow.addStretch(1)
+        plab = QLabel(self._avg_text(avg))
+        plab.setFont(theme.tabular_font(12, 600))
+        plab.setStyleSheet(f"color: {theme.GOLD if avg is not None else theme.TEXT_MUTED};")
+        plab.setToolTip(
+            "Средняя цена наград реликвии по известным ценам Warframe.Market "
+            "(не ожидаемая ценность)"
+        )
+        prow.addWidget(plab)
+        if avg is not None:
+            ic = self._plat_icon(12)
+            if ic is not None:
+                prow.addWidget(ic)
+        prow.addStretch(1)
+        lay.addLayout(prow)
+        self._tile_price_labels.append((base, plab))
+
+        tile.setToolTip(self._tooltip(r))
+        tile.clicked.connect(lambda b=base: self._on_relic_clicked(b))
+        self._row_widgets[base] = tile
+        self._name_labels[base] = name
+        return tile
 
     # ---- 0.4.10: the icon shows the relic's ACTUAL refinement tier -----------------
     def _relic_tier(self, r: dict[str, Any]) -> str:
@@ -682,10 +1672,16 @@ class RelicsPage(QWidget):
         if not art:
             return ""
         letter = _RELIC_TIER_LETTER.get(self._relic_tier(r), "D")
+        key = (art, letter)
+        cached = _RELIC_ART_PATHS.get(key)
+        if cached is not None:
+            return cached
         try:
-            return str(assets_dir() / "ui" / "relics" / f"Relic{art}{letter}.png")
+            path = str(assets_dir() / "ui" / "relics" / f"Relic{art}{letter}.png")
         except Exception:  # noqa: BLE001
             return ""
+        _RELIC_ART_PATHS[key] = path
+        return path
 
     def _relic_pixmap(self, r: dict[str, Any]) -> Any:
         path = self._relic_icon_file(r)
@@ -706,13 +1702,13 @@ class RelicsPage(QWidget):
         return pm
 
     def _make_icon(self, r: dict[str, Any]) -> QLabel:
-        side = self._icon_px() + 4
-        icon = QLabel("◇")
+        px = self._icon_px()
+        side = px + 4
+        icon = QLabel()
         icon.setFixedSize(side, side)
         icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon.setStyleSheet(
-            f"color: {theme.TEXT_MUTED}; background: {theme.BG_PANEL}; border-radius: 8px;"
-        )
+        # 0.8.0: no rounded placeholder square, no «◇» glyph — just the relic art.
+        icon.setStyleSheet("background: transparent; border: none;")
         # 0.4.10: the WFM relic picture is always the Radiant-looking one — use the
         # bundled WFCD art for the relic's real tier instead (Intact look for unowned).
         relic_pm = self._relic_pixmap(r)
@@ -729,7 +1725,14 @@ class RelicsPage(QWidget):
         return icon
 
     def _tooltip(self, r: dict[str, Any]) -> str:
-        tips = []
+        tips: list[str] = []
+        matched = self._matched_rewards(r) if self._query else []
+        if matched:
+            tips.append(
+                "Совпадение по награде: "
+                + " · ".join(str(rw.get("ru_name") or "—") for rw in matched)
+            )
+            tips.append("")
         tiers = r.get("tiers") or {}
         if isinstance(tiers, dict) and tiers:
             try:
@@ -740,10 +1743,38 @@ class RelicsPage(QWidget):
                 pass
         for rw in r.get("rewards") or []:
             p = self._price_for_item(rw.get("item_id"))
+            mark = "→ " if (self._query and self._reward_matches_query(rw)) else ""
             tips.append(
-                f"{RARITY_RU.get(rw.get('rarity') or '', rw.get('rarity') or '')}: {rw.get('ru_name') or '—'}"
+                mark
+                + f"{RARITY_RU.get(rw.get('rarity') or '', rw.get('rarity') or '')}: {rw.get('ru_name') or '—'}"
                 + (f" — {p} пл." if p is not None else "")
             )
+        if r.get("vaulted"):
+            tips.append("")
+            tips.append("В хранилище (Vaulted) — недоступна в обычном дропе.")
+        if r.get("base_name"):
+            try:
+                pm = self._price_of(r)
+            except Exception:  # noqa: BLE001
+                pm = {}
+            parts: list[str] = []
+            for key, label in (("gold", "золото"), ("silver", "серебро"), ("bronze", "бронза")):
+                if pm.get(key) is not None:
+                    parts.append(f"{label} {int(pm[key])}")
+            if pm.get("avg") is not None:
+                parts.append(f"средняя {float(pm['avg']):.1f}".replace(".", ","))
+            if parts:
+                tips.append("")
+                tips.append("Цены (платина): " + " · ".join(parts))
+        order = self._listed_order(r)
+        if order is not None:
+            try:
+                lp = int(order.get("platinum") or 0)
+                lq = int(order.get("quantity") or 0)
+            except (TypeError, ValueError):
+                lp, lq = 0, 0
+            tips.append("")
+            tips.append(f"На Warframe.Market: продажа {lp} пл. ×{lq} шт.")
         return "\n".join(tips) if tips else ""
 
     def _price_for_item(self, item_id: Optional[str]) -> Optional[int]:
@@ -753,10 +1784,29 @@ class RelicsPage(QWidget):
         return int(q.platinum)
 
     @staticmethod
+    def _plat_icon(px: int = 12) -> Optional[QLabel]:
+        """Small platinum mark (currency icon), or None when icons are unavailable."""
+        try:
+            from .icons import currency_pixmap
+
+            pm = currency_pixmap("platinum", int(px))
+        except Exception:  # noqa: BLE001
+            pm = None
+        if pm is None or pm.isNull():
+            return None
+        lab = QLabel()
+        lab.setPixmap(pm)
+        lab.setFixedSize(int(px) + 2, int(px) + 2)
+        lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lab.setStyleSheet("background: transparent; border: none;")
+        lab.setToolTip("Платина")
+        return lab
+
+    @staticmethod
     def _paint_price_badges(badges: PriceBadges, pm: dict[str, Any]) -> None:
         try:
             badges.set_prices(pm)
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
 
     def _prefetch_prices(self, rows: list[dict[str, Any]]) -> None:
@@ -780,11 +1830,11 @@ class RelicsPage(QWidget):
         if items:
             try:
                 market.prefetch(list(items.values()))
-            except Exception:
+            except Exception:  # noqa: BLE001
                 pass
 
     def _tick(self) -> None:
-        if not self.isVisible() or not self._price_labels:
+        if not self.isVisible() or (not self._price_labels and not self._tile_price_labels):
             return
         market = self._market()
         if market is None or not hasattr(market, "peek_quote"):
@@ -808,6 +1858,16 @@ class RelicsPage(QWidget):
                 pm = self._prices.get(base)
                 if pm is not None:
                     self._paint_price_badges(badges, pm)
+            for base, label in self._tile_price_labels:
+                pm = self._prices.get(base) or {}
+                avg = pm.get("avg")
+                try:
+                    label.setText(self._avg_text(avg))
+                    label.setStyleSheet(f"color: {theme.GOLD if avg is not None else theme.TEXT_MUTED};")
+                except Exception:  # noqa: BLE001
+                    pass
+            if self._selected:
+                self._rebuild_rail()
             if self._sort != "default":
                 self._sort_dirty = True
         # Re-sorting + rebuilding rows is the expensive part (~0.5-0.9 s):
@@ -816,7 +1876,7 @@ class RelicsPage(QWidget):
         if self._sort != "default" and self._sort_dirty:
             try:
                 pending = int(market._queue.qsize())
-            except Exception:
+            except Exception:  # noqa: BLE001
                 pending = 0
             if pending == 0 or time.monotonic() - self._last_rebuild_ts >= 5.0:
                 self._sort_dirty = False
@@ -835,7 +1895,7 @@ class RelicsPage(QWidget):
                     Qt.TransformationMode.SmoothTransformation,
                 )
             )
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
 
     def _on_icon_ready(self, key: str) -> None:

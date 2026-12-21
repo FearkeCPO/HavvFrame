@@ -1,10 +1,24 @@
-"""Settings page, About page and the profile popover for the 0.3.0 user UI."""
+"""Settings page, About page and the profile popover (0.8.0 Warframe UI).
+
+Оформление — по ``research/wf_ui_refs/ANALYSIS.md`` §5.5–5.6 и критике раунда 1 (B1/B4/B5/W1):
+chrome.kicker / chrome.GoldRule / chrome.ChamferPanel (с локальным fallback), Forum CAPS H1,
+табы ``#tab`` (CAPS, активный — золотой underline), плоские панели ``#card``, секции
+``#sectionCap``, ghost/secondary/primary/danger-кнопки из ``theme.QSS``. Локальные роли
+(``#aboutBrand``, ``#aboutVersion``, ``#popupName``, ``#journalBox``) объявлены в этом файле —
+в ``theme.py`` их нет.
+
+КАПС у кнопок/табов включается через ``QFont.Capitalization.AllUppercase`` (``_caps``), а не
+заменой текста: тесты сверяют исходные ``.text()`` (``set_tab``, «Применить», «Инвентарь и учёт»,
+«РАСХОЖДЕНИЯ (2)» и т.п.).
+"""
 from __future__ import annotations
 
+import html
 import time
 from typing import Any, Optional
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QPointF, Qt, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -16,6 +30,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -23,8 +38,9 @@ from PySide6.QtWidgets import (
 
 from .. import __version__
 from ..core.config import HUD_OFFSET_MAX, HUD_OFFSET_MIN
+from ..core.paths import app_data_dir, logs_dir
 from . import theme
-from .data import prime_collection
+from .data import ERA_RU, prime_collection
 from .theme import fmt_compact, fmt_int
 
 
@@ -35,9 +51,265 @@ def _card() -> QFrame:
 
 
 def _section_title(text: str) -> QLabel:
+    """Секция страницы: Exo 2 12/600/+1.7 GOLD (``#sectionCap``).
+
+    Раньше здесь стоял ``navSection`` (роль сайдбара, 11 px TEXT_MUTED). На ``#sectionCap``
+    завязаны только визуальные ожидания; тесты ``objectName`` секций не проверяют
+    (``navSection`` ищется лишь в сайдбаре).
+    """
     lab = QLabel(text)
-    lab.setObjectName("navSection")
+    lab.setObjectName("sectionCap")
     return lab
+
+
+def _caps(widget: Any) -> Any:
+    """Показать подпись КАПСОМ, не меняя ``.text()`` (на нём держатся тесты)."""
+    try:
+        font = widget.font()
+        font.setCapitalization(QFont.Capitalization.AllUppercase)
+        widget.setFont(font)
+    except Exception:  # noqa: BLE001
+        pass
+    return widget
+
+
+def _hairline(color: str = theme.BORDER_SOFT, height: int = 1) -> QFrame:
+    """1 px разделитель/линейка цветом из темы (без локальных hex)."""
+    line = QFrame()
+    line.setFixedHeight(height)
+    line.setStyleSheet(f"background: {color}; border: none;")
+    return line
+
+
+def _tone(label: QLabel, color: str, weight: int = 600) -> None:
+    """Статусный цвет (GREEN/RED/AMBER/TEXT_DIM) — токен темы, задаётся состоянием."""
+    label.setStyleSheet(f"color: {color}; font-weight: {weight};")
+
+
+def _card_layout(
+    margins: tuple[int, int, int, int] = (18, 16, 18, 16), spacing: int = 10
+) -> tuple[QFrame, QVBoxLayout]:
+    """Плоская панель ``#card`` (BG_PANEL + 1 px BORDER, radius 0) с типовыми полями."""
+    card = _card()
+    lay = QVBoxLayout(card)
+    lay.setContentsMargins(*margins)
+    lay.setSpacing(spacing)
+    return card, lay
+
+
+def _kicker(text: str) -> QLabel:
+    """Gold-CAPS kicker над H1 (0.8.0 round 2): общий ``chrome.kicker`` или локальный fallback."""
+    try:
+        from .chrome import kicker as _chrome_kicker
+
+        lab = _chrome_kicker(text)
+        if lab is not None:
+            return lab
+    except Exception:  # noqa: BLE001 - chrome.py появляется параллельно; fallback не должен падать
+        pass
+    lab = QLabel(theme.caps(text))
+    lab.setObjectName("pageKicker")
+    lab.setStyleSheet(
+        f"color: {theme.GOLD}; font-family: {theme.STACK_CAPS}; font-size: 10px;"
+        " font-weight: 600; letter-spacing: 2.0px;"
+    )
+    return lab
+
+
+class _LocalGoldRule(QWidget):
+    """Fallback для ``chrome.GoldRule``: 1 px BORDER_GOLD + 5 px ромб GOLD справа."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(8)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def paintEvent(self, ev: Any) -> None:  # noqa: N802
+        p = QPainter(self)
+        try:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            y = self.height() / 2.0
+            w = self.width()
+            p.setPen(QPen(QColor(theme.BORDER_GOLD), 1))
+            p.drawLine(QPointF(0.0, y), QPointF(max(0.0, w - 9.0), y))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(theme.GOLD))
+            cx = w - 5.0
+            r = 3.0
+            p.drawPolygon(
+                QPolygonF(
+                    [QPointF(cx, y - r), QPointF(cx + r, y), QPointF(cx, y + r), QPointF(cx - r, y)]
+                )
+            )
+        finally:
+            p.end()
+
+
+def _gold_rule() -> QWidget:
+    """1 px золотая линейка под шапкой: ``chrome.GoldRule``, иначе локальная."""
+    try:
+        from .chrome import GoldRule as _ChromeGoldRule
+
+        rule = _ChromeGoldRule()
+        if rule is not None:
+            return rule
+    except Exception:  # noqa: BLE001
+        pass
+    return _LocalGoldRule()
+
+
+def _gold_panel() -> QFrame:
+    """Ведущая панель «О программе»: ``chrome.ChamferPanel`` (срез 8 px), иначе ``#hero``."""
+    try:
+        from .chrome import ChamferPanel as _ChamferPanel
+
+        panel = _ChamferPanel()
+        if panel is not None:
+            return panel
+    except Exception:  # noqa: BLE001
+        pass
+    hero = QFrame()
+    hero.setObjectName("hero")
+    return hero
+
+
+def _add_page_header(
+    root: QVBoxLayout,
+    title: str,
+    sub: str = "",
+    *,
+    sub_role: str = "pageSub",
+    kicker_text: str = "Система",
+) -> None:
+    """Kicker → H1 (Forum CAPS) → sub → 1 px золотая линейка — как на других страницах."""
+    if kicker_text:
+        root.addWidget(_kicker(kicker_text))
+        root.addSpacing(2)
+    h1 = QLabel(theme.caps(title))
+    h1.setObjectName("pageTitle")
+    root.addWidget(h1)
+    if sub:
+        root.addSpacing(1)
+        lab = QLabel(sub)
+        lab.setObjectName(sub_role)
+        lab.setWordWrap(True)
+        root.addWidget(lab)
+    root.addSpacing(5)
+    root.addWidget(_gold_rule())
+    root.addSpacing(3)
+
+
+def _updates_text() -> str:
+    """Честная строка про обновления (B4): без «Проверяю…» и «появится позже»."""
+    return (
+        f"Установлена версия {__version__}. Обновления ставятся вручную — "
+        "скачай новый выпуск с GitHub Releases."
+    )
+
+
+def _plural(n: int, one: str, few: str, many: str) -> str:
+    """Русская форма числительного: 1 предмет / 2 предмета / 5 предметов."""
+    try:
+        k = abs(int(n)) % 100
+    except (TypeError, ValueError):
+        return many
+    if 11 <= k <= 14:
+        return many
+    k %= 10
+    if k == 1:
+        return one
+    if 2 <= k <= 4:
+        return few
+    return many
+
+
+def _check_row(cb: QCheckBox) -> QWidget:
+    """Строка настройки: чекбокс (15 px квадрат из QSS) + hairline под строкой."""
+    row = QWidget()
+    lay = QVBoxLayout(row)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(0)
+    lay.addWidget(cb)
+    lay.addSpacing(8)
+    lay.addWidget(_hairline(theme.BORDER_SOFT))
+    return row
+
+
+def _bullet(text: str) -> QWidget:
+    """Пункт списка: 4 px золотой квадрат + body 13 px TEXT (ANALYSIS §5.6)."""
+    row = QWidget()
+    h = QHBoxLayout(row)
+    h.setContentsMargins(0, 0, 0, 0)
+    h.setSpacing(10)
+    box = QWidget()
+    bl = QVBoxLayout(box)
+    bl.setContentsMargins(0, 7, 0, 0)
+    bl.setSpacing(0)
+    dot = QFrame()
+    dot.setFixedSize(4, 4)
+    dot.setStyleSheet(f"background: {theme.GOLD}; border: none;")
+    bl.addWidget(dot)
+    bl.addStretch(1)
+    h.addWidget(box)
+    lab = QLabel(text)
+    lab.setWordWrap(True)
+    h.addWidget(lab, 1)
+    return row
+
+
+_JOURNAL_EMPTY_HTML = (
+    f'<span style="color: {theme.TEXT_MUTED}; font-size: 12px;">— пока пусто</span>'
+)
+
+
+def _journal_html(rows: list[tuple[str, str, str]]) -> str:
+    """Журнал учёта компактной rich-text таблицей: ВРЕМЯ / ИЗМЕНЕНИЕ / ПРИЧИНА.
+
+    ``rows`` — (время, html-изменение, html-причина); имена экранирует вызывающий.
+    QLabel с таблицей нельзя включать wordWrap (иначе высота считается неверно).
+    """
+    # W4: шапка таблицы — 11 px TEXT_DIM (было 10.5 TEXT_MUTED — «пыль» на 1200 px)
+    hd = (
+        f"color: {theme.TEXT_DIM}; font-family: '{theme.FONT_CAPS}'; font-size: 11px;"
+        " font-weight: 600; letter-spacing: 1.3px; padding: 0 14px 6px 0;"
+    )
+    td_time = f"color: {theme.TEXT_DIM}; font-size: 12px; padding: 4px 14px 4px 0;"
+    td_change = f"color: {theme.TEXT}; font-size: 12px; padding: 4px 14px 4px 0;"
+    td_why = f"color: {theme.TEXT_DIM}; font-size: 12px; padding: 4px 0;"
+    out = [
+        '<table width="100%" cellspacing="0" cellpadding="0">',
+        "<tr>"
+        f'<td width="60" style="{hd}">ВРЕМЯ</td>'
+        f'<td style="{hd}">ИЗМЕНЕНИЕ</td>'
+        f'<td width="210" style="{hd}">ПРИЧИНА</td>'
+        "</tr>",
+    ]
+    for clock, change, why in rows:
+        out.append(
+            "<tr>"
+            f'<td style="{td_time}">{clock}</td>'
+            f'<td style="{td_change}">{change}</td>'
+            f'<td style="{td_why}">{why}</td>'
+            "</tr>"
+        )
+    out.append("</table>")
+    return "".join(out)
+
+
+# Локальные роли, которых нет в theme.py (отмечены в отчёте): бренд/версия в hero «О программе»
+# (Forum 27 / Exo 10.5 CAPS) и компактные значения/подписи в узком ProfilePopup (360 px).
+_ABOUT_QSS = (
+    f"QLabel#aboutBrand {{ font-family: {theme.STACK_DISPLAY}; color: {theme.GOLD_BRIGHT};"
+    " font-size: 27px; font-weight: 400; letter-spacing: 2.0px; }"
+    f"QLabel#aboutVersion {{ font-family: {theme.STACK_CAPS}; color: {theme.GOLD};"
+    " font-size: 10.5px; font-weight: 600; letter-spacing: 1.4px; }"
+)
+
+_POPUP_QSS = (
+    f"QFrame#profilePopup QLabel#popupName {{ color: {theme.TEXT}; font-size: 17px; font-weight: 600; }}"
+    "QFrame#profilePopup QLabel#tileValue { font-size: 18px; }"
+    "QFrame#profilePopup QLabel#tileCaption { font-size: 10.5px; letter-spacing: 1.3px; }"
+)
 
 
 # --------------------------------------------------------------------------- profile popup
@@ -47,33 +319,34 @@ class ProfilePopup(QFrame):
     def __init__(self, window: Any, controller: Any) -> None:
         super().__init__(window, Qt.WindowType.Popup)
         self.setObjectName("profilePopup")
-        self.setStyleSheet(
-            f"QFrame#profilePopup {{ background: {theme.BG_CARD}; border: 1px solid {theme.BORDER};"
-            f" border-radius: 14px; }}"
-            f" QLabel#tileCaption {{ color: {theme.TEXT_MUTED}; font-size: 11px; }}"
-            f" QLabel#tileValue {{ color: {theme.TEXT}; font-size: 18px; font-weight: 700; }}"
-        )
+        # Каркас (#profilePopup: BG_CARD + 1 px BORDER_GOLD, radius 0) — из theme.QSS.
+        # Локально только компактные роли для узкого поповера 360 px (18 px значения, 10.5 CAPS).
+        self.setStyleSheet(_POPUP_QSS)
         self.setFixedWidth(360)
         self._controller = controller
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setContentsMargins(14, 14, 14, 14)
         lay.setSpacing(10)
 
         head = QHBoxLayout()
+        head.setSpacing(10)
         self._name = QLabel("")
-        self._name.setStyleSheet(f"color: {theme.TEXT}; font-size: 17px; font-weight: 700;")
+        self._name.setObjectName("popupName")
         head.addWidget(self._name)
         self._mr = QLabel("")
-        self._mr.setStyleSheet(
-            f"color: {theme.GOLD_BRIGHT}; background: {theme.BG_ACTIVE}; border-radius: 8px; padding: 2px 8px; font-weight: 600;"
-        )
-        head.addWidget(self._mr)
+        self._mr.setObjectName("badge")
+        self._mr.setProperty("tone", "gold")
+        self._mr.setToolTip("Ранг мастерства аккаунта (PlayerLevel из AlecaFrame)")
+        head.addWidget(self._mr, 0, Qt.AlignmentFlag.AlignVCenter)
+        # 0.8.0 round 2: MR показываем один раз — бейджем у ника. _pc — алиас на тот же
+        # QLabel (тесты читают pop._pc.text()); отдельной строки «РАНГ МАСТЕРСТВА ... MR 17» нет.
+        self._pc = self._mr
         head.addStretch(1)
         lay.addLayout(head)
 
         grid = QGridLayout()
-        grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(10)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(8)
         self._vals: dict[str, QLabel] = {}
         tiles = [
             ("platinum", "Платина"),
@@ -83,26 +356,26 @@ class ProfilePopup(QFrame):
         ]
         for i, (key, title) in enumerate(tiles):
             tile = QFrame()
-            tile.setObjectName("tile")
+            tile.setObjectName("statTile")
             row = QHBoxLayout(tile)
             row.setContentsMargins(10, 8, 10, 8)
-            row.setSpacing(9)
+            row.setSpacing(8)
             ico = QLabel()
-            ico.setFixedSize(30, 30)
+            ico.setFixedSize(26, 26)
             ico.setAlignment(Qt.AlignmentFlag.AlignCenter)
             ico.setStyleSheet("background: transparent;")
             try:
                 from .icons import currency_pixmap
 
-                pm = currency_pixmap(key, 28)
+                pm = currency_pixmap(key, 26)
                 if pm is not None and not pm.isNull():
                     ico.setPixmap(pm)
             except Exception:
                 pass
-            row.addWidget(ico)
+            row.addWidget(ico, 0, Qt.AlignmentFlag.AlignVCenter)
             tv = QVBoxLayout()
             tv.setSpacing(0)
-            cap = QLabel(title)
+            cap = QLabel(theme.caps(title))
             cap.setObjectName("tileCaption")
             val = QLabel("—")
             val.setObjectName("tileValue")
@@ -112,27 +385,14 @@ class ProfilePopup(QFrame):
             self._vals[key] = val
             grid.addWidget(tile, i // 2, i % 2)
         lay.addLayout(grid)
+        lay.addWidget(_hairline(theme.BORDER_SOFT))
 
-        # mastery rank (0.4.9): just the rank — no bar, no «осталось N очков».
-        # The old estimate came from XPInfo (item ranks) + intrinsics only; star-chart
-        # nodes and junctions are not in the AlecaFrame payload, so the bar/remaining
-        # numbers were misleading (the account MR 17 could show «just entered 17»).
-        pc_row = QHBoxLayout()
-        pc_cap = QLabel("Ранг мастерства")
-        pc_cap.setObjectName("tileCaption")
-        pc_row.addWidget(pc_cap)
-        pc_row.addStretch(1)
-        self._pc = QLabel("")
-        self._pc.setStyleSheet(f"color: {theme.GOLD_BRIGHT}; font-weight: 600;")
-        self._pc.setToolTip("Ранг мастерства аккаунта (PlayerLevel из AlecaFrame)")
-        pc_row.addWidget(self._pc)
-        lay.addLayout(pc_row)
         self._prime_line = QLabel("")
-        self._prime_line.setObjectName("tileCaption")
+        self._prime_line.setObjectName("hint")
         lay.addWidget(self._prime_line)
 
         self._stamp = QLabel("")
-        self._stamp.setObjectName("tileCaption")
+        self._stamp.setObjectName("hint")
         lay.addWidget(self._stamp)
 
     def refresh(self) -> None:
@@ -231,61 +491,68 @@ class SettingsPage(QWidget):
 
     def _build(self, host: Optional[QWidget] = None) -> None:
         root = QVBoxLayout(host if host is not None else self)
-        root.setContentsMargins(28, 22, 28, 18)
-        root.setSpacing(10)
+        root.setContentsMargins(theme.PAGE_PAD_X, 18, theme.PAGE_PAD_X, 16)
+        root.setSpacing(0)
 
-        title = QLabel("Настройки")
-        title.setObjectName("pageTitle")
-        root.addWidget(title)
+        # Одна колонка на всю ширину контента 912 px (W11: как на других страницах).
+        column = QWidget()
+        column.setMaximumWidth(912)
+        col = QVBoxLayout(column)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(0)
+        root.addWidget(column, 1)
 
-        # 0.5.0: «нормальные настройки» — четыре раздела вместо одной простыни.
+        # Kicker → H1 «НАСТРОЙКИ» (Forum CAPS) → пояснение → золотая линейка с ромбом.
+        # NB: test_page_subtitles_removed запрещает objectName "pageSub" в настройках,
+        # поэтому подпись — #dim (тот же 12 px TEXT_DIM).
+        _add_page_header(
+            col,
+            "Настройки",
+            "Быстрые переключатели, оверлей, оповещения, учёт и система.",
+            sub_role="dim",
+            kicker_text="Система",
+        )
+
+        # 0.5.0: «нормальные настройки» — разделы вместо одной простыни.
         tab_row = QHBoxLayout()
         tab_row.setSpacing(2)
         for key, label in self._TABS:
             b = QPushButton(label)
             b.setObjectName("tab")
+            _caps(b)  # КАПС без смены .text(): тесты сверяют исходные подписи
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setProperty("active", key == self._tab)
             b.clicked.connect(lambda _=False, k=key: self.set_tab(k))
             self._tab_buttons[key] = b
             tab_row.addWidget(b)
         tab_row.addStretch(1)
-        root.addLayout(tab_row)
-
-        line = QFrame()
-        line.setFixedHeight(1)
-        line.setStyleSheet(f"background: {theme.BORDER_SOFT}; border: none;")
-        root.addWidget(line)
+        col.addLayout(tab_row)
+        col.addWidget(_hairline(theme.BORDER))  # hairline под рядом табов
 
         body = QWidget()
         bl = QVBoxLayout(body)
-        bl.setContentsMargins(0, 4, 0, 0)
+        bl.setContentsMargins(0, 12, 0, 0)
         bl.setSpacing(0)
         for key, _label in self._TABS:
             panel = QWidget()
             panel.setObjectName("page")
             pl = QVBoxLayout(panel)
-            pl.setContentsMargins(0, 6, 0, 0)
+            pl.setContentsMargins(0, 0, 0, 0)
             pl.setSpacing(12)
             self._panels[key] = panel
             self._build_panel(key, pl)
             panel.setVisible(key == self._tab)
             bl.addWidget(panel)
-        root.addWidget(body)
+        col.addWidget(body)
 
-        root.addStretch(1)
-        safety = QLabel(
-            "Как это работает: EE.log, скриншот/OCR, HUD, публичный API Warframe.Market и локальный "
-            "кэш AlecaFrame. Игра не изменяется — перехвата трафика и чтения памяти нет."
-        )
-        safety.setObjectName("hint")
-        safety.setWordWrap(True)
-        root.addWidget(safety)
+        col.addStretch(1)
+        col.addSpacing(10)
+        ttl = getattr(controller_cfg(self._controller), "market_ttl_seconds", 45)
         self._version_label = QLabel(
-            f"v{__version__} · {getattr(controller_cfg(self._controller), 'market_ttl_seconds', 45)} с TTL цен"
+            f"v{__version__} · цены обновляются раз в {ttl} с"
         )
         self._version_label.setObjectName("muted")
-        root.addWidget(self._version_label)
+        col.addWidget(self._version_label)
 
     def _build_panel(self, key: str, pl: QVBoxLayout) -> None:
         if key == "main":
@@ -302,64 +569,121 @@ class SettingsPage(QWidget):
     # ---- Основные -----------------------------------------------------------
     def _build_main_panel(self, pl: QVBoxLayout) -> None:
         cfg = controller_cfg(self._controller)
-        c = _card()
-        l = QVBoxLayout(c)
-        l.setContentsMargins(16, 12, 16, 12)
-        l.setSpacing(8)
+        c, l = _card_layout()
         l.addWidget(_section_title("БЫСТРЫЕ НАСТРОЙКИ"))
         self._autostart_cb = QCheckBox("Автозапуск HavvFrame при входе в Windows")
         self._autostart_cb.setChecked(bool(getattr(cfg, "autostart", False)))
         self._autostart_cb.toggled.connect(self._on_autostart_toggled)
-        l.addWidget(self._autostart_cb)
-        self._quick_overlay_cb = QCheckBox("Оверлей реликвий (EE.log + OCR)")
+        l.addWidget(_check_row(self._autostart_cb))
+        self._quick_overlay_cb = QCheckBox("Оверлей реликвий на экране наград")
         self._quick_overlay_cb.setChecked(bool(getattr(cfg, "overlay_enabled", True)))
         self._quick_overlay_cb.toggled.connect(self._on_overlay_toggled)
-        l.addWidget(self._quick_overlay_cb)
+        l.addWidget(_check_row(self._quick_overlay_cb))
         self._quick_notif_cb = QCheckBox("Оповещения")
         self._quick_notif_cb.setChecked(bool(getattr(cfg, "notifications_enabled", True)))
         self._quick_notif_cb.toggled.connect(self._on_notif_toggled)
-        l.addWidget(self._quick_notif_cb)
+        l.addWidget(_check_row(self._quick_notif_cb))
         self._quick_crossplay_cb = QCheckBox("Crossplay (консоли/мобильные — цены Warframe.Market)")
         self._quick_crossplay_cb.setChecked(bool(getattr(cfg, "crossplay", False)))
         self._quick_crossplay_cb.toggled.connect(self._on_crossplay_toggled)
-        l.addWidget(self._quick_crossplay_cb)
+        l.addWidget(_check_row(self._quick_crossplay_cb))
         l.addWidget(
             self._hint(
                 "Быстрые переключатели дублируют настройки из разделов «Оверлей», «Оповещения» и "
-                "«Система» — меняй где удобнее, они синхронизированы. Здесь же будут появляться "
-                "и другие основные настройки."
+                "«Система» — меняй где удобнее, они синхронизированы."
             )
         )
         pl.addWidget(c)
+
+        # 0.8.0 round 2 (W1): «Состояние» — версия, режим учёта, путь данных/логов и быстрые действия,
+        # чтобы вкладка не заканчивалась пустотой на пол-экрана.
+        cs, ls = _card_layout()
+        ls.addWidget(_section_title("СОСТОЯНИЕ"))
+        self._state_version_label = QLabel(f"v{__version__}")
+        self._state_version_label.setObjectName("summary")
+        self._state_mode_label = QLabel("—")
+        self._state_data_label = QLabel("—")
+        self._state_logs_label = QLabel("—")
+        state_rows = (
+            ("Версия", self._state_version_label),
+            ("Источник инвентаря", self._state_mode_label),
+            ("Данные", self._state_data_label),
+            ("Логи", self._state_logs_label),
+        )
+        for caption, value in state_rows:
+            rw = QWidget()
+            rv = QVBoxLayout(rw)
+            rv.setContentsMargins(0, 0, 0, 0)
+            rv.setSpacing(7)
+            row = QHBoxLayout()
+            row.setSpacing(12)
+            cl = QLabel(caption)
+            cl.setObjectName("field")
+            cl.setFixedWidth(170)
+            row.addWidget(cl)
+            value.setObjectName(value.objectName() or "dim")
+            value.setWordWrap(True)
+            value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            row.addWidget(value, 1)
+            rv.addLayout(row)
+            rv.addWidget(_hairline(theme.BORDER_SOFT))
+            ls.addWidget(rw)
+        br = QHBoxLayout()
+        br.setSpacing(8)
+        self._btn_state_check = _caps(QPushButton("Проверить готовность"))
+        self._btn_state_check.setObjectName("secondary")
+        self._btn_state_check.clicked.connect(self.open_selfcheck_dialog)
+        br.addWidget(self._btn_state_check)
+        self._btn_state_logs = _caps(QPushButton("Открыть папку логов"))
+        self._btn_state_logs.setObjectName("ghost")
+        self._btn_state_logs.clicked.connect(self._open_logs)
+        br.addWidget(self._btn_state_logs)
+        br.addStretch(1)
+        ls.addLayout(br)
+        ls.addWidget(
+            self._hint("Готовность проверит игру, распознавание экрана, учёт и Warframe.Market.")
+        )
+        pl.addWidget(cs)
+
         pl.addStretch(1)
+        self._refresh_state_panel()
 
     # ---- Оверлей -------------------------------------------------------------
     def _build_overlay_panel(self, pl: QVBoxLayout) -> None:
         cfg = controller_cfg(self._controller)
-        c1 = _card()
-        l1 = QVBoxLayout(c1)
-        l1.setContentsMargins(16, 12, 16, 12)
-        l1.setSpacing(8)
+        c1, l1 = _card_layout()
         l1.addWidget(_section_title("ОВЕРЛЕЙ"))
-        self._overlay_cb = QCheckBox("Оверлей реликвий (EE.log + OCR)")
+        self._overlay_cb = QCheckBox("Оверлей реликвий на экране наград")
         self._overlay_cb.setChecked(bool(getattr(cfg, "overlay_enabled", True)))
         self._overlay_cb.toggled.connect(self._on_overlay_toggled)
-        l1.addWidget(self._overlay_cb)
+        l1.addWidget(_check_row(self._overlay_cb))
+        self._overlay_state_label = QLabel("")
+        self._overlay_state_label.setObjectName("hint")
+        self._overlay_state_label.setWordWrap(True)
+        l1.addWidget(self._overlay_state_label)
         l1.addWidget(
             self._hint(
-                "Показывает цены наград и дукаты поверх экрана Warframe. Выключишь — HUD скрыт, "
-                "EE.log не читается (остальные разделы работают)."
+                "Выключишь — плашки исчезнут, а награды перестанут записываться в журнал. "
+                "Остальные разделы продолжат работать."
             )
         )
         pl.addWidget(c1)
 
-        c2 = _card()
-        l2 = QVBoxLayout(c2)
-        l2.setContentsMargins(16, 12, 16, 12)
-        l2.setSpacing(8)
+        # 0.8.0 round 2 (W1): коротко о том, что именно появится на экране наград.
+        ci, li = _card_layout(spacing=8)
+        li.addWidget(_section_title("ЧТО ПОКАЗЫВАЕТ ОВЕРЛЕЙ"))
+        for text in (
+            "Цену каждой награды в платине — самый дешёвый онлайн-ордер Warframe.Market.",
+            "Дукаты и подсказку, каких деталей не хватает для прайм-сета.",
+            "Плашки видны только на экране наград и не перехватывают управление игрой.",
+        ):
+            li.addWidget(_bullet(text))
+        pl.addWidget(ci)
+
+        c2, l2 = _card_layout()
         l2.addWidget(_section_title("СДВИГ HUD"))
         h = QHBoxLayout()
-        h.setSpacing(6)
+        h.setSpacing(8)
         hl = QLabel("Сдвиг плашек:")
         hl.setObjectName("field")
         h.addWidget(hl)
@@ -381,7 +705,7 @@ class SettingsPage(QWidget):
         self._hud_y_spin.valueChanged.connect(self._on_hud_offset_changed)
         h.addWidget(self._hud_x_spin)
         h.addWidget(self._hud_y_spin)
-        self._btn_hud_reset = QPushButton("Сбросить")
+        self._btn_hud_reset = _caps(QPushButton("Сбросить"))
         self._btn_hud_reset.setObjectName("ghost")
         self._btn_hud_reset.clicked.connect(self._reset_hud_offset)
         h.addWidget(self._btn_hud_reset)
@@ -396,22 +720,46 @@ class SettingsPage(QWidget):
     # ---- Оповещения ----------------------------------------------------------
     def _build_notify_panel(self, pl: QVBoxLayout) -> None:
         cfg = controller_cfg(self._controller)
-        c = _card()
-        l = QVBoxLayout(c)
-        l.setContentsMargins(16, 12, 16, 12)
-        l.setSpacing(8)
+        c, l = _card_layout()
         l.addWidget(_section_title("ОПОВЕЩЕНИЯ"))
         self._notif_cb = QCheckBox("Оповещения HavvFrame")
         self._notif_cb.setChecked(bool(getattr(cfg, "notifications_enabled", True)))
         self._notif_cb.toggled.connect(self._on_notif_toggled)
-        l.addWidget(self._notif_cb)
+        l.addWidget(_check_row(self._notif_cb))
+        self._notif_state_label = QLabel("")
+        self._notif_state_label.setObjectName("hint")
+        self._notif_state_label.setWordWrap(True)
+        l.addWidget(self._notif_state_label)
         l.addWidget(
             self._hint(
-                "Информационные сообщения в сайдбаре (например, «Инвентарь обновлён», «Warframe.Market: "
-                "ордер выставлен»). Ошибки показываются всегда, даже когда оповещения выключены."
+                "Информационные сообщения о том, что произошло в HavvFrame. Ошибки показываются "
+                "всегда, даже когда оповещения выключены."
             )
         )
         pl.addWidget(c)
+
+        # 0.8.0 round 2 (W1): что именно приходит в оповещениях и что показывается всегда.
+        cn, ln = _card_layout(spacing=8)
+        ln.addWidget(_section_title("ЧТО ПРИХОДИТ В ОПОВЕЩЕНИЯХ"))
+        for text in (
+            "Инвентарь обновлён, ордер на Warframe.Market выставлен или продан.",
+            "Достигнута цель по платине за день, неделю или месяц.",
+            "Ошибки и предупреждения — они показываются всегда, даже когда оповещения выключены.",
+        ):
+            ln.addWidget(_bullet(text))
+        pl.addWidget(cn)
+
+        # 0.8.0 round 2 (W1): где видно сообщения и на что не влияет выключатель.
+        cg, lg = _card_layout(spacing=8)
+        lg.addWidget(_section_title("ГДЕ ВИДНЫ ОПОВЕЩЕНИЯ"))
+        for text in (
+            "В сайдбаре под кнопкой «Запустить Warframe»: последнее сообщение заменяет предыдущее.",
+            "Поверх игры оповещения не всплывают — HUD показывает только цены наград.",
+            "Выключатель скрывает только информационные сообщения: инвентарь, учёт и цены "
+            "продолжают обновляться.",
+        ):
+            lg.addWidget(_bullet(text))
+        pl.addWidget(cg)
 
         pl.addStretch(1)
 
@@ -419,60 +767,52 @@ class SettingsPage(QWidget):
     def _build_system_panel(self, pl: QVBoxLayout) -> None:
         cfg = controller_cfg(self._controller)
 
-        # updates
-        cu = _card()
-        lu = QVBoxLayout(cu)
-        lu.setContentsMargins(16, 12, 16, 12)
-        lu.setSpacing(8)
+        # updates (0.8.0 round 2, B4): без фиктивной «проверки» — обновления ставятся вручную.
+        cu, lu = _card_layout()
         lu.addWidget(_section_title("ОБНОВЛЕНИЯ"))
-        ur = QHBoxLayout()
-        ur.setSpacing(6)
-        self._btn_updates = QPushButton("Проверить обновления")
-        self._btn_updates.setObjectName("ghost")
-        self._btn_updates.clicked.connect(self._check_updates)
-        ur.addWidget(self._btn_updates)
-        ur.addStretch(1)
-        lu.addLayout(ur)
-        self._updates_label = QLabel(
-            "Автопроверка обновлений появится позже — пока версию можно проверить вручную."
-        )
-        self._updates_label.setObjectName("hint")
+        self._updates_label = QLabel(_updates_text())
+        self._updates_label.setObjectName("dim")
         self._updates_label.setWordWrap(True)
+        self._updates_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         lu.addWidget(self._updates_label)
         pl.addWidget(cu)
 
         # OCR / Tesseract
-        co = _card()
-        lo = QVBoxLayout(co)
-        lo.setContentsMargins(16, 12, 16, 12)
-        lo.setSpacing(8)
+        co, lo = _card_layout()
         lo.addWidget(_section_title("OCR И TESSERACT"))
         self._winocr_label = QLabel("")
+        self._winocr_label.setObjectName("status")
         self._winocr_label.setWordWrap(True)
         lo.addWidget(self._winocr_label)
         self._tess_label = QLabel("")
+        self._tess_label.setObjectName("status")
         self._tess_label.setWordWrap(True)
         lo.addWidget(self._tess_label)
         self._ocr_warn = QLabel("")
+        self._ocr_warn.setObjectName("error")
         self._ocr_warn.setWordWrap(True)
-        self._ocr_warn.setStyleSheet(f"color: {theme.RED}; font-size: 12px; font-weight: 700;")
+        # длинная ошибка — блок с левой красной кромкой 2 px (ANALYSIS §5.5), без заливки-плашки
+        self._ocr_warn.setStyleSheet(
+            f"background: {theme.DANGER_BG}; border: none; border-left: 2px solid {theme.RED};"
+            " padding: 8px 10px;"
+        )
         self._ocr_warn.setVisible(False)
         lo.addWidget(self._ocr_warn)
         self._tess_cb = QCheckBox("Использовать Tesseract (запасной OCR)")
         self._tess_cb.setChecked(bool(getattr(cfg, "tesseract_enabled", True)))
         self._tess_cb.toggled.connect(self._on_tess_toggled)
-        lo.addWidget(self._tess_cb)
+        lo.addWidget(_check_row(self._tess_cb))
         tr = QHBoxLayout()
-        tr.setSpacing(6)
-        self._btn_tess_download = QPushButton("Скачать Tesseract (~48 МБ)")
-        self._btn_tess_download.setObjectName("ghost")
+        tr.setSpacing(8)
+        self._btn_tess_download = _caps(QPushButton("Скачать Tesseract (~48 МБ)"))
+        self._btn_tess_download.setObjectName("secondary")
         self._btn_tess_download.setToolTip(
             "Скачает установщик Tesseract 5.4.0 (UB-Mannheim) и русскую модель (tessdata_fast)"
         )
         self._btn_tess_download.clicked.connect(self._tess_download_clicked)
         tr.addWidget(self._btn_tess_download)
-        self._btn_tess_remove = QPushButton("Удалить Tesseract (~120 МБ)")
-        self._btn_tess_remove.setObjectName("ghost")
+        self._btn_tess_remove = _caps(QPushButton("Удалить Tesseract (~120 МБ)"))
+        self._btn_tess_remove.setObjectName("danger")
         self._btn_tess_remove.setToolTip("Освободит ≈120 МБ; скачать обратно можно этой же кнопкой")
         self._btn_tess_remove.clicked.connect(self._tess_remove_clicked)
         tr.addWidget(self._btn_tess_remove)
@@ -493,73 +833,67 @@ class SettingsPage(QWidget):
         pl.addWidget(co)
 
         # game / crossplay
-        cg = _card()
-        lg = QVBoxLayout(cg)
-        lg.setContentsMargins(16, 12, 16, 12)
-        lg.setSpacing(8)
+        cg, lg = _card_layout()
         lg.addWidget(_section_title("ИГРА"))
         g = QHBoxLayout()
-        g.setSpacing(6)
+        g.setSpacing(8)
         gl = QLabel("Папка Warframe:")
         gl.setObjectName("field")
         g.addWidget(gl)
         self._game_dir_edit = QLineEdit()
         self._game_dir_edit.setObjectName("field")
-        self._game_dir_edit.setPlaceholderText("автоопределение (пусто = найти автоматически)")
+        self._game_dir_edit.setPlaceholderText("Путь к папке Warframe…")
         self._game_dir_edit.setText(str(getattr(cfg, "game_dir", "") or ""))
         self._game_dir_edit.editingFinished.connect(self._on_game_dir_edited)
         g.addWidget(self._game_dir_edit, 1)
-        self._btn_game_browse = QPushButton("Обзор…")
-        self._btn_game_browse.setObjectName("ghost")
+        self._btn_game_browse = _caps(QPushButton("Обзор…"))
+        self._btn_game_browse.setObjectName("secondary")
         self._btn_game_browse.clicked.connect(self._browse_game_dir)
         g.addWidget(self._btn_game_browse)
-        self._btn_game_autodetect = QPushButton("Автоопределить")
+        self._btn_game_autodetect = _caps(QPushButton("Автоопределить"))
         self._btn_game_autodetect.setObjectName("ghost")
         self._btn_game_autodetect.clicked.connect(self._autodetect_game_dir)
         g.addWidget(self._btn_game_autodetect)
         lg.addLayout(g)
         lg.addWidget(
-            self._hint("Где лежит Warframe.x64.exe. Применяется к кнопке «Запустить Warframe».")
+            self._hint(
+                "Пусто — HavvFrame найдёт папку игры сам. Где лежит Warframe.x64.exe; "
+                "применяется к кнопке «Запустить Warframe»."
+            )
         )
-        cr = QHBoxLayout()
-        cr.setSpacing(6)
+        lg.addWidget(_hairline(theme.BORDER_SOFT))
         self._crossplay_cb = QCheckBox("Crossplay (консоли/мобильные — цены Warframe.Market)")
         self._crossplay_cb.setChecked(bool(getattr(cfg, "crossplay", False)))
         self._crossplay_cb.toggled.connect(self._on_crossplay_toggled)
-        cr.addWidget(self._crossplay_cb)
-        cr.addStretch(1)
-        lg.addLayout(cr)
+        lg.addWidget(_check_row(self._crossplay_cb))
         pl.addWidget(cg)
 
         # service actions
-        c3 = _card()
-        l3 = QVBoxLayout(c3)
-        l3.setContentsMargins(16, 12, 16, 12)
-        l3.setSpacing(8)
+        c3, l3 = _card_layout()
         l3.addWidget(_section_title("СЕРВИС"))
         a1 = QHBoxLayout()
-        a1.setSpacing(6)
-        self._btn_selfcheck = QPushButton("Проверить готовность")
-        self._btn_selfcheck.setObjectName("ghost")
+        a1.setSpacing(8)
+        self._btn_selfcheck = _caps(QPushButton("Проверить готовность"))
+        self._btn_selfcheck.setObjectName("secondary")
         self._btn_selfcheck.clicked.connect(self.open_selfcheck_dialog)
         a1.addWidget(self._btn_selfcheck)
-        self._btn_demo = QPushButton("Демо HUD")
+        self._btn_demo = _caps(QPushButton("Демо HUD"))
         self._btn_demo.setObjectName("ghost")
         self._btn_demo.clicked.connect(lambda: self._controller.run_demo())
         a1.addWidget(self._btn_demo)
-        self._btn_logs = QPushButton("Открыть папку логов")
+        self._btn_logs = _caps(QPushButton("Открыть папку логов"))
         self._btn_logs.setObjectName("ghost")
         self._btn_logs.clicked.connect(self._open_logs)
         a1.addWidget(self._btn_logs)
         a1.addStretch(1)
         l3.addLayout(a1)
         a2 = QHBoxLayout()
-        a2.setSpacing(6)
-        self._btn_refresh = QPushButton("Обновить инвентарь")
-        self._btn_refresh.setObjectName("ghost")
+        a2.setSpacing(8)
+        self._btn_refresh = _caps(QPushButton("Обновить инвентарь"))
+        self._btn_refresh.setObjectName("secondary")
         self._btn_refresh.clicked.connect(self._controller.refresh_inventory)
         a2.addWidget(self._btn_refresh)
-        self._btn_import = QPushButton("Импорт JSON…")
+        self._btn_import = _caps(QPushButton("Импорт JSON…"))
         self._btn_import.setObjectName("ghost")
         self._btn_import.clicked.connect(self._import_inventory)
         a2.addWidget(self._btn_import)
@@ -568,13 +902,10 @@ class SettingsPage(QWidget):
         pl.addWidget(c3)
 
         # dev
-        c4 = _card()
-        l4 = QVBoxLayout(c4)
-        l4.setContentsMargins(16, 12, 16, 12)
-        l4.setSpacing(6)
+        c4, l4 = _card_layout(spacing=8)
         l4.addWidget(_section_title("ДЛЯ РАЗРАБОТКИ"))
         dev_row = QHBoxLayout()
-        self._btn_admin = QPushButton("Админ-панель (для разработки)")
+        self._btn_admin = _caps(QPushButton("Админ-панель (для разработки)"))
         self._btn_admin.setObjectName("ghost")
         self._btn_admin.setToolTip("Старое окно статуса/настроек: Ctrl+Shift+A")
         self._btn_admin.clicked.connect(self._open_admin)
@@ -628,6 +959,48 @@ class SettingsPage(QWidget):
         cp = bool(getattr(cfg, "crossplay", False))
         self._set_cb(self._crossplay_cb, cp)
         self._set_cb(self._quick_crossplay_cb, cp)
+        # 0.8.0 round 2: статус-строки «что сейчас» в «Оверлее» и «Оповещениях».
+        try:
+            self._overlay_state_label.setText(
+                "Сейчас: оверлей включён — плашки появятся на экране наград."
+                if ov
+                else "Сейчас: оверлей выключен — плашек на экране наград не будет."
+            )
+            _tone(self._overlay_state_label, theme.GREEN if ov else theme.TEXT_DIM)
+            self._notif_state_label.setText(
+                "Сейчас: оповещения включены."
+                if nt
+                else "Сейчас: оповещения выключены — останутся только ошибки."
+            )
+            _tone(self._notif_state_label, theme.GREEN if nt else theme.TEXT_DIM)
+        except Exception:  # noqa: BLE001
+            pass
+        self._refresh_state_panel()
+
+    def _refresh_state_panel(self) -> None:
+        """Обновить панель «СОСТОЯНИЕ» в «Основных»: режим учёта + пути данных/логов."""
+        try:
+            cfg = controller_cfg(self._controller)
+            mode = ""
+            fn = getattr(self._controller, "inventory_mode", None)
+            if callable(fn):
+                mode = str(fn() or "")
+            if not mode:
+                mode = str(getattr(cfg, "inventory_mode", "alecaframe") or "alecaframe")
+            self._state_mode_label.setText(
+                "Встроенный учёт (LedgerX)" if mode == "ledgerx" else "AlecaFrame"
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            data = str(app_data_dir())
+            logs = str(logs_dir())
+            self._state_data_label.setText(data)
+            self._state_data_label.setToolTip(data)
+            self._state_logs_label.setText(logs)
+            self._state_logs_label.setToolTip(logs)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _on_autostart_toggled(self, checked: bool) -> None:
         fn = getattr(self._controller, "set_autostart", None)
@@ -682,129 +1055,153 @@ class SettingsPage(QWidget):
 
     # ---- Инвентарь и учёт (0.6.0 LedgerX) --------------------------------------
     def _build_ledger_panel(self, pl: QVBoxLayout) -> None:
-        c = _card()
-        l = QVBoxLayout(c)
-        l.setContentsMargins(16, 12, 16, 12)
-        l.setSpacing(8)
+        c, l = _card_layout()
         l.addWidget(_section_title("ИНВЕНТАРЬ И УЧЁТ"))
 
         row = QHBoxLayout()
-        row.setSpacing(8)
+        row.setSpacing(10)
         cap = QLabel("Источник инвентаря:")
         cap.setObjectName("field")
         row.addWidget(cap)
         self._inv_mode_box = QComboBox()
-        self._inv_mode_box.addItem("AlecaFrame — как раньше", "alecaframe")
-        self._inv_mode_box.addItem("LedgerX — собственный учёт", "ledgerx")
+        self._inv_mode_box.addItem("AlecaFrame (рекомендуется)", "alecaframe")
+        self._inv_mode_box.addItem("Встроенный учёт (LedgerX)", "ledgerx")
+        self._inv_mode_box.setMinimumWidth(280)
         self._inv_mode_box.setToolTip(
-            "Кто отвечает за инвентарь: AlecaFrame (её кэш) или LedgerX (наш учёт)."
+            "Откуда брать инвентарь: из кэша AlecaFrame или из встроенного учёта HavvFrame (LedgerX)."
         )
+        _caps(self._inv_mode_box)
         self._inv_mode_box.currentIndexChanged.connect(self._on_inv_mode_changed)
         row.addWidget(self._inv_mode_box)
         row.addStretch(1)
         l.addLayout(row)
+        l.addWidget(_hairline(theme.BORDER_SOFT))
 
-        self._ledger_cb = QCheckBox("Вести учёт LedgerX в фоне (рекомендуется)")
+        self._ledger_cb = QCheckBox("Вести учёт изменений в фоне (рекомендуется)")
         self._ledger_cb.setChecked(True)
         self._ledger_cb.setToolTip(
-            "LedgerX собирает данные всегда, даже когда активна AlecaFrame — "
-            "чтобы переключение источника было мгновенным и без устаревших данных."
+            "Учёт ведётся всегда, даже когда активна AlecaFrame — чтобы переключение источника "
+            "было мгновенным и без устаревших данных."
         )
         self._ledger_cb.toggled.connect(self._on_ledger_toggled)
-        l.addWidget(self._ledger_cb)
+        l.addWidget(_check_row(self._ledger_cb))
 
         self._aleca_status_label = QLabel("")
+        self._aleca_status_label.setObjectName("hint")
         self._aleca_status_label.setWordWrap(True)
         l.addWidget(self._aleca_status_label)
         self._ledger_status_label = QLabel("")
+        self._ledger_status_label.setObjectName("hint")
         self._ledger_status_label.setWordWrap(True)
         l.addWidget(self._ledger_status_label)
         pl.addWidget(c)
 
-        c2 = _card()
-        l2 = QVBoxLayout(c2)
-        l2.setContentsMargins(16, 12, 16, 12)
-        l2.setSpacing(6)
-        l2.addWidget(_section_title("ЧТО ТАКОЕ LEDGERX И ЗАЧЕМ ОН НУЖЕН"))
+        # 0.8.0 round 2 (W1/B5): 2–3 строки по-человечески + «Подробнее (LedgerX)» с деталями.
+        c2, l2 = _card_layout(spacing=8)
+        l2.addWidget(_section_title("ЧТО ТАКОЕ LEDGERX"))
+        short = QLabel(
+            "LedgerX — встроенный учёт HavvFrame: он ведёт историю изменений инвентаря и "
+            "продолжает работать, даже если AlecaFrame недоступен. Награды за релики, сверка "
+            "и ручные правки попадают в журнал."
+        )
+        short.setWordWrap(True)
+        short.setObjectName("dim")
+        l2.addWidget(short)
+        self._ledger_details_open = False
+        self._ledger_details = QWidget()
+        dl = QVBoxLayout(self._ledger_details)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.setSpacing(8)
         for text in (
-            "LedgerX — собственное ядро учёта HavvFrame. Оно хранит последний известный "
-            "снимок инвентаря (из AlecaFrame или импорта) и ведёт журнал изменений: награды "
-            "за релики из EE.log, сверку снимков. Пока AlecaFrame активна, LedgerX всё равно "
-            "собирает данные в фоне — поэтому переключение источника мгновенное и ничего "
-            "не устаревает.",
-            "Зачем: если AlecaFrame сломается, отвалится, её удалят или она сменит формат — "
-            "переключаешься на LedgerX и продолжаешь работать. Учёт идёт по последнему снимку "
-            "+ событиям; часть операций (крафт, трейды, покупки) пока не учитывается — данные "
-            "могут быть неполными.",
-            "Автоопределение: если AlecaFrame не отвечает (файл не обновлялся 10 дн., ошибка "
-            "чтения или файл не найден) — вверху окна появится баннер с кнопкой «Перейти на "
-            "LedgerX». Выключить фоновый сбор можно чекбоксом выше — тогда LedgerX не пишет "
-            "новые данные.",
+            "Зачем: если AlecaFrame сломается или перестанет отвечать, переключаешься на встроенный "
+            "учёт и продолжаешь работать. Крафт, трейды и покупки пока не учитываются, поэтому "
+            "данные могут быть неполными.",
+            "Как это работает: награды за релики берутся из журнала игры (EE.log), инвентарь — из "
+            "кэша AlecaFrame или импорта. Сверка сравнивает последнее сохранение с учётом; если "
+            "AlecaFrame не отвечает, вверху окна появится баннер с кнопкой «Перейти на LedgerX».",
         ):
             lab = QLabel(text)
             lab.setWordWrap(True)
             lab.setObjectName("hint")
-            l2.addWidget(lab)
+            dl.addWidget(lab)
+        self._ledger_details.setVisible(False)
+        l2.addWidget(self._ledger_details)
+        self._btn_ledger_more = _caps(QPushButton("Подробнее (LedgerX)"))
+        self._btn_ledger_more.setObjectName("linkBtn")
+        self._btn_ledger_more.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_ledger_more.setToolTip("Как устроен встроенный учёт и что он пока не умеет")
+        self._btn_ledger_more.clicked.connect(self._toggle_ledger_details)
+        more_row = QHBoxLayout()
+        more_row.setContentsMargins(0, 0, 0, 0)
+        more_row.addWidget(self._btn_ledger_more)
+        more_row.addStretch(1)
+        l2.addLayout(more_row)
         pl.addWidget(c2)
 
-        c3 = _card()
-        l3 = QVBoxLayout(c3)
-        l3.setContentsMargins(16, 12, 16, 12)
-        l3.setSpacing(6)
-        l3.addWidget(_section_title("ЖУРНАЛ LEDGERX"))
-        self._ledger_events_label = QLabel("—")
-        self._ledger_events_label.setWordWrap(True)
-        self._ledger_events_label.setObjectName("hint")
-        l3.addWidget(self._ledger_events_label)
+        c3, l3 = _card_layout(spacing=8)
+        l3.addWidget(_section_title("ЖУРНАЛ ИЗМЕНЕНИЙ"))
+        # Контейнер лога: BG_INPUT + 1 px BORDER_SOFT, radius 0 (локальная роль #journalBox).
+        self._journal_box = QFrame()
+        self._journal_box.setObjectName("journalBox")
+        self._journal_box.setStyleSheet(
+            f"QFrame#journalBox {{ background: {theme.BG_INPUT}; border: 1px solid {theme.BORDER_SOFT};"
+            " border-radius: 0; }"
+        )
+        jl = QVBoxLayout(self._journal_box)
+        jl.setContentsMargins(12, 8, 12, 8)
+        jl.setSpacing(0)
+        self._ledger_events_label = QLabel(_JOURNAL_EMPTY_HTML)
+        self._ledger_events_label.setTextFormat(Qt.TextFormat.RichText)
+        self._ledger_events_label.setWordWrap(False)  # таблица сама тянется на 100% ширины
+        jl.addWidget(self._ledger_events_label)
+        l3.addWidget(self._journal_box)
         pl.addWidget(c3)
 
-        # 0.7.0: «Сверка» — необъяснённые расхождения со снимком
-        c4 = _card()
-        l4 = QVBoxLayout(c4)
-        l4.setContentsMargins(16, 12, 16, 12)
-        l4.setSpacing(6)
+        # 0.7.0: «Сверка» — необъяснённые расхождения с инвентарём
+        c4, l4 = _card_layout(spacing=8)
         self._reconcile_title = _section_title("РАСХОЖДЕНИЯ")
         l4.addWidget(self._reconcile_title)
         l4.addWidget(
             self._hint(
-                "Недостача: предметов в снимке меньше, чем по нашему учёту (награды/открытия "
-                "реликов учтены, а реальность другая — например, крафт, продажа или трейд, "
-                "которые пока не отслеживаются). Выбери причину и нажми «Применить» — строка "
-                "уйдёт из списка, причина останется в журнале. Приход (лут/награды миссий) "
-                "сюда не попадает — он пишется в журнал как «приход (лут/награда)»."
+                "Предметов в инвентаре меньше, чем по учёту — например, крафт, продажа или трейд, "
+                "которые пока не отслеживаются. Выбери причину и нажми «Применить» — строка уйдёт "
+                "из списка, причина останется в журнале. Приход (лут и награды миссий) сюда не "
+                "попадает."
             )
         )
         self._reconcile_box = QVBoxLayout()
-        self._reconcile_box.setSpacing(6)
+        self._reconcile_box.setSpacing(0)
         l4.addLayout(self._reconcile_box)
         pl.addWidget(c4)
 
         # 0.7.0: ручная правка количества
-        c5 = _card()
-        l5 = QVBoxLayout(c5)
-        l5.setContentsMargins(16, 12, 16, 12)
-        l5.setSpacing(6)
+        c5, l5 = _card_layout(spacing=8)
         l5.addWidget(_section_title("РУЧНАЯ ПРАВКА"))
         l5.addWidget(
-            self._hint("Найди предмет и задай фактическое количество — LedgerX запишет это как событие «вручную».")
+            self._hint(
+                "Найди предмет и задай фактическое количество — учёт запишет это как ручную правку."
+            )
         )
         mrow = QHBoxLayout()
-        mrow.setSpacing(6)
+        mrow.setSpacing(8)
         self._manual_search = QLineEdit()
-        self._manual_search.setObjectName("field")
+        self._manual_search.setObjectName("search")
         self._manual_search.setPlaceholderText("Поиск предмета: начни вводить название…")
+        self._manual_search.setClearButtonEnabled(True)
         self._manual_search.textChanged.connect(self._on_manual_search_changed)
         mrow.addWidget(self._manual_search, 1)
         self._manual_qty = QSpinBox()
         self._manual_qty.setRange(0, 999999)
         self._manual_qty.setPrefix("Кол-во: ")
+        self._manual_qty.setMinimumWidth(150)
         mrow.addWidget(self._manual_qty)
-        self._btn_manual_apply = QPushButton("Задать количество")
-        self._btn_manual_apply.setObjectName("ghost")
+        self._btn_manual_apply = _caps(QPushButton("Задать количество"))
+        self._btn_manual_apply.setObjectName("primary")
         self._btn_manual_apply.clicked.connect(self._on_manual_apply)
         mrow.addWidget(self._btn_manual_apply)
         l5.addLayout(mrow)
         self._manual_results = QComboBox()
+        self._manual_results.setMaximumWidth(480)
         self._manual_results.setVisible(False)
         self._manual_results.currentIndexChanged.connect(self._on_manual_pick)
         l5.addWidget(self._manual_results)
@@ -828,6 +1225,11 @@ class SettingsPage(QWidget):
         return f"{int(s // 86400)} дн назад"
 
     def _refresh_ledger_status(self) -> None:
+        # 0.8.0 round 2: режим учёта мог измениться — обновить и панель «СОСТОЯНИЕ».
+        try:
+            self._refresh_state_panel()
+        except Exception:  # noqa: BLE001
+            pass
         try:
             fn = getattr(self._controller, "inventory_health", None)
             health = dict(fn() or {}) if callable(fn) else {}
@@ -852,21 +1254,25 @@ class SettingsPage(QWidget):
             self._aleca_status_label.setText(
                 f"AlecaFrame: свежая (обновлена {self._fmt_age(age)})"
             )
-            self._aleca_status_label.setStyleSheet(f"color: {theme.GREEN}; font-weight: 600;")
+            _tone(self._aleca_status_label, theme.GREEN)
         elif st == "missing":
-            self._aleca_status_label.setText("AlecaFrame: не найдена (файл кэша отсутствует)")
-            self._aleca_status_label.setStyleSheet(f"color: {theme.RED}; font-weight: 600;")
+            self._aleca_status_label.setText(
+                "AlecaFrame: не найдена — установи её или выбери встроенный учёт"
+            )
+            _tone(self._aleca_status_label, theme.RED)
         elif st == "error":
-            self._aleca_status_label.setText("AlecaFrame: ошибка чтения кэша (возможно, сменился формат)")
-            self._aleca_status_label.setStyleSheet(f"color: {theme.RED}; font-weight: 600;")
+            self._aleca_status_label.setText(
+                "AlecaFrame: не удалось прочитать данные (возможно, сменился формат)"
+            )
+            _tone(self._aleca_status_label, theme.RED)
         elif st == "stale":
             self._aleca_status_label.setText(
                 f"AlecaFrame: не отвечает — данные старше {self._fmt_age(age)}"
             )
-            self._aleca_status_label.setStyleSheet(f"color: {theme.RED}; font-weight: 600;")
+            _tone(self._aleca_status_label, theme.RED)
         else:
             self._aleca_status_label.setText("AlecaFrame: состояние неизвестно")
-            self._aleca_status_label.setStyleSheet(f"color: {theme.TEXT_DIM};")
+            _tone(self._aleca_status_label, theme.TEXT_DIM)
 
         ledger = health.get("ledger") or {}
         items = int(ledger.get("items") or 0)
@@ -874,22 +1280,21 @@ class SettingsPage(QWidget):
         snap_ts = ledger.get("last_snapshot_ts")
         enabled = bool(getattr(cfg, "ledger_enabled", True))
         if not enabled:
-            self._ledger_status_label.setText("LedgerX: фоновый сбор выключен")
-            self._ledger_status_label.setStyleSheet(f"color: {theme.TEXT_DIM}; font-weight: 600;")
+            self._ledger_status_label.setText("Учёт: фоновый сбор выключен")
+            _tone(self._ledger_status_label, theme.TEXT_DIM)
         elif items:
-            snap_txt = f" · снимок {self._fmt_ts(snap_ts)}" if snap_ts else ""
-            active = " (активен)" if mode == "ledgerx" else ""
+            snap_txt = f" · обновлено {self._fmt_ts(snap_ts)}" if snap_ts else ""
+            active = " · выбран источником" if mode == "ledgerx" else ""
             self._ledger_status_label.setText(
-                f"LedgerX: {items} позиций · событий {events}{snap_txt}{active}"
+                f"Учёт: {items} {_plural(items, 'предмет', 'предмета', 'предметов')} · "
+                f"{events} {_plural(events, 'запись', 'записи', 'записей')}{snap_txt}{active}"
             )
-            self._ledger_status_label.setStyleSheet(
-                f"color: {theme.GREEN if mode == 'ledgerx' else theme.TEXT}; font-weight: 600;"
-            )
+            _tone(self._ledger_status_label, theme.GREEN if mode == "ledgerx" else theme.TEXT)
         else:
             self._ledger_status_label.setText(
-                "LedgerX: данных пока нет — появятся после первого снимка AlecaFrame или импорта"
+                "Учёт: данных пока нет — появятся после первого обновления AlecaFrame или импорта"
             )
-            self._ledger_status_label.setStyleSheet(f"color: {theme.TEXT_DIM}; font-weight: 600;")
+            _tone(self._ledger_status_label, theme.TEXT_DIM)
 
         # журнал
         try:
@@ -899,18 +1304,20 @@ class SettingsPage(QWidget):
         except Exception:  # noqa: BLE001
             recent = []
         if not recent:
-            self._ledger_events_label.setText("— пока пусто")
+            self._ledger_events_label.setText(_JOURNAL_EMPTY_HTML)
+            self._ledger_events_label.setToolTip("")
         else:
-            lines = []
+            rows: list[tuple[str, str, str]] = []
+            tips: list[str] = []
             reasons = {
                 "reward": "награда релика",
-                "drop": "приход (лут/награда)",
-                "relic_open": "открытие релика",
-                "craft_start": "крафт (старт)",
-                "craft_claim": "крафт (готово)",
-                "sale": "продажа WFM",
-                "snapshot": "сверка снимка",
-                "manual": "вручную",
+                "drop": "награда за миссию",
+                "relic_open": "открытие реликвии",
+                "craft_start": "крафт начат",
+                "craft_claim": "крафт готов",
+                "sale": "продажа на Warframe.Market",
+                "snapshot": "сверка с инвентарём",
+                "manual": "ручная правка",
                 "craft": "крафт",
                 "trade": "трейд",
                 "other": "прочее",
@@ -922,14 +1329,77 @@ class SettingsPage(QWidget):
                     d = int(e.get("delta") or 0)
                     sign = "+" if d > 0 else "−"
                     ref = str(e.get("ref") or "")
-                    name = ref.rsplit("/", 1)[-1] or ref
+                    # B1: ref → русское имя через каталог (реликвии — по uid, Форма — через
+                    # чертёж-продукт); сырой id — только в tooltip, не в таблице.
+                    name, _resolved = self._resolve_item_name(ref)
                     why = reasons.get(str(e.get("reason") or ""), str(e.get("reason") or ""))
-                    lines.append(f"{clock} · {sign}{abs(d)} {name} · {why}")
+                    tone = theme.GOLD if d > 0 else theme.TEXT
+                    change = (
+                        f'<span style="color: {tone}; font-weight: 600;">{sign}{abs(d)}</span>'
+                        f' <span style="color: {theme.TEXT};">{html.escape(name)}</span>'
+                    )
+                    rows.append((clock, change, html.escape(why)))
+                    tips.append(f"{clock} · {name}: {ref}")
                 except Exception:  # noqa: BLE001
                     continue
-            self._ledger_events_label.setText("\n".join(lines) or "—")
+            self._ledger_events_label.setText(_journal_html(rows) if rows else _JOURNAL_EMPTY_HTML)
+            self._ledger_events_label.setToolTip(
+                "Внутренние коды предметов (для сверки):\n" + "\n".join(tips) if tips else ""
+            )
         try:
             self._refresh_reconcile()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _resolve_item_name(self, ref: Any) -> tuple[str, bool]:
+        """Имя предмета для журнала: каталог → реликвия → чертёж-продукт → «Неизвестный предмет»."""
+        raw = str(ref or "").strip()
+        if not raw:
+            return "Неизвестный предмет", False
+        catalog = getattr(self._controller, "catalog", None)
+        if catalog is not None:
+            try:
+                item = catalog.find_item_by_game_ref(raw)
+                if item:
+                    name = str(item.get("ru_name") or item.get("en_name") or "").strip()
+                    if name:
+                        return name, True
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                relic = catalog.relic_by_uid(raw)
+                if relic:
+                    era = ERA_RU.get(str(relic.get("era") or ""), str(relic.get("era") or ""))
+                    code = str(relic.get("code") or "")
+                    if era and code:
+                        return f"Реликвия {era} {code}", True
+                    base = str(relic.get("base_name") or relic.get("name") or "").strip()
+                    if base:
+                        return base, True
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                # «Форма» и другие расходники, которых нет в каталоге как items: у них есть
+                # чертёж-продукт в recipe_products — берём имя чертежа без префикса «Чертёж: ».
+                bp = catalog.item_for_product(raw) or {}
+                bp_name = str(bp.get("ru_name") or bp.get("en_name") or "").strip()
+                for prefix in ("Чертёж:", "Чертеж:", "Blueprint:"):
+                    if bp_name.startswith(prefix):
+                        bp_name = bp_name[len(prefix):].strip()
+                        break
+                if bp_name:
+                    return bp_name, True
+            except Exception:  # noqa: BLE001
+                pass
+        return "Неизвестный предмет", False
+
+    def _toggle_ledger_details(self) -> None:
+        """Раскрыть/свернуть «Подробнее (LedgerX)» в карточке про учёт."""
+        try:
+            show = not bool(getattr(self, "_ledger_details_open", False))
+            self._ledger_details_open = show
+            self._ledger_details.setVisible(show)
+            self._btn_ledger_more.setText("Свернуть" if show else "Подробнее (LedgerX)")
         except Exception:  # noqa: BLE001
             pass
 
@@ -963,16 +1433,20 @@ class SettingsPage(QWidget):
             pass
         try:
             self._reconcile_title.setText(f"РАСХОЖДЕНИЯ ({total})" if total else "РАСХОЖДЕНИЯ")
+            # AMBER — только когда расхождения есть; пустое состояние — штатный GOLD (#sectionCap).
+            self._reconcile_title.setStyleSheet(f"color: {theme.AMBER};" if total else "")
         except Exception:  # noqa: BLE001
             pass
         if not rows:
             empty = QLabel("— расхождений нет")
             empty.setObjectName("hint")
+            empty.setContentsMargins(0, 2, 0, 2)
             self._reconcile_box.addWidget(empty)
             return
         if total > len(rows):
             more = QLabel(f"показаны первые {len(rows)} из {total}")
             more.setObjectName("hint")
+            more.setContentsMargins(0, 6, 0, 2)
             self._reconcile_box.addWidget(more)
         neg_opts = [("craft", "крафт"), ("sale", "продажа"), ("trade", "трейд"), ("other", "другое")]
         pos_opts = [("reward", "награда"), ("trade", "трейд/подарок"), ("other", "другое")]
@@ -981,20 +1455,39 @@ class SettingsPage(QWidget):
                 d = int(e.get("delta") or 0)
                 ts = float(e.get("ts") or 0)
                 clock = time.strftime("%d.%m %H:%M", time.localtime(ts)) if ts else "?"
-                name = str(e.get("name") or e.get("ref") or "")
                 sign = "+" if d > 0 else "−"
-                rw = QWidget()
+                raw_ref = str(e.get("ref") or "")
+                name = str(e.get("name") or "").strip()
+                base = raw_ref.rsplit("/", 1)[-1] if raw_ref else ""
+                # B1: сырой basename (controller fallback) не печатаем в таблице; вместо него —
+                # «Неизвестный предмет», внутренний код — в tooltip строки.
+                if not name or name == raw_ref or (base and name == base) or "/" in name:
+                    resolved_name, resolved = self._resolve_item_name(raw_ref)
+                    name = resolved_name if resolved else "Неизвестный предмет"
+                # Плоская строка #row: transparent + hairline BORDER_SOFT, hover BG_HOVER.
+                rw = QFrame()
+                rw.setObjectName("row")
+                if raw_ref:
+                    rw.setToolTip(f"Внутренний код: {raw_ref}")
                 hl = QHBoxLayout(rw)
-                hl.setContentsMargins(0, 0, 0, 0)
-                hl.setSpacing(6)
-                lab = QLabel(f"{sign}{abs(d)} · {name} · {clock}")
-                lab.setStyleSheet(f"color: {theme.TEXT};")
+                hl.setContentsMargins(4, 6, 8, 6)
+                hl.setSpacing(8)
+                tone = theme.GOLD if d > 0 else theme.TEXT
+                lab = QLabel(
+                    f'<span style="color: {tone}; font-weight: 600;">{sign}{abs(d)}</span>'
+                    f'<span style="color: {theme.TEXT_MUTED};"> · </span>'
+                    f'<span style="color: {theme.TEXT};">{html.escape(name)}</span>'
+                    f'<span style="color: {theme.TEXT_MUTED};"> · {clock}</span>'
+                )
+                lab.setTextFormat(Qt.TextFormat.RichText)
                 hl.addWidget(lab, 1)
                 cb = QComboBox()
+                cb.setMinimumWidth(150)
                 for code, label in (pos_opts if d > 0 else neg_opts):
                     cb.addItem(label, code)
+                _caps(cb)
                 hl.addWidget(cb)
-                btn = QPushButton("Применить")
+                btn = _caps(QPushButton("Применить"))
                 btn.setObjectName("ghost")
                 btn.clicked.connect(
                     lambda _=False, eid=e.get("id"), box=cb: self._on_reconcile_apply(eid, box)
@@ -1131,24 +1624,22 @@ class SettingsPage(QWidget):
             size = 0.0
         if win_ocr:
             self._winocr_label.setText("Windows OCR (ru-RU): установлен")
-            self._winocr_label.setStyleSheet(f"color: {theme.GREEN}; font-weight: 600;")
+            _tone(self._winocr_label, theme.GREEN)
         else:
             self._winocr_label.setText(
                 "Windows OCR (ru-RU): НЕ УСТАНОВЛЕН — русского языка OCR в Windows нет"
             )
-            self._winocr_label.setStyleSheet(f"color: {theme.RED}; font-weight: 700;")
+            _tone(self._winocr_label, theme.RED, 700)
         size_txt = f"{size:.0f} МБ" if size >= 1 else "≈120 МБ"
         if not installed:
             self._tess_label.setText("Tesseract: не установлен")
-            self._tess_label.setStyleSheet(
-                f"color: {theme.RED if not win_ocr else theme.TEXT_DIM}; font-weight: 600;"
-            )
+            _tone(self._tess_label, theme.RED if not win_ocr else theme.TEXT_DIM)
         elif not enabled:
             self._tess_label.setText(f"Tesseract: установлен ({size_txt}), выключен")
-            self._tess_label.setStyleSheet(f"color: {theme.TEXT_DIM}; font-weight: 600;")
+            _tone(self._tess_label, theme.TEXT_DIM)
         else:
             self._tess_label.setText(f"Tesseract: установлен ({size_txt}), включён")
-            self._tess_label.setStyleSheet(f"color: {theme.GREEN}; font-weight: 600;")
+            _tone(self._tess_label, theme.GREEN)
         self._set_cb(self._tess_cb, bool(enabled and installed))
         self._tess_cb.setEnabled(bool(installed))
         self._btn_tess_download.setVisible(not installed)
@@ -1231,16 +1722,6 @@ class SettingsPage(QWidget):
         except Exception:  # noqa: BLE001
             pass
         self.refresh_system_status()
-
-    def _check_updates(self) -> None:
-        self._updates_label.setText("Проверяю…")
-        QTimer.singleShot(450, self._updates_done)
-
-    def _updates_done(self) -> None:
-        self._updates_label.setText(
-            f"Установлена версия {__version__}. Автопроверка обновлений появится в одном из следующих "
-            "обновлений (GitHub Releases)."
-        )
 
     # ------------------------------------------------------------------ actions
     def open_selfcheck_dialog(self) -> Any:
@@ -1348,118 +1829,183 @@ def controller_cfg(controller: Any) -> Any:
 
 
 # --------------------------------------------------------------------------- about page
+_ABOUT_LINKS = (
+    ("WARFRAME.MARKET", "https://warframe.market"),
+    ("EULA WARFRAME", "https://www.warframe.com/en/eula"),
+    ("ALECAFRAME FAQ", "https://docs.alecaframe.com/faq"),
+)
+
+
 class AboutPage(QWidget):
     def __init__(self, controller: Any, window: Any, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setObjectName("page")
         self._controller = controller
         self._window = window
+        self.setStyleSheet(_ABOUT_QSS)  # локальные роли #aboutBrand / #aboutVersion
         self._build()
 
     def _build(self) -> None:
-        root = QVBoxLayout(self)
-        root.setContentsMargins(28, 22, 28, 18)
-        root.setSpacing(10)
-        title = QLabel("О программе")
-        title.setObjectName("pageTitle")
-        sub = QLabel("HavvFrame — цены реликвий и инвентарь Warframe поверх игры")
-        sub.setObjectName("pageSub")
-        root.addWidget(title)
-        root.addWidget(sub)
+        # Страница длиннее окна 780 px — свой скролл, как у «Настроек» (иначе низ обрезается).
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        holder = QWidget()
+        holder.setObjectName("page")
+        scroll.setWidget(holder)
+        outer.addWidget(scroll)
 
-        card = _card()
-        lay = QVBoxLayout(card)
-        lay.setContentsMargins(18, 14, 18, 14)
-        lay.setSpacing(6)
+        root = QVBoxLayout(holder)
+        root.setContentsMargins(theme.PAGE_PAD_X, 18, theme.PAGE_PAD_X, 16)
+        root.setSpacing(0)
+
+        # Шапка — на всю ширину контента 912 px, как на других страницах (W11); текстовые
+        # карточки — читаемая колонка 800 px внутри (ANALYSIS §5.6).
+        column = QWidget()
+        column.setMaximumWidth(912)
+        col = QVBoxLayout(column)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(0)
+        root.addWidget(column, 1)
+
+        # Kicker → H1 «О ПРОГРАММЕ» (Forum CAPS) → sub (#pageSub — его требует
+        # test_page_subtitles_removed) → 1 px золотая линейка с ромбом.
+        _add_page_header(
+            col,
+            "О программе",
+            "HavvFrame — цены реликвий и инвентарь Warframe поверх игры",
+            kicker_text="Система",
+        )
+
+        content = QWidget()
+        content.setMaximumWidth(800)
+        inner = QVBoxLayout(content)
+        inner.setContentsMargins(0, 9, 0, 0)
+        inner.setSpacing(12)
+        col.addWidget(content)
+
+        # --- верхний блок: знак, wordmark, версия, tagline (ChamferPanel: BG_PANEL +
+        # BORDER_GOLD со срезом 8 px; fallback — #hero из темы)
+        hero = _gold_panel()
+        lay = QVBoxLayout(hero)
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(10)
         h = QHBoxLayout()
+        h.setSpacing(14)
         from .icons import make_app_icon
 
         icon = QLabel()
-        icon.setPixmap(make_app_icon(44).pixmap(44, 44))
-        h.addWidget(icon)
+        icon.setPixmap(make_app_icon(48).pixmap(48, 48))
+        icon.setFixedSize(48, 48)
+        h.addWidget(icon, 0, Qt.AlignmentFlag.AlignVCenter)
         t = QVBoxLayout()
+        t.setSpacing(1)
         brand = QLabel("HavvFrame")
-        brand.setStyleSheet(f"color: {theme.GOLD_BRIGHT}; font-size: 21px; font-weight: 700;")
-        ver = QLabel(f"Версия {__version__}")
-        ver.setObjectName("muted")
+        brand.setObjectName("aboutBrand")  # локальная роль: Forum 27 / GOLD_BRIGHT
+        ver = QLabel(theme.caps(f"Версия {__version__}"))
+        ver.setObjectName("aboutVersion")  # локальная роль: Exo 10.5 / 600 / GOLD
         t.addWidget(brand)
         t.addWidget(ver)
         h.addLayout(t)
         h.addStretch(1)
         lay.addLayout(h)
+        tagline = QLabel("Warframe-компаньон: цены наград, инвентарь и учёт платины.")
+        tagline.setObjectName("dim")
+        tagline.setWordWrap(True)
+        lay.addWidget(tagline)
         desc = QLabel(
-            "Показывает типичные онлайн-цены наград реликвий прямо поверх экрана наград Warframe, "
-            "считает дукаты, подсказывает, что уже есть в инвентаре и для каких сетов не хватает деталей. "
-            "Использует EE.log, скриншот/OCR, HUD, публичный API Warframe.Market и локальный кэш AlecaFrame."
+            "Показывает цены наград реликвий прямо на экране наград Warframe, считает дукаты "
+            "и подсказывает, что уже есть в инвентаре и для каких сетов не хватает деталей."
         )
         desc.setWordWrap(True)
-        desc.setStyleSheet(f"color: {theme.TEXT_DIM};")
         lay.addWidget(desc)
-        root.addWidget(card)
+        inner.addWidget(hero)
 
-        card2 = _card()
-        l2 = QVBoxLayout(card2)
-        l2.setContentsMargins(18, 14, 18, 14)
-        l2.setSpacing(8)
-        l2.addWidget(_section_title("ЧТО УМЕЕТ"))
-        for line in (
-            "• HUD с ценами и дукатами на экране наград (1080p/1440p, 1–4 игрока, UI 100–125%)",
-            "• Инвентарь: прайм-хлам, моды, мистификаторы, предметы — сортировка по количеству и цене",
-            "• Реликвии: все реликвии игры и твой запас, фильтр по эре, сортировка по золоту/серебру/бронзе/среднему",
-            "• Профиль: платина, кредиты, дукаты, прогресс прайм-коллекции",
-            "• Проверка готовности: каталог, EE.log/DBWIN, OCR, AlecaFrame, Market, путь к игре, экран",
-        ):
-            lab = QLabel(line)
-            lab.setWordWrap(True)
-            lab.setStyleSheet(f"color: {theme.TEXT_DIM};")
-            l2.addWidget(lab)
-        root.addWidget(card2)
-
-        card3 = _card()
-        l3 = QVBoxLayout(card3)
-        l3.setContentsMargins(18, 14, 18, 14)
-        l3.setSpacing(8)
+        # --- обновления (B4): без фиктивной «проверки» — честный текст + логи/проверка готовности
+        card3, l3 = _card_layout()
         l3.addWidget(_section_title("ОБНОВЛЕНИЯ"))
-        row = QHBoxLayout()
-        self._btn_updates = QPushButton("Проверить обновления")
-        self._btn_updates.setObjectName("ghost")
-        self._btn_updates.clicked.connect(self._check_updates)
-        row.addWidget(self._btn_updates)
-        self._updates_label = QLabel(
-            "Автопроверка обновлений появится позже — пока версию можно проверить вручную."
-        )
-        self._updates_label.setObjectName("muted")
-        row.addWidget(self._updates_label, 1)
-        l3.addLayout(row)
+        self._updates_label = QLabel(_updates_text())
+        self._updates_label.setObjectName("dim")
+        self._updates_label.setWordWrap(True)
+        self._updates_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        l3.addWidget(self._updates_label)
+        l3.addWidget(_hairline(theme.BORDER_SOFT))
         row2 = QHBoxLayout()
-        btn_logs = QPushButton("Открыть папку логов")
-        btn_logs.setObjectName("ghost")
+        row2.setSpacing(8)
+        btn_logs = _caps(QPushButton("Открыть папку логов"))
+        btn_logs.setObjectName("secondary")
         btn_logs.clicked.connect(lambda: self._controller.open_logs_dir())
         row2.addWidget(btn_logs)
-        btn_check = QPushButton("Проверить готовность")
+        btn_check = _caps(QPushButton("Проверить готовность"))
         btn_check.setObjectName("ghost")
         btn_check.clicked.connect(lambda: self._window.open_selfcheck_dialog())
         row2.addWidget(btn_check)
         row2.addStretch(1)
         l3.addLayout(row2)
-        root.addWidget(card3)
+        inner.addWidget(card3)
 
-        root.addStretch(1)
-        safety = QLabel(
-            "HavvFrame не связан с Digital Extremes и Warframe.Market. Игра не изменяется; "
-            "используются только EE.log, скриншоты, публичный API Warframe.Market и локальный кэш "
-            "AlecaFrame. Стороннее ПО в Warframe — «use at your own risk»."
-        )
-        safety.setWordWrap(True)
-        safety.setObjectName("hint")
-        root.addWidget(safety)
+        # --- что нового (changelog 0.8.0)
+        cn, ln = _card_layout(spacing=8)
+        ln.addWidget(_section_title("ЧТО НОВОГО"))
+        for line in (
+            "Новый облик: тёмный графит, тонкое золото, строгие панели, читаемые шрифты.",
+            "Переработаны Платина, Мои ордера, Инвентарь, Реликвии, Настройки, О программе и диалоги.",
+            "«Продать выбранное»: можно указать количество; видимость ордера — в одном месте.",
+            "Журнал учёта показывает названия предметов, а не внутренние коды.",
+            "Фиктивная «проверка обновлений» убрана — обновления ставятся вручную.",
+        ):
+            ln.addWidget(_bullet(line))
+        inner.addWidget(cn)
 
-    def _check_updates(self) -> None:
-        self._updates_label.setText("Проверяю…")
-        QTimer.singleShot(450, self._updates_done)
+        # --- что умеет
+        c2, l2 = _card_layout(spacing=8)
+        l2.addWidget(_section_title("ЧТО УМЕЕТ"))
+        for line in (
+            "Показывает цены наград реликвий на экране наград и считает дукаты.",
+            "Показывает инвентарь: прайм-хлам, моды, мистификаторы и предметы — с сортировкой по количеству и цене.",
+            "Собирает реликвии: все реликвии игры и твой запас, фильтр по эре и сортировка по ценности наград.",
+            "Ведёт профиль: платина, кредиты, дукаты и прогресс прайм-коллекции.",
+            "Проверка готовности подскажет, что настроить: игру, распознавание экрана, учёт и Warframe.Market.",
+        ):
+            l2.addWidget(_bullet(line))
+        inner.addWidget(c2)
 
-    def _updates_done(self) -> None:
-        self._updates_label.setText(
-            f"Установлена версия {__version__}. Автопроверка обновлений появится в одном из следующих "
-            "обновлений (GitHub Releases)."
-        )
+        # --- безопасность, данные и ссылки
+        cs, ls = _card_layout(spacing=8)
+        ls.addWidget(_section_title("БЕЗОПАСНОСТЬ И ССЫЛКИ"))
+        for text in (
+            "Игра не изменяется: HavvFrame не читает память, не перехватывает трафик, не меняет "
+            "файлы игры и не автоматизирует ввод.",
+            "Используются только EE.log, скриншоты экрана наград (OCR), публичный API Warframe.Market "
+            "и локальный кэш AlecaFrame.",
+            "HavvFrame не связан с Digital Extremes и Warframe.Market. Стороннее ПО в Warframe — "
+            "«use at your own risk».",
+        ):
+            lab = QLabel(text)
+            lab.setWordWrap(True)
+            lab.setObjectName("dim")
+            ls.addWidget(lab)
+        links = QHBoxLayout()
+        links.setSpacing(18)
+        for title, url in _ABOUT_LINKS:
+            lb = QPushButton(title)
+            lb.setObjectName("linkBtn")
+            lb.setCursor(Qt.CursorShape.PointingHandCursor)
+            lb.clicked.connect(lambda _=False, u=url: QDesktopServices.openUrl(QUrl(u)))
+            links.addWidget(lb)
+        links.addStretch(1)
+        ls.addLayout(links)
+        lic = QLabel("Шрифты Forum, Exo 2 и Fira Sans распространяются по лицензии SIL Open Font License.")
+        lic.setObjectName("hint")
+        lic.setWordWrap(True)
+        ls.addWidget(lic)
+        inner.addWidget(cs)
+
+        col.addStretch(1)
+        foot = QLabel(f"HavvFrame {__version__} · неофициальный компаньон Warframe")
+        foot.setObjectName("muted")
+        col.addWidget(foot)

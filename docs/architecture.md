@@ -230,9 +230,13 @@ Warframe / `steamapps\common` / путь к `Warframe.x64.exe`; `WarframeAlready
 - `ui/pages_relics.py` — «Реликвии»: Все/Мои, эры (Акси/Нео/Мезо/Лит/Реквием/Вангард), сортировки
   По умолчанию/Золото/Серебро/Бронза/Среднее (цены наград из кэша Market).
 - `ui/pages_misc.py` — «Настройки» (перенесены настройки/сервисные кнопки), «О программе»
-  (версия, заглушка проверки обновлений), `ProfilePopup`.
-- `ui/theme.py` — палитра (тёмный + золото) и общий QSS; `ui/data.py` — чтение инвентаря/реликвий
-  из локальной БД, ник из EE.log, `player_level` из AlecaFrame.
+  (версия, честный текст об обновлениях), `ProfilePopup`.
+- `ui/theme.py` — «Warframe UI» (0.8.0): холодный графит + сдержанное золото, токены, `QSS` /
+  `DIALOG_QSS` / `ADMIN_QSS`, `load_fonts()` (Fira Sans / Exo 2 / Forum, Golos Text — fallback),
+  `tabular_font()`; `ui/chrome.py` — `kicker()`, `GoldRule` (линия + ромб), `ChamferPanel`
+  (срез 8 px); `ui/icons.py` — монограмма «H», line-иконки, `make_watermark_pixmap`;
+  `ui/data.py` — чтение инвентаря/реликвий из локальной БД, ник из EE.log, `player_level` из
+  AlecaFrame.
 - `ui/admin_window.py` — прежнее окно `AdminWindow` (0.1.x–0.2.x) как админ-панель для разработки.
 - `ui/widgets.py` — `UserChip` (аватар+ник+MR+кредиты), `SizeSelector` (вид: маленький/средний/большой; `AppConfig.item_view_size`),
   `PriceBadges` / `price_headers` / `price_legend` — цветные бейджи цен реликвий
@@ -254,8 +258,8 @@ Warframe / `steamapps\common` / путь к `Warframe.x64.exe`; `WarframeAlready
 фикстурах); `tests/vision` — EE.log, DBWIN, state machine, OCR/матчинг, раскладки 1080p/4K/16:10/
 21:9/UI scale/1–4 карточки, capture, HUD; `tests/market` — Market-клиент (мок HTTP) + opt-in live;
 `tests/app` — конфиг, single-instance, selfcheck, UI smoke, лаунчер, layout propagation.
-Итог v0.7.0 (локально, с research-фикстурами и Tesseract): **557 passed, 1 skipped**; чистый
-клон без `research/` и `assets/tesseract`: **547 passed, 11 skipped** (live-тесты и Tesseract-
-тесты пропускаются; перепроверено перед релизом).
+Итог v0.8.0 (локально, с research-фикстурами и Tesseract): **735 passed, 1 skipped**; чистый
+клон без `research/` и `assets/tesseract` — см. `docs/ACCEPTANCE.md` §61 (live-тесты и
+Tesseract-тесты пропускаются; перепроверено перед релизом).
 CI: `.github/workflows/ci.yml`
 (core+market — обязательные; vision+app — advisory: ru-RU OCR не гарантирован на windows-latest).

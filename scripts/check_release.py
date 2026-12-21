@@ -235,7 +235,7 @@ def audit_stage(stage: Path, errors: list[str], warnings: list[str]) -> None:
     embedded["_internal/assets/ui/wfm_logo.png"] = "assets/ui/wfm_logo.png"
     # 0.6.3: рецепты крафта для LedgerX (craft inference).
     embedded["_internal/assets/recipes.json"] = "assets/recipes.json"
-    # 0.7.0: шрифты OFL (Oranienbaum / Cormorant SC / Golos Text) + иконки темы.
+    # 0.8.0: шрифты OFL (Fira Sans / Exo 2 / Forum / Golos fallback) + иконки темы.
     for _extra in ("check.png", "chevron.png"):
         embedded[f"_internal/assets/ui/{_extra}"] = f"assets/ui/{_extra}"
     for _fp in sorted((ROOT / "assets" / "fonts").glob("*")):

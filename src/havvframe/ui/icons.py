@@ -1,173 +1,283 @@
-"""Programmatic app/tray icon (no binary assets needed)."""
+"""Programmatic app/tray icon, 0.8.0 «Warframe UI» line glyphs, avatar and currency helpers.
+
+0.8.0: the 0.7.x «Orokin lily» is gone. ``make_app_icon`` draws a flat geometric mark:
+a chamfered blue-graphite plate with a thin gold frame and a gold monogram — an elongated
+hexagon around a stylised «H» whose crossbar is a small diamond (plus two diamond pips at
+large sizes). No lotus, petals, gradients, glows or rounded corners.
+
+``nav_icon`` draws thin (1.4 px @18) geometric line glyphs for the sidebar:
+inventory (2×2 grid), relics (rhombus + core), report/platinum (coin + diamond),
+settings (three sliders with square knobs), about (circle + «i»). Colours come from theme.
+
+0.8.0 round 2: ``make_watermark_pixmap(size=160, opacity=0.10)`` returns the same emblem as a
+translucent line-only watermark (transparent background, no plate) for empty rails/states.
+"""
 from __future__ import annotations
 
-import math
+from typing import Optional
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
 
+from . import theme
 
-def make_app_icon(size: int = 64) -> QIcon:
-    """0.7.0 «Орокинская лилия»: обсидиан, двойная золотая филигрань, лотос с самоцветом."""
-    from PySide6.QtGui import QLinearGradient
 
+def _poly(*pts: tuple[float, float]) -> QPolygonF:
+    return QPolygonF([QPointF(x, y) for x, y in pts])
+
+
+def _plate(p: QPainter, s: float, *, small: bool) -> None:
+    """Chamfered blue-graphite plate + thin gold frame (full-bleed, 1 px at 16–36 px)."""
+    u = s / 64.0
+    m = max(0.5, 1.0 * u)
+    c = min(s * 0.16, max(1.2, 9.0 * u))
+    pts = (
+        (m + c, m), (s - m - c, m), (s - m, m + c), (s - m, s - m - c),
+        (s - m - c, s - m), (m + c, s - m), (m, s - m - c), (m, m + c),
+    )
+    p.setBrush(QColor(theme.BG_CARD if small else theme.BG_PANEL))
+    pen = QPen(
+        QColor(theme.BORDER_GOLD_STRONG if small else theme.BORDER_GOLD),
+        max(1.0, float(round(1.4 * u))),
+    )
+    pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
+    p.setPen(pen)
+    p.drawPolygon(_poly(*pts))
+
+
+def _h_monogram(
+    p: QPainter,
+    s: float,
+    *,
+    top: float,
+    bottom: float,
+    pillar: float,
+    half: float,
+    dy: float,
+    color: str = theme.GOLD_BRIGHT,
+    bridge: bool = True,
+) -> None:
+    """Stylised «H»: two pillars + a diamond crossbar joining their inner edges (64-px grid)."""
+    u = s / 64.0
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(color))
+    p.drawRect(QRectF((32 - half - pillar / 2) * u, top * u, pillar * u, (bottom - top) * u))
+    p.drawRect(QRectF((32 + half - pillar / 2) * u, top * u, pillar * u, (bottom - top) * u))
+    if bridge:
+        dx = half + pillar / 2 + 0.4
+        p.drawPolygon(
+            _poly(
+                (32 * u, (32 - dy) * u),
+                ((32 + dx) * u, 32 * u),
+                (32 * u, (32 + dy) * u),
+                ((32 - dx) * u, 32 * u),
+            )
+        )
+
+
+def _pips(p: QPainter, s: float, *, ys: tuple[float, float], r: float, color: str) -> None:
+    """Small solid diamonds above/below the monogram (64-px grid)."""
+    u = s / 64.0
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(color))
+    for y in ys:
+        p.drawPolygon(
+            _poly(
+                (32 * u, (y - r) * u),
+                ((32 + r) * u, y * u),
+                (32 * u, (y + r) * u),
+                ((32 - r) * u, y * u),
+            )
+        )
+
+
+_APP_PIXMAP_CACHE: dict[int, QPixmap] = {}
+
+
+def _app_pixmap(size: int) -> QPixmap:
+    """Render the 0.8.0 mark natively at ``size`` px (cached; never rescaled from another size)."""
     size = max(16, int(size))
+    cached = _APP_PIXMAP_CACHE.get(size)
+    if cached is not None:
+        return cached
     s = float(size)
+    u = s / 64.0
+    small = size < 24
     pm = QPixmap(int(s), int(s))
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    pad = max(1.0, s * 0.03)
-    grad = QLinearGradient(0, 0, 0, s)
-    grad.setColorAt(0.0, QColor(42, 34, 24))
-    grad.setColorAt(0.55, QColor(24, 20, 14))
-    grad.setColorAt(1.0, QColor(13, 11, 9))
-    p.setBrush(grad)
-    p.setPen(QPen(QColor(143, 116, 64), max(1.0, s * 0.035)))
-    rad = s * 0.21
-    p.drawRoundedRect(pad, pad, s - 2 * pad, s - 2 * pad, rad, rad)
-    inset = s * 0.095
-    p.setBrush(Qt.BrushStyle.NoBrush)
-    p.setPen(QPen(QColor(217, 179, 106, 110), max(1.0, s * 0.02)))
-    p.drawRoundedRect(inset, inset, s - 2 * inset, s - 2 * inset, rad * 0.68, rad * 0.68)
-
-    cx = cy = s / 2.0
-
-    def petal(px: float, py: float, rx: float, ry: float, rot: float, base: str) -> None:
-        p.save()
-        p.translate(px, py)
-        p.rotate(rot)
-        g = QLinearGradient(0, -ry, 0, ry)
-        c = QColor(base)
-        g.setColorAt(0.0, c.lighter(125))
-        g.setColorAt(1.0, c)
-        p.setBrush(g)
+    _plate(p, s, small=small)
+    if small:
+        # at 16–20 px the plate is only ~20 px wide: drop the hexagon/pips, keep a bold H
+        # (drawn in device px on a 16-px grid: pillars 2 px, diamond bridge 8.2 px wide)
+        k = s / 16.0
         p.setPen(Qt.PenStyle.NoPen)
-        p.drawEllipse(QRectF(-rx, -ry, 2 * rx, 2 * ry))
-        p.restore()
+        p.setBrush(QColor(theme.GOLD_BRIGHT))
+        for cx in (5.4, 10.6):
+            p.drawRect(QRectF((cx - 1.0) * k, 4.2 * k, 2.0 * k, 7.6 * k))
+        p.drawPolygon(
+            _poly((8.0 * k, 5.7 * k), (12.1 * k, 8.0 * k), (8.0 * k, 10.3 * k), (3.9 * k, 8.0 * k))
+        )
+    else:
+        # elongated hexagon frame (GOLD_DIM), 1 px at 24–64, 3 px at 128
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        hex_pen = QPen(QColor(theme.GOLD_DIM), max(1.0, float(round(1.3 * u))))
+        hex_pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
+        p.setPen(hex_pen)
+        rx, top, bot, shoulder = 18.0, 9.0, 55.0, 19.5
+        p.drawPolygon(
+            _poly(
+                (32 * u, top * u), ((32 + rx) * u, shoulder * u), ((32 + rx) * u, (64 - shoulder) * u),
+                (32 * u, bot * u), ((32 - rx) * u, (64 - shoulder) * u), ((32 - rx) * u, shoulder * u),
+            )
+        )
+        if size >= 48:
+            _pips(p, s, ys=(15.2, 48.8), r=2.3, color=theme.GOLD)
+        _h_monogram(
+            p, s, top=21.0, bottom=43.0, pillar=3.2, half=6.4, dy=4.6,
+            color=theme.GOLD_BRIGHT,
+        )
+    p.end()
+    _APP_PIXMAP_CACHE[size] = pm
+    return pm
 
-    # нижние лепестки (в тени), боковые, центральный — «лилия»
-    petal(cx - s * 0.085, cy + s * 0.145, s * 0.040, s * 0.105, 152, "#7a6234")
-    petal(cx + s * 0.085, cy + s * 0.145, s * 0.040, s * 0.105, -152, "#7a6234")
-    petal(cx - s * 0.205, cy + s * 0.055, s * 0.042, s * 0.135, 60, "#8a7038")
-    petal(cx + s * 0.205, cy + s * 0.055, s * 0.042, s * 0.135, -60, "#8a7038")
-    petal(cx - s * 0.102, cy + s * 0.020, s * 0.054, s * 0.185, 34, "#d9b36a")
-    petal(cx + s * 0.102, cy + s * 0.020, s * 0.054, s * 0.185, -34, "#d9b36a")
-    petal(cx, cy - s * 0.030, s * 0.060, s * 0.215, 0, "#f5dda2")
-    # самоцвет в центре
-    p.setPen(QPen(QColor(143, 116, 64), max(0.8, s * 0.018)))
-    p.setBrush(QColor(20, 16, 11))
-    p.drawEllipse(QPointF(cx, cy + s * 0.050), s * 0.048, s * 0.048)
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(245, 221, 162))
-    p.drawEllipse(QPointF(cx, cy + s * 0.050), s * 0.019, s * 0.019)
-    # верхний финиал: малый ромб
-    p.setBrush(QColor(245, 221, 162))
-    p.setPen(Qt.PenStyle.NoPen)
-    d = s * 0.034
-    ty = cy - s * 0.365
+
+def make_app_icon(size: int = 64) -> QIcon:
+    """0.8.0 geometric mark: chamfered graphite plate, thin gold frame, hexagon + «H»/diamond.
+
+    The returned QIcon carries natively rendered frames for the usual sizes
+    (16/24/32/36/48/64/128/256) plus the requested one, so title bar, taskbar and tray
+    never rescale a single bitmap (the thin gold lines stay crisp).
+    """
+    want = max(16, int(size))
+    icon = QIcon(_app_pixmap(want))
+    for extra in (16, 24, 32, 36, 48, 64, 128, 256):
+        if extra != want:
+            icon.addPixmap(_app_pixmap(extra))
+    return icon
+
+
+_WATERMARK_CACHE: dict[tuple[int, int], QPixmap] = {}
+
+
+def make_watermark_pixmap(size: int = 160, opacity: float = 0.10) -> QPixmap:
+    """Large translucent line emblem for empty rails / empty states (round 2, critique Б1/W5).
+
+    Same geometry as :func:`make_app_icon` — elongated hexagon + «H» with its diamond crossbar
+    + two diamond pips — but on a transparent background and with **no** dark plate, so it sits
+    as a watermark behind text. Lines are ``theme.GOLD`` / ``theme.GOLD_BRIGHT``; ``opacity`` is
+    0..1 (use 0.06–0.10). Put the pixmap in a QLabel behind the empty-state copy
+    (``setAttribute(Qt.WA_TransparentForMouseEvents, True)``).
+    """
+    s = max(24, int(size))
+    op = max(0.0, min(1.0, float(opacity)))
+    key = (s, int(round(op * 1000)))
+    cached = _WATERMARK_CACHE.get(key)
+    if cached is not None:
+        return cached
+    u = s / 64.0
+    pm = QPixmap(s, s)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setOpacity(op)
+    # elongated hexagon frame — identical coordinates to the app mark
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    hex_pen = QPen(QColor(theme.GOLD), max(1.5, float(round(1.6 * u))))
+    hex_pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
+    p.setPen(hex_pen)
+    rx, top, bot, shoulder = 18.0, 9.0, 55.0, 19.5
     p.drawPolygon(
-        QPolygonF(
-            [
-                QPointF(cx, ty - d * 1.5),
-                QPointF(cx + d, ty),
-                QPointF(cx, ty + d * 1.5),
-                QPointF(cx - d, ty),
-            ]
+        _poly(
+            (32 * u, top * u), ((32 + rx) * u, shoulder * u), ((32 + rx) * u, (64 - shoulder) * u),
+            (32 * u, bot * u), ((32 - rx) * u, (64 - shoulder) * u), ((32 - rx) * u, shoulder * u),
         )
     )
-    # нижняя черта-акцент
-    p.setPen(QPen(QColor(143, 116, 64), max(0.8, s * 0.016)))
-    p.drawLine(QPointF(cx - s * 0.10, cy + s * 0.345), QPointF(cx + s * 0.10, cy + s * 0.345))
+    _pips(p, s, ys=(15.2, 48.8), r=2.3, color=theme.GOLD)
+    _h_monogram(
+        p, s, top=21.0, bottom=43.0, pillar=3.2, half=6.4, dy=4.6,
+        color=theme.GOLD_BRIGHT,
+    )
     p.end()
-    return QIcon(pm)
+    _WATERMARK_CACHE[key] = pm
+    return pm
 
 
-# --------------------------------------------------------------------------- 0.7.0 Orokin line glyphs
-def _diamond(p: QPainter, cx: float, cy: float, r: float, *, filled: bool, color: str) -> None:
-    """Ромб (орокинский ромб) — общий элемент навигационных глифов."""
-    pts = [
-        QPointF(cx, cy - r),
-        QPointF(cx + r, cy),
-        QPointF(cx, cy + r),
-        QPointF(cx - r, cy),
-    ]
-    if filled:
-        p.setBrush(QColor(color))
-        p.setPen(Qt.PenStyle.NoPen)
-    p.drawPolygon(QPolygonF(pts))
-    if filled:
-        p.setBrush(Qt.BrushStyle.NoBrush)
+# --------------------------------------------------------------------------- 0.8.0 sidebar line glyphs
+def nav_icon(kind: str, color: Optional[str] = None, size: int = 18) -> QPixmap:
+    """Thin geometric line glyphs for the sidebar: inventory / relics / report / settings / about.
 
-
-def nav_icon(kind: str, color: str = "#c9b88f", size: int = 18) -> QPixmap:
-    """0.7.0: орокинские line-глифы сайдбара (inventory / relics / report / settings / about)."""
-    from PySide6.QtCore import QRectF
-    from PySide6.QtGui import QFont
-
+    ``color`` defaults to theme.GOLD (pass ``theme.TEXT_DIM`` for inactive, ``theme.GOLD_BRIGHT``
+    for active). Stroke ~1.4 px at 18 px; no fonts, no filled blobs except the tiny accent cores.
+    """
+    color = color or theme.GOLD
     s = max(12, int(size))
     pm = QPixmap(s, s)
     pm.fill(Qt.GlobalColor.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    pen = QPen(QColor(color), max(1.25, s * 0.075))
+    u = s / 18.0
+    pen = QPen(QColor(color), max(1.3, 1.4 * u))
     pen.setCapStyle(Qt.PenCapStyle.RoundCap)
     pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
     p.setPen(pen)
     p.setBrush(Qt.BrushStyle.NoBrush)
-    u = s / 18.0
-    c = QPointF(9 * u, 9 * u)
+    c = 9.0 * u
+
     if kind == "inventory":
-        # «сокровищница»: 2×2 орокинских ромба
-        rr = 2.45 * u
-        for x, y in ((5.9, 5.9), (12.1, 5.9), (5.9, 12.1), (12.1, 12.1)):
-            _diamond(p, x * u, y * u, rr, filled=False, color=color)
+        # 2×2 grid of square cells — «ячейки инвентаря»
+        a, gap = 5.3 * u, 1.6 * u
+        x0 = c - gap / 2 - a
+        y0 = c - gap / 2 - a
+        for iy in (0, 1):
+            for ix in (0, 1):
+                p.drawRect(QRectF(x0 + ix * (a + gap), y0 + iy * (a + gap), a, a))
     elif kind == "relics":
-        _diamond(p, c.x(), c.y(), 7.1 * u, filled=False, color=color)
-        _diamond(p, c.x(), c.y(), 2.9 * u, filled=False, color=color)
-        p.setBrush(QColor(color))
+        # void relic: rhombus frame + filled diamond core
+        p.drawPolygon(_poly((c, 1.9 * u), (16.1 * u, c), (c, 16.1 * u), (1.9 * u, c)))
         p.setPen(Qt.PenStyle.NoPen)
-        p.drawEllipse(c, 1.25 * u, 1.25 * u)
+        p.setBrush(QColor(color))
+        rr = 2.7 * u
+        p.drawPolygon(_poly((c, c - rr), (c + rr, c), (c, c + rr), (c - rr, c)))
+        p.setBrush(Qt.BrushStyle.NoBrush)
     elif kind == "report":
-        # платина: монета с ромбом-самоцветом и лучами
-        p.drawEllipse(c, 6.9 * u, 6.9 * u)
-        _diamond(p, c.x(), c.y(), 3.3 * u, filled=False, color=color)
-        p.setBrush(QColor(color))
+        # platinum: coin (circle) with a diamond face and a small core
+        p.drawEllipse(QPointF(c, c), 6.7 * u, 6.7 * u)
+        rr = 3.4 * u
+        p.drawPolygon(_poly((c, c - rr), (c + rr, c), (c, c + rr), (c - rr, c)))
         p.setPen(Qt.PenStyle.NoPen)
-        p.drawEllipse(c, 1.0 * u, 1.0 * u)
-        for ang in (0, 90, 180, 270):
-            a = math.radians(ang)
-            p.drawLine(
-                QPointF(c.x() + 6.9 * u * math.cos(a), c.y() + 6.9 * u * math.sin(a)),
-                QPointF(c.x() + 8.6 * u * math.cos(a), c.y() + 8.6 * u * math.sin(a)),
-            )
+        p.setBrush(QColor(color))
+        p.drawEllipse(QPointF(c, c), 1.05 * u, 1.05 * u)
+        p.setBrush(Qt.BrushStyle.NoBrush)
     elif kind == "settings":
-        # орокинское солнце: кольцо + чередующиеся лучи
-        p.drawEllipse(c, 3.2 * u, 3.2 * u)
-        p.drawEllipse(c, 1.05 * u, 1.05 * u)
-        for i in range(8):
-            ang = math.radians(i * 45)
-            r1 = 5.4 * u
-            r2 = (7.9 if i % 2 == 0 else 6.9) * u
-            p.drawLine(
-                QPointF(c.x() + r1 * math.cos(ang), c.y() + r1 * math.sin(ang)),
-                QPointF(c.x() + r2 * math.cos(ang), c.y() + r2 * math.sin(ang)),
-            )
+        # three sliders with square knobs — «настройки» without a gear/sun
+        for y, kx in ((4.3 * u, 11.6 * u), (9.0 * u, 5.8 * u), (13.7 * u, 9.4 * u)):
+            p.drawLine(QPointF(2.4 * u, y), QPointF(15.6 * u, y))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(color))
+            p.drawRect(QRectF(kx - 1.7 * u, y - 1.7 * u, 3.4 * u, 3.4 * u))
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
     elif kind == "about":
-        p.drawEllipse(c, 7.0 * u, 7.0 * u)
-        f = QFont("Golos Text", int(round(10.0 * u)))
-        f.setBold(True)
-        p.setFont(f)
-        p.setPen(QPen(QColor(color)))
-        p.drawText(QRectF(0, -0.4 * u, 18 * u, 18 * u), Qt.AlignmentFlag.AlignCenter, "i")
+        # info: circle + drawn «i» (dot + stem), no font glyph
+        p.drawEllipse(QPointF(c, c), 6.7 * u, 6.7 * u)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(color))
+        p.drawEllipse(QPointF(c, 5.35 * u), 0.95 * u, 0.95 * u)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(pen)
+        p.drawLine(QPointF(c, 8.2 * u), QPointF(c, 12.9 * u))
+    else:
+        # unknown kind: small diamond so the slot is never blank
+        p.drawPolygon(_poly((c, 4.0 * u), (14.0 * u, c), (c, 14.0 * u), (4.0 * u, c)))
     p.end()
     return pm
 
 
 def avatar_pixmap(letter: str, size: int = 42, online: bool = False) -> QPixmap:
-    """Round avatar: gradient + initial letter + gold ring (+ green status dot)."""
-    from PySide6.QtCore import QRectF
-    from PySide6.QtGui import QFont, QFontMetricsF, QLinearGradient
+    """Round avatar: cold graphite gradient + initial letter + gold ring (+ green status dot)."""
+    from PySide6.QtGui import QFont, QLinearGradient
 
     s = max(24, int(size))
     pm = QPixmap(s, s)
@@ -177,22 +287,23 @@ def avatar_pixmap(letter: str, size: int = 42, online: bool = False) -> QPixmap:
     p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
     r = QRectF(1.5, 1.5, s - 3.0, s - 3.0)
     grad = QLinearGradient(0, 0, 0, s)
-    grad.setColorAt(0.0, QColor(72, 58, 32, 255))
-    grad.setColorAt(0.55, QColor(38, 46, 62, 255))
-    grad.setColorAt(1.0, QColor(26, 32, 46, 255))
+    grad.setColorAt(0.0, QColor(34, 42, 53, 255))
+    grad.setColorAt(0.55, QColor(27, 34, 44, 255))
+    grad.setColorAt(1.0, QColor(17, 22, 30, 255))
     p.setBrush(grad)
-    p.setPen(QPen(QColor(200, 170, 105, 255), max(1.4, s * 0.045)))
+    p.setPen(QPen(QColor(201, 181, 126, 255), max(1.4, s * 0.045)))
     p.drawEllipse(r)
     text = (letter or "?").strip()[:1].upper()
-    f = QFont("Segoe UI", int(round(s * 0.42)))
-    f.setBold(True)
+    f = QFont(theme.FONT_BODY)
+    f.setPixelSize(max(10, int(round(s * 0.42))))
+    f.setWeight(QFont.Weight.DemiBold)
     p.setFont(f)
-    p.setPen(QColor(246, 220, 160, 255))
+    p.setPen(QColor(242, 226, 176, 255))
     p.drawText(QRectF(0, 0, s, s), Qt.AlignmentFlag.AlignCenter, text)
     if online:
         d = max(8, int(round(s * 0.28)))
-        p.setPen(QPen(QColor(11, 15, 22, 255), max(1.5, s * 0.055)))
-        p.setBrush(QColor(143, 214, 164, 255))
+        p.setPen(QPen(QColor(11, 16, 22, 255), max(1.5, s * 0.055)))
+        p.setBrush(QColor(143, 195, 156, 255))
         p.drawEllipse(QRectF(s - d - 0.5, s - d - 0.5, d, d))
     p.end()
     return pm

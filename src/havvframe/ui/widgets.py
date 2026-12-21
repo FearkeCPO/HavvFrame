@@ -1,4 +1,9 @@
-"""Shared widgets for the 0.3.2 user UI: item block size + relic price badges."""
+"""Shared widgets: item block size, rarity price badges, sidebar chips (0.8.0 Warframe UI).
+
+0.8.0: flat / cold / radius 0.  ``SizeSelector`` is a ``#seg`` control (CAPS), rarity
+badges use the ``RARITY_*`` tokens (rectangles, no 6 px radius, no warm hand-picked
+hex colours), MR pill is a hairline square instead of a gold pill.
+"""
 from __future__ import annotations
 
 from typing import Any, Optional
@@ -10,7 +15,7 @@ from . import theme
 
 # --------------------------------------------------------------------------- block size
 SIZE_MODES: list[tuple[str, str]] = [
-    ("small", "Маленький"),
+    ("small", "Список"),
     ("medium", "Средний"),
     ("large", "Большой"),
 ]
@@ -46,7 +51,7 @@ def normalize_size(value: Any) -> str:
 
 
 class SizeSelector(QWidget):
-    """Segmented control «Маленький | Средний | Большой» (item block size)."""
+    """Segmented control «СПИСОК | СРЕДНИЙ | БОЛЬШОЙ» (``#seg``, CAPS, item block size)."""
 
     changed = Signal(str)
 
@@ -58,12 +63,12 @@ class SizeSelector(QWidget):
         lay.setSpacing(4)
         self._buttons: dict[str, QPushButton] = {}
         for key, label in SIZE_MODES:
-            b = QPushButton(label)
+            b = QPushButton(theme.caps(label))
             b.setObjectName("seg")
             b.setCheckable(True)
             b.setChecked(key == self._value)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.setToolTip(f"Размер блоков: {label.lower()}")
+            b.setToolTip(f"Вид: {label.lower()} — размер строк и плиток")
             b.clicked.connect(lambda _=False, k=key: self.set_value(k, emit=True))
             self._buttons[key] = b
             lay.addWidget(b)
@@ -105,19 +110,20 @@ class UserChip(QFrame):
         texts.setSpacing(2)
         self._name = QLabel("Игрок")
         self._name.setStyleSheet(
-            f"color: {theme.TEXT}; font-size: 13.5px; font-weight: 700; background: transparent;"
+            f"color: {theme.TEXT}; font-size: 12.5px; font-weight: 600; background: transparent;"
         )
         texts.addWidget(self._name)
         row = QHBoxLayout()
         row.setSpacing(6)
         self._mr = QLabel("MR —")
         self._mr.setStyleSheet(
-            f"color: {theme.GOLD_BRIGHT}; background: {theme.BG_ACTIVE}; border-radius: 7px;"
-            " padding: 1px 6px; font-size: 10px; font-weight: 700;"
+            f"color: {theme.GOLD}; background: transparent; border: 1px solid {theme.BORDER};"
+            ' border-radius: 0px; padding: 1px 5px; font-family: "Exo 2", "Fira Sans", sans-serif;'
+            " font-size: 10px; font-weight: 600; letter-spacing: 0.9px;"
         )
         row.addWidget(self._mr)
         self._sub = QLabel("нет данных")
-        self._sub.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 10.5px; background: transparent;")
+        self._sub.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-size: 10.5px; background: transparent;")
         row.addWidget(self._sub)
         row.addStretch(1)
         texts.addLayout(row)
@@ -210,12 +216,12 @@ class MarketNavCard(QFrame):
         texts.setSpacing(1)
         self._title = QLabel("Warframe.Market")
         self._title.setStyleSheet(
-            f"color: {theme.TEXT}; font-size: 13px; font-weight: 700; background: transparent;"
+            f"color: {theme.TEXT}; font-size: 12.5px; font-weight: 600; background: transparent;"
         )
         texts.addWidget(self._title)
         self._status = QLabel("Вход не выполнен")
         self._status.setStyleSheet(
-            f"color: {theme.TEXT_DIM}; font-size: 10.5px; background: transparent;"
+            f"color: {theme.TEXT_MUTED}; font-size: 10.5px; background: transparent;"
         )
         texts.addWidget(self._status)
         lay.addLayout(texts, 1)
@@ -229,8 +235,8 @@ class MarketNavCard(QFrame):
         """Subtitle: «Вход не выполнен» / «Вход: Tenno».
 
         The order count is NOT put into the subtitle: a 204 px sidebar card clips
-        «Вход: Tenno · ордеров: 7» — the full text (with the count) is in the
-        tooltip instead.
+        «Вход: Tenno · ордеров на продажу: 7» — the full text (with the count) is in
+        the tooltip instead.  0.8.0 r2 (UX B5): user-facing wording, no «sell-ордера».
         """
         if logged_in:
             who = (name or "аккаунт").strip() or "аккаунт"
@@ -240,12 +246,12 @@ class MarketNavCard(QFrame):
                 f"color: {theme.GREEN}; font-size: 10.5px; background: transparent;"
             )
             self.setToolTip(
-                f"Warframe.Market: вход выполнен ({who}) · мои sell-ордера: {int(orders or 0)}"
+                f"Warframe.Market: вход выполнен ({who}) · ордеров на продажу: {int(orders or 0)}"
             )
         else:
             self._status.setText("Вход не выполнен")
             self._status.setStyleSheet(
-                f"color: {theme.TEXT_DIM}; font-size: 10.5px; background: transparent;"
+                f"color: {theme.TEXT_MUTED}; font-size: 10.5px; background: transparent;"
             )
             self.setToolTip("Warframe.Market: вход в аккаунт и мои ордера (только чтение)")
 
@@ -266,9 +272,21 @@ class MarketNavCard(QFrame):
 
 # --------------------------------------------------------------------------- relic price badges
 _COLORS = {
-    "gold": {"fg": "#f8dd96", "bg": "#3b2e12", "border": "#a0813b"},
-    "silver": {"fg": "#e4ebf6", "bg": "#223141", "border": "#74879f"},
-    "bronze": {"fg": "#efb07d", "bg": "#382217", "border": "#a36138"},
+    "gold": {
+        "fg": theme.RARITY_GOLD,
+        "bg": theme.RARITY_GOLD_BG,
+        "border": theme.RARITY_GOLD_BORDER,
+    },
+    "silver": {
+        "fg": theme.RARITY_SILVER,
+        "bg": theme.RARITY_SILVER_BG,
+        "border": theme.RARITY_SILVER_BORDER,
+    },
+    "bronze": {
+        "fg": theme.RARITY_BRONZE,
+        "bg": theme.RARITY_BRONZE_BG,
+        "border": theme.RARITY_BRONZE_BORDER,
+    },
     "avg": {"fg": theme.TEXT_DIM, "bg": "transparent", "border": "transparent"},
 }
 # Non-colour cue for the three metals (also distinguishes gold/bronze for CVD).
@@ -377,6 +395,11 @@ class _PriceBadge(QFrame):
             lay.addWidget(g)
         self._num = QLabel("—")
         self._num.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # 0.8.0: tabular digits (Fira 600); colour comes from the tone stylesheet below.
+        try:
+            self._num.setFont(theme.tabular_font(12.5, 600))
+        except Exception:  # noqa: BLE001
+            pass
         lay.addWidget(self._num)
         self._plat: Optional[QLabel] = None
         if self._kind == "avg":
@@ -407,13 +430,13 @@ class _PriceBadge(QFrame):
         st = _COLORS.get(self._kind, _COLORS["avg"])
         if self._empty:
             self.setStyleSheet(
-                "QFrame#priceBadge { background: transparent; border: 1px solid transparent; border-radius: 6px; } "
-                f"QFrame#priceBadge QLabel {{ color: {theme.TEXT_MUTED}; font-size: 13px; font-weight: 600; }}"
+                "QFrame#priceBadge { background: transparent; border: 1px solid transparent; border-radius: 0px; } "
+                f"QFrame#priceBadge QLabel {{ color: {theme.TEXT_MUTED}; background: transparent; }}"
             )
         else:
             self.setStyleSheet(
-                f"QFrame#priceBadge {{ background: {st['bg']}; border: 1px solid {st['border']}; border-radius: 6px; }} "
-                f"QFrame#priceBadge QLabel {{ color: {st['fg']}; font-size: 13px; font-weight: 600; }}"
+                f"QFrame#priceBadge {{ background: {st['bg']}; border: 1px solid {st['border']}; border-radius: 0px; }} "
+                f"QFrame#priceBadge QLabel {{ color: {st['fg']}; background: transparent; }}"
             )
         for w in (self._glyph, self._plat):
             if w is not None:
@@ -458,18 +481,21 @@ class PriceBadges(QWidget):
 
 
 def price_headers(compact: bool = False) -> QWidget:
-    """Column captions aligned with :class:`PriceBadges` (for the list view)."""
+    """Column captions aligned with :class:`PriceBadges` (CAPS, RARITY_* colours, 0.8.0)."""
     w = _COMPACT_WIDTHS if compact else _FULL_WIDTHS
     box = QWidget()
     lay = QHBoxLayout(box)
     lay.setContentsMargins(0, 0, 0, 0)
     lay.setSpacing(4)
     for key, text in (("gold", "золото"), ("silver", "серебро"), ("bronze", "бронза"), ("avg", "среднее")):
-        lab = QLabel(text)
+        lab = QLabel(theme.caps(text))
         lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lab.setFixedWidth(int(w.get(key, 62)))
         col = _COLORS[key]["fg"] if key != "avg" else theme.TEXT_MUTED
-        lab.setStyleSheet(f"color: {col}; font-size: 12px; font-weight: 600;")
+        lab.setStyleSheet(
+            f"color: {col}; font-family: {theme.STACK_CAPS}; font-size: 10.5px; font-weight: 600;"
+            " letter-spacing: 1.1px; background: transparent;"
+        )
         lab.setToolTip(_TIPS[key])
         lay.addWidget(lab)
     return box

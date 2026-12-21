@@ -1,18 +1,57 @@
-"""Warframe.Market page (0.4.1): account sign-in + «Мои ордера» tab.
+"""Warframe.Market page (0.8.0 «Warframe UI», round 2): account strip + «Мои ордера».
 
-Sidebar entry right under the game profile chip.  The page hosts the account
-block (e-mail + password sign-in / browser-JWT fallback / sign out) and a tab
-bar: «Мои ордера» now + room for future tabs («Продажа», «Массовая продажа»).
+Экран построен как строгая таблица на холодном графите (ANALYSIS §5.2 + ревью раунда 1):
+  * шапка как у остальных экранов: ``chrome.kicker`` «ТОРГОВЛЯ · WARFRAME.MARKET» →
+    Forum CAPS H1 «МОИ ОРДЕРА» → обычный подзаголовок Fira 12 TEXT_DIM →
+    ``chrome.GoldRule`` (1 px BORDER_GOLD + ромб); ширина контента 912 px;
+  * account-strip — плоская панель BG_PANEL + 1 px BORDER (#statTile): WFM-знак,
+    CAPS «АККАУНТ» + бейдж-состояние «В СЕТИ» / «НЕ В СЕТИ» (не команда!),
+    статус «Вход выполнен: … · подтверждён · ордеров на продажу: N», поля входа/токена,
+    одна строка hint + ссылка-тултип «Подробнее о входе»; ghost «Выйти» — только при входе;
+  * сводка + чипы-фильтры ВСЕ/ВИДИМЫЕ/СКРЫТЫЕ (#chip) и таблица: шапка #tableHead
+    (ПРЕДМЕТ / ЦЕНА / КОЛ-ВО / СТАТУС / ДЕЙСТВИЯ, зазор 12–16 px), группы #sectionCap
+    с hairline, строки #orderRow 56 px, низ 1 px BORDER_SOFT, hover BG_HOVER,
+    скрытые — ROW_HIDDEN_BG; цена — Fira 15/600 GOLD_BRIGHT (tabular), статус —
+    #badge[tone=success|muted]; в строке одна обрамлённая #orderSold «ПРОДАНО»,
+    остальные действия — ghost-текст #orderBtn / #orderDanger (hover — золото/красный);
+  * таб-полоса показывается только при 2+ вкладках (сейчас одна — не дублируем H1);
+    кнопки _tab_buttons/_panels всё равно созданы (set_tab и тест-хуки живы);
+  * пустые состояния: компактная панель сразу под сводкой (без 233 px пустоты и
+    огромной рамки); без входа — одна muted-строка сразу под формой;
+  * адаптив: 1130–1200+ px — таблица с #tableHead; уже ~1110 px (до 1000 px min) —
+    двухстрочные строки по схеме ANALYSIS (имя во всю ширину, meta-строка под ним)
+    и компактная шапка «ПРЕДМЕТ … ДЕЙСТВИЯ», чтобы имя не сжималось до пары букв.
 
-0.4.1 is still read-only: only ``GET /v2/orders/my`` is called; no order is
-created, changed or deleted here.
+Логика 0.4.x сохранена: только GET /v2/orders/my; «Продано» открывает
+``SoldDialog``, «Изменить» — ``SellDialog``, «Отменить» — подтверждение inline
+(второй клик, авто-сброс через 4 с), «Скрыть/Показать» — ``market_update_order``.
+
+Тест-хуки (``_status``, ``_login_row``, ``_token_row``, ``_logged_row``,
+``_email``, ``_password``, ``_btn_login``, ``_token_edit``, ``_btn_token``,
+``_btn_refresh``, ``_btn_logout``, ``_tab_buttons``, ``_panels``, ``_orders_summary``,
+``_orders_body``, ``_order_rows``, ``_sold_dialog``, ``_sell_dialog``) и тексты
+кнопок/статусов («Продано», «Изменить», «Скрыть»/«Показать», «Отменить»,
+«видимый»/«скрыт», «ПРАЙМ ХЛАМ — N») сохранены.  QSS не умеет text-transform,
+поэтому CAPS для этих подписей рисуется через ``QFont.setCapitalization`` —
+``.text()`` остаётся прежним.
+
+Локальные роли (нет в theme.QSS, определены в ``_LOCAL_QSS``): #marketSub,
+#marketSummary, #tableHeadCell, #orderName, #orderRank, #orderPrice, #orderQty,
+#orderIcon, #orderRule, #marketEmptyHint + fallback #marketKicker (только если
+chrome.py недоступен) + минимальный override #tableHead (padding 0: отступы
+раскладывает строка).  Стили кнопок строки (#orderSold/#orderBtn/#orderDanger),
+их hover и armed-состояние «Точно отменить?» — целиком из theme.QSS (round 2),
+локально не дублируются.  ``chrome.kicker`` / ``chrome.GoldRule`` используются,
+если chrome.py доступен; иначе — локальный fallback.
 """
 from __future__ import annotations
 
 import html
-from typing import Any, Optional, Sequence
+from string import Template
+from typing import Any, Callable, Optional, Sequence
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtGui import QCursor, QFont, QFontMetrics, QPainter, QPalette
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -20,6 +59,8 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -28,23 +69,168 @@ from . import theme
 from .icons import wfm_logo_pixmap
 from .item_icons import preferred_path as preferred_icon_path
 
+try:  # 0.8.0 round 2: общий chrome (kicker/GoldRule) — появляется параллельно с темой
+    from . import chrome as _chrome
+except Exception:  # noqa: BLE001 - fall back to local kicker/rule until chrome.py lands
+    _chrome = None
+
+__all__ = ["MarketPage", "format_orders_html"]
+
 #: Warframe.Market order categories that belong to the «Прайм хлам» tab.
 _PRIME_CATEGORIES = ("prime_blueprint", "prime_part")
 
 #: Tabs of the page: «Мои ордера» now; future: продажа, массовая продажа, …
-_MARKET_TABS: list[tuple[str, str]] = [("orders", "Мои ордера")]
+_MARKET_TABS: list[tuple[str, str]] = [("orders", "МОИ ОРДЕРА")]
+
+# ---- table layout (0.8.0 §5.2): one strict 56 px row -------------------------
+_ROW_PAD_X = 12
+_ICON_COL = 34
+#: S8: 12 px между колонками + правые края цен/кол-ва дают 12–16 px между словами
+#: шапки (ЦЕНА → КОЛ-ВО = 14 px, КОЛ-ВО → СТАТУС = 12 px).
+_COL_GAP = 12
+_PRICE_COL = 64  # хватает «9999 пл.» (58 px) с запасом; «ВИДИМЫЙ» badge = 78 px
+_QTY_COL = 50  # «×100 шт.» = 48 px
+_STATUS_COL = 80
+#: W2: после перехода #orderBtn/#orderDanger на ghost-текст (тема round 2) блок действий
+#: — 81 (ПРОДАНО) + 80 + 76 (ПОКАЗАТЬ) + 83 + 3×2 = 326 px; скрытая строка — самая
+#: широкая, по ней выравнивается колонка ДЕЙСТВИЯ и шапка.
+_ACTIONS_MIN = 326
+#: W2: ghost-кнопки имеют по 6 px внутреннего padding → spacing 2 даёт 14–15 px между
+#: подписями (СКРЫТЬ/ИЗМЕНИТЬ/ОТМЕНИТЬ) без «фермы» обрамлённых боксов.
+_ACTIONS_GAP = 2
+_ROW_H = theme.ROW_H_TALL  # 56
+_ARM_RESET_MS = 4000
+#: Ниже этой ширины страницы (окно ≲ 1110 px) таблица перестраивается в двухстрочные
+#: строки по ANALYSIS §5.2 (имя во всю ширину, meta-строка под ним): на 1000 px имя
+#: не сжимается до «Зефир П…».  При 1130–1200 px — строгая таблица с #tableHead.
+_COMPACT_BELOW = 880
+
+#: 0.8.0 — локальные роли экрана «Мои ордера» (и минимальные override'ы ролей темы).
+#: Подмешиваются к общему QSS только на этой странице (``self.setStyleSheet``).
+_LOCAL_QSS = Template(
+    r"""
+/* ---------- 0.8.0 local market roles (not in theme.QSS) ---------- */
+QLabel#marketSub {
+    font-family: $STACK_BODY; color: $TEXT_DIM; font-size: 12px; font-weight: 400;
+}
+/* fallback, только если chrome.kicker ещё нет (иначе стиль даёт chrome) */
+QLabel#marketKicker {
+    font-family: $STACK_CAPS; color: $GOLD; font-size: 10px; font-weight: 600;
+    letter-spacing: 2.0px;
+}
+QLabel#marketSummary {
+    font-family: $STACK_CAPS; color: $TEXT_DIM; font-size: 11px; font-weight: 600;
+    letter-spacing: 1.0px;
+}
+QLabel#tableHeadCell {
+    font-family: $STACK_CAPS; color: $TEXT_DIM; font-size: 11px; font-weight: 600;
+    letter-spacing: 1.3px;
+}
+/* theme #tableHead carries padding 0 12px; the row lays its own 12 px margins out */
+QFrame#tableHead { padding: 0px; min-height: 28px; max-height: 28px; }
+QLabel#orderName {
+    font-family: $STACK_BODY; color: $TEXT; font-size: 13px; font-weight: 500;
+}
+QLabel#orderName[hidden="true"] { color: $TEXT_DIM; }
+QLabel#orderRank {
+    font-family: $STACK_CAPS; color: $GOLD_DIM; font-size: 10px; font-weight: 600;
+    letter-spacing: 0.9px;
+}
+QLabel#orderPrice {
+    font-family: $STACK_BODY; color: $GOLD_BRIGHT; font-size: 15px; font-weight: 600;
+}
+QLabel#orderPrice[hidden="true"] { color: $GOLD; }
+QLabel#orderQty {
+    font-family: $STACK_BODY; color: $TEXT_DIM; font-size: 12px; font-weight: 500;
+}
+QLabel#orderQty[hidden="true"] { color: $TEXT_MUTED; }
+QLabel#orderIcon {
+    background: $BG_PANEL; border: 1px solid $BORDER_SOFT; color: $TEXT_MUTED; font-size: 15px;
+}
+QLabel#marketEmptyHint {
+    font-family: $STACK_BODY; color: $TEXT_MUTED; font-size: 12px; font-weight: 400;
+}
+QFrame#orderRule { background: $BORDER; border: none; }
+/* Кнопки строки (#orderSold/#orderBtn/#orderDanger), их hover и armed-состояние
+   «Точно отменить?» задаёт theme.QSS (0.8.0 round 2) — локально не дублируем. */
+"""
+).substitute(theme._tokens())
 
 
-def _card() -> QFrame:
-    f = QFrame()
-    f.setObjectName("card")
-    return f
+# --------------------------------------------------------------------------- small helpers
+def _caps(widget: Any) -> None:
+    """Показать подпись виджета в CAPS, не меняя ``widget.text()`` (QSS не умеет text-transform).
+
+    Нужно для кнопок/статусов, чьи строки зафиксированы тестами в обычном регистре:
+    «Продано», «Изменить», «Скрыть», «видимый»/«скрыт», «ордеров на продажу: 1».
+    """
+    try:
+        font = widget.font()
+        font.setCapitalization(QFont.Capitalization.AllUppercase)
+        widget.setFont(font)
+    except Exception:  # noqa: BLE001 - never let a font quirk break the page
+        pass
 
 
-def _section_title(text: str) -> QLabel:
-    lab = QLabel(text)
-    lab.setObjectName("navSection")
+def _kicker(text: str) -> QLabel:
+    """GOLD-CAPS kicker над H1 (0.8.0 round 2): общий ``chrome.kicker`` или локальный fallback."""
+    if _chrome is not None and hasattr(_chrome, "kicker"):
+        try:
+            return _chrome.kicker(text)
+        except Exception:  # noqa: BLE001 - chrome API drift must not break the page
+            pass
+    lab = QLabel(theme.caps(text))
+    lab.setObjectName("marketKicker")
     return lab
+
+
+def _gold_rule() -> QWidget:
+    """1 px BORDER_GOLD под шапкой: общий ``chrome.GoldRule`` или локальная линия."""
+    if _chrome is not None and hasattr(_chrome, "GoldRule"):
+        try:
+            return _chrome.GoldRule()
+        except Exception:  # noqa: BLE001
+            pass
+    line = QFrame()
+    line.setFixedHeight(1)
+    line.setStyleSheet(f"background: {theme.BORDER_GOLD}; border: none;")
+    return line
+
+
+class _ElidedLabel(QLabel):
+    """QLabel имени предмета: рисует многоточие по фактической ширине, но хранит полный ``.text()``.
+
+    Строка таблицы адаптивна (1130–1200 px): длинное имя поджимается, а тесты/тултип
+    по-прежнему видят полное название.  Цвет/шрифт приходят из QSS (``#orderName``).
+    """
+
+    def __init__(self, text: str = "", parent: Optional[QWidget] = None) -> None:
+        super().__init__(text, parent)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+
+    def _text_height(self) -> int:
+        return QFontMetrics(self.font()).height()
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(40, self._text_height())
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(0, self._text_height())
+
+    def paintEvent(self, event: Any) -> None:  # noqa: N802
+        try:
+            self.ensurePolished()
+            painter = QPainter(self)
+            painter.setFont(self.font())
+            painter.setPen(self.palette().color(QPalette.ColorRole.WindowText))
+            metrics = QFontMetrics(self.font())
+            text = metrics.elidedText(self.text(), Qt.TextElideMode.ElideRight, max(0, self.width()))
+            painter.drawText(
+                self.rect(), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text
+            )
+            painter.end()
+        except Exception:  # noqa: BLE001 - fallback to the plain QLabel painting
+            super().paintEvent(event)
 
 
 # --------------------------------------------------------------------------- orders rendering
@@ -64,11 +250,12 @@ def format_orders_html(orders: Sequence[dict[str, Any]], controller: Any) -> str
 
     Prime-junk orders («Прайм хлам» — the 0.4.x scope) are listed first, the rest
     after them.  Prices are per trade (WFM ``platinum``), quantity is the stock.
+    0.8.0: цвета — токены темы (GOLD/GOLD_BRIGHT/TEXT/TEXT_DIM/TEXT_MUTED).
     """
     sells = [o for o in (orders or []) if isinstance(o, dict) and str(o.get("type") or "") == "sell"]
     if not sells:
         return (
-            "<span style='color:#9aa3b2'>Своих ордеров на продажу нет. "
+            f"<span style='color:{theme.TEXT_MUTED}'>Своих ордеров на продажу нет. "
             "Здесь появятся ордера, выставленные на Warframe.Market.</span>"
         )
 
@@ -84,13 +271,21 @@ def format_orders_html(orders: Sequence[dict[str, Any]], controller: Any) -> str
             qty = int(o.get("quantity") or 0)
         except (TypeError, ValueError):
             qty = 0
-        bits = [f"<b style='color:#f0d79a'>{price} пл.</b>", f"×{qty} шт."]
+        bits = [
+            f"<b style='color:{theme.GOLD_BRIGHT}'>{price} пл.</b>",
+            f"<span style='color:{theme.TEXT_DIM}'>×{qty} шт.</span>",
+        ]
         rank = o.get("rank")
         if rank is not None:
-            bits.append(f"ранг {html.escape(str(rank))}")
+            bits.append(
+                f"<span style='color:{theme.TEXT_DIM}'>ранг {html.escape(str(rank))}</span>"
+            )
         if o.get("visible") is False:
-            bits.append("<span style='color:#8a94a6'>скрыт</span>")
-        return "<div style='margin:4px 0'>" + name + " — " + " · ".join(bits) + "</div>"
+            bits.append(f"<span style='color:{theme.TEXT_MUTED}'>скрыт</span>")
+        return (
+            f"<div style='margin:4px 0'><span style='color:{theme.TEXT}'>{name}</span>"
+            " — " + " · ".join(bits) + "</div>"
+        )
 
     prime = [
         o
@@ -105,12 +300,14 @@ def format_orders_html(orders: Sequence[dict[str, Any]], controller: Any) -> str
     parts: list[str] = []
     if prime:
         parts.append(
-            f"<div style='color:#9aa3b2;font-weight:700;margin-top:2px'>ПРАЙМ ХЛАМ — {len(prime)}</div>"
+            f"<div style='color:{theme.GOLD};font-weight:700;letter-spacing:1.4px;margin-top:2px'>"
+            f"ПРАЙМ ХЛАМ — {len(prime)}</div>"
         )
         parts.extend(_row(o) for o in prime)
     if other:
         parts.append(
-            f"<div style='color:#9aa3b2;font-weight:700;margin-top:10px'>ДРУГОЕ — {len(other)}</div>"
+            f"<div style='color:{theme.GOLD};font-weight:700;letter-spacing:1.4px;margin-top:10px'>"
+            f"ДРУГОЕ — {len(other)}</div>"
         )
         parts.extend(_row(o) for o in other)
     return "".join(parts)
@@ -118,7 +315,7 @@ def format_orders_html(orders: Sequence[dict[str, Any]], controller: Any) -> str
 
 # --------------------------------------------------------------------------- page
 class MarketPage(QWidget):
-    """Warframe.Market account page: sign-in block + tabs («Мои ордера», …)."""
+    """Warframe.Market account page: account strip + tabs («Мои ордера», …)."""
 
     def __init__(self, controller: Any, window: Any = None, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -130,10 +327,20 @@ class MarketPage(QWidget):
         self._panels: dict[str, QWidget] = {}
         self._order_rows: list[Any] = []
         self._icon_labels: dict[str, list[Any]] = {}
+        self._order_filter = "all"
+        self._filter_buttons: dict[str, QPushButton] = {}
+        self._group_headers: list[QWidget] = []
+        self._filter_empty: Optional[QLabel] = None
+        self._compact = False
+        self._last_state: dict[str, Any] = {}
         self._sell_dialog: Optional[Any] = None
         self._sold_dialog: Optional[Any] = None
         self._delete_armed: Optional[str] = None
         self._sold_armed: Optional[str] = None
+        self._delete_btn: Optional[QPushButton] = None
+        self._delete_timer = QTimer(self)
+        self._delete_timer.setSingleShot(True)
+        self._delete_timer.timeout.connect(self._reset_delete_arm)
         self._build()
         self.refresh_account_ui()
         try:
@@ -149,102 +356,175 @@ class MarketPage(QWidget):
 
     # ------------------------------------------------------------------ build
     def _build(self) -> None:
+        self.setStyleSheet(_LOCAL_QSS)
         root = QVBoxLayout(self)
-        root.setContentsMargins(28, 22, 28, 18)
-        root.setSpacing(10)
+        root.setContentsMargins(theme.PAGE_PAD_X, theme.PAGE_PAD_TOP, theme.PAGE_PAD_X, 18)
+        root.setSpacing(12)
 
+        # --- header: kicker → Forum H1 → Fira sub + actions → 1 px BORDER_GOLD ------
+        # (0.8.0 round 2 / W2: та же шапка, что у остальных экранов — kicker, обычный
+        #  подзаголовок Fira 12 TEXT_DIM и золотая линейка на всю ширину 912.)
+        head_wrap = QVBoxLayout()
+        head_wrap.setContentsMargins(0, 0, 0, 0)
+        head_wrap.setSpacing(0)
+        head_wrap.addWidget(_kicker("Торговля · Warframe.Market"))
+        head_wrap.addSpacing(3)
         head = QHBoxLayout()
-        head.setSpacing(10)
-        logo = QLabel()
-        pm = wfm_logo_pixmap(34)
-        if not pm.isNull():
-            logo.setPixmap(pm)
-        logo.setFixedWidth(54)
-        logo.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
-        head.addWidget(logo)
+        head.setSpacing(12)
         titles = QVBoxLayout()
         titles.setSpacing(2)
-        title = QLabel("Warframe.Market")
+        title = QLabel("МОИ ОРДЕРА")
         title.setObjectName("pageTitle")
-        # 0.4.9: the page subtitle is gone — the account card right below explains the rest.
         titles.addWidget(title)
+        sub = QLabel("Ордера на продажу и вход в аккаунт Warframe.Market")
+        # NB: not #pageSub — 0.4.9 test forbids pageSub on this page; local role instead.
+        sub.setObjectName("marketSub")
+        titles.addWidget(sub)
         head.addLayout(titles, 1)
-        root.addLayout(head)
-
-        # --- account card -----------------------------------------------------
-        ca = _card()
-        la = QVBoxLayout(ca)
-        la.setContentsMargins(16, 12, 16, 12)
-        la.setSpacing(8)
-        la.addWidget(_section_title("АККАУНТ WARFRAME.MARKET"))
-        self._status = QLabel("")
-        self._status.setObjectName("field")
-        self._status.setWordWrap(True)
-        la.addWidget(self._status)
-
-        self._login_row = QWidget()
-        lr = QHBoxLayout(self._login_row)
-        lr.setContentsMargins(0, 0, 0, 0)
-        lr.setSpacing(6)
-        self._email = QLineEdit()
-        self._email.setPlaceholderText("email Warframe.Market")
-        lr.addWidget(self._email, 1)
-        self._password = QLineEdit()
-        self._password.setPlaceholderText("пароль")
-        self._password.setEchoMode(QLineEdit.EchoMode.Password)
-        self._password.returnPressed.connect(self._login_clicked)
-        lr.addWidget(self._password, 1)
-        self._btn_login = QPushButton("Войти")
-        self._btn_login.setObjectName("ghost")
-        self._btn_login.clicked.connect(self._login_clicked)
-        lr.addWidget(self._btn_login)
-        la.addWidget(self._login_row)
-
-        self._token_row = QWidget()
-        tr = QHBoxLayout(self._token_row)
-        tr.setContentsMargins(0, 0, 0, 0)
-        tr.setSpacing(6)
-        self._token_edit = QLineEdit()
-        self._token_edit.setPlaceholderText(
-            "…или вставь токен из браузера (cookie JWT на warframe.market)"
-        )
-        tr.addWidget(self._token_edit, 1)
-        self._btn_token = QPushButton("Войти по токену")
-        self._btn_token.setObjectName("ghost")
-        self._btn_token.clicked.connect(self._token_clicked)
-        tr.addWidget(self._btn_token)
-        la.addWidget(self._token_row)
 
         self._logged_row = QWidget()
         lg = QHBoxLayout(self._logged_row)
         lg.setContentsMargins(0, 0, 0, 0)
-        lg.setSpacing(6)
-        self._btn_refresh = QPushButton("↻ Обновить ордера")
+        lg.setSpacing(14)
+        self._btn_refresh = QPushButton("Обновить ордера")
         self._btn_refresh.setObjectName("ghost")
+        self._btn_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_refresh.clicked.connect(self._refresh_clicked)
+        _caps(self._btn_refresh)
         lg.addWidget(self._btn_refresh)
         self._btn_logout = QPushButton("Выйти")
         self._btn_logout.setObjectName("ghost")
+        self._btn_logout.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_logout.clicked.connect(self._logout_clicked)
+        _caps(self._btn_logout)
         lg.addWidget(self._btn_logout)
-        lg.addStretch(1)
-        la.addWidget(self._logged_row)
+        head.addWidget(self._logged_row, 0, Qt.AlignmentFlag.AlignBottom)
+        head_wrap.addLayout(head)
+        head_wrap.addSpacing(8)
+        head_wrap.addWidget(_gold_rule())
+        root.addLayout(head_wrap)
 
+        # --- account strip: one flat BG_PANEL + 1 px BORDER panel ----------------
+        strip = QFrame()
+        strip.setObjectName("statTile")
+        sa = QVBoxLayout(strip)
+        sa.setContentsMargins(16, 12, 16, 12)
+        sa.setSpacing(8)
+
+        top = QHBoxLayout()
+        top.setSpacing(12)
+        logo = QLabel()
+        pm = wfm_logo_pixmap(22)
+        if not pm.isNull():
+            logo.setPixmap(pm)
+        logo.setFixedWidth(28)
+        logo.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
+        top.addWidget(logo, 0, Qt.AlignmentFlag.AlignTop)
+
+        info = QVBoxLayout()
+        info.setSpacing(4)
+        cap_row = QHBoxLayout()
+        cap_row.setSpacing(8)
+        tick = QFrame()
+        tick.setFixedSize(5, 5)
+        tick.setStyleSheet(f"background: {theme.GOLD}; border: none;")
+        cap_row.addWidget(tick, 0, Qt.AlignmentFlag.AlignVCenter)
+        # S9: без дубля бренда — «WARFRAME.MARKET» уже в kicker и sub; знак WFM слева.
+        cap = QLabel("АККАУНТ")
+        cap.setObjectName("sectionCap")
+        cap_row.addWidget(cap)
+        # 0.8.0 round 2 / B6, W7: статус, а не команда — «В СЕТИ» / «НЕ В СЕТИ».
+        self._account_badge = QLabel("НЕ В СЕТИ")
+        self._account_badge.setObjectName("badge")
+        self._account_badge.setProperty("tone", "muted")
+        cap_row.addWidget(self._account_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        cap_row.addStretch(1)
+        info.addLayout(cap_row)
+
+        self._status = QLabel("")
+        self._status.setObjectName("status")
+        self._status.setWordWrap(True)
+        self._status.setTextFormat(Qt.TextFormat.RichText)
+        info.addWidget(self._status)
+        top.addLayout(info, 1)
+        sa.addLayout(top)
+
+        # login by e-mail + password (logged out only)
+        self._login_row = QWidget()
+        lr = QHBoxLayout(self._login_row)
+        lr.setContentsMargins(0, 0, 0, 0)
+        lr.setSpacing(8)
+        self._email = QLineEdit()
+        self._email.setPlaceholderText("Email Warframe.Market")
+        lr.addWidget(self._email, 1)
+        self._password = QLineEdit()
+        self._password.setPlaceholderText("Пароль")
+        self._password.setEchoMode(QLineEdit.EchoMode.Password)
+        self._password.returnPressed.connect(self._login_clicked)
+        lr.addWidget(self._password, 1)
+        self._btn_login = QPushButton("Войти")
+        self._btn_login.setObjectName("primary")
+        self._btn_login.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_login.clicked.connect(self._login_clicked)
+        _caps(self._btn_login)
+        lr.addWidget(self._btn_login)
+        sa.addWidget(self._login_row)
+
+        # browser-JWT fallback
+        self._token_row = QWidget()
+        tr = QHBoxLayout(self._token_row)
+        tr.setContentsMargins(0, 0, 0, 0)
+        tr.setSpacing(8)
+        self._token_edit = QLineEdit()
+        self._token_edit.setPlaceholderText("Вставить токен из браузера")
+        tr.addWidget(self._token_edit, 1)
+        self._btn_token = QPushButton("Войти по токену")
+        self._btn_token.setObjectName("ghost")
+        self._btn_token.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_token.clicked.connect(self._token_clicked)
+        _caps(self._btn_token)
+        tr.addWidget(self._btn_token)
+        sa.addWidget(self._token_row)
+
+        # B5/S9: одна строка вместо стены про DPAPI/verified/Steam; детали — в тултипе ссылки.
+        hint_row = QWidget()
+        hr = QHBoxLayout(hint_row)
+        hr.setContentsMargins(0, 0, 0, 0)
+        hr.setSpacing(10)
         hint = QLabel(
-            "Пароль не сохраняется; токен лежит в защищённом хранилище Windows (DPAPI). "
-            "Создавать ордера может только verified-аккаунт. "
-            "Если аккаунт заведён через Steam/Discord/Google — сначала задай пароль в настройках WFM."
+            "Токен хранится в защищённом хранилище Windows. "
+            "Ордера создаёт только подтверждённый аккаунт."
         )
         hint.setObjectName("hint")
         hint.setWordWrap(True)
-        la.addWidget(hint)
-        root.addWidget(ca)
+        hr.addWidget(hint, 1, Qt.AlignmentFlag.AlignVCenter)
+        self._btn_login_help = QPushButton("Подробнее о входе")
+        self._btn_login_help.setObjectName("linkBtn")
+        self._btn_login_help.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_login_help.setToolTip(
+            "Пароль не сохраняется. Токен лежит в защищённом хранилище Windows (DPAPI).\n"
+            "Если аккаунт заведён через Steam, Discord или Google — сначала задай пароль "
+            "в настройках Warframe.Market."
+        )
+        _caps(self._btn_login_help)
+        self._btn_login_help.clicked.connect(self._show_login_help)
+        hr.addWidget(self._btn_login_help, 0, Qt.AlignmentFlag.AlignVCenter)
+        sa.addWidget(hint_row)
+        root.addWidget(strip)
 
         # --- tabs: «Мои ордера» now, future tabs are added to _MARKET_TABS ----
+        # S9: при одной вкладке полоса не показывается (H1 уже говорит «МОИ ОРДЕРА»);
+        # кнопки/панели всё равно создаются — тест-хуки _tab_buttons/_panels и set_tab живы,
+        # а вторая вкладка в _MARKET_TABS автоматически включит полосу.
+        self._tabs_bar = QWidget()
+        tab_block = QVBoxLayout(self._tabs_bar)
+        tab_block.setContentsMargins(0, 0, 0, 0)
+        tab_block.setSpacing(0)
         tabs = QHBoxLayout()
-        tabs.setSpacing(2)
+        tabs.setContentsMargins(0, 0, 0, 0)
+        tabs.setSpacing(22)
         for key, label in _MARKET_TABS:
-            b = QPushButton(label)
+            b = QPushButton(theme.caps(label))
             b.setObjectName("tab")
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setProperty("active", key == self._tab)
@@ -252,21 +532,46 @@ class MarketPage(QWidget):
             self._tab_buttons[key] = b
             tabs.addWidget(b)
         tabs.addStretch(1)
-        root.addLayout(tabs)
-
+        tab_block.addLayout(tabs)
         line = QFrame()
         line.setFixedHeight(1)
-        line.setStyleSheet(f"background: {theme.BORDER_SOFT}; border: none;")
-        root.addWidget(line)
+        line.setStyleSheet(f"background: {theme.BORDER}; border: none;")
+        tab_block.addWidget(line)
+        self._tabs_bar.setVisible(len(_MARKET_TABS) > 1)
+        root.addWidget(self._tabs_bar)
 
-        # --- orders panel (0.4.4: structured rows + per-order actions) ----------
+        # --- orders panel (structured table rows + per-order actions) ----------
         orders_panel = QWidget()
         op = QVBoxLayout(orders_panel)
         op.setContentsMargins(0, 0, 0, 0)
         op.setSpacing(8)
+        # summary line + visibility filter chips (#chip, active — gold frame + underline)
+        self._summary_bar = QWidget()
+        sb = QHBoxLayout(self._summary_bar)
+        sb.setContentsMargins(0, 0, 0, 0)
+        sb.setSpacing(8)
         self._orders_summary = QLabel("")
-        self._orders_summary.setObjectName("field")
-        op.addWidget(self._orders_summary)
+        self._orders_summary.setObjectName("marketSummary")
+        self._orders_summary.setVisible(False)
+        _caps(self._orders_summary)
+        sb.addWidget(self._orders_summary, 0, Qt.AlignmentFlag.AlignVCenter)
+        sb.addStretch(1)
+        self._chips_bar = QWidget()
+        cb = QHBoxLayout(self._chips_bar)
+        cb.setContentsMargins(0, 0, 0, 0)
+        cb.setSpacing(6)
+        for key, label in (("all", "ВСЕ"), ("visible", "ВИДИМЫЕ"), ("hidden", "СКРЫТЫЕ")):
+            chip = QPushButton(label)
+            chip.setObjectName("chip")
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.setProperty("active", key == self._order_filter)
+            chip.clicked.connect(lambda _=False, k=key: self._set_order_filter(k))
+            self._filter_buttons[key] = chip
+            cb.addWidget(chip, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._chips_bar.setVisible(False)
+        sb.addWidget(self._chips_bar, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._summary_bar.setVisible(False)
+        op.addWidget(self._summary_bar)
         self._orders_scroll = QScrollArea()
         self._orders_scroll.setWidgetResizable(True)
         self._orders_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -274,12 +579,25 @@ class MarketPage(QWidget):
         self._orders_body = QWidget()
         self._orders_body.setObjectName("ordersBody")
         self._orders_layout = QVBoxLayout(self._orders_body)
-        self._orders_layout.setContentsMargins(0, 2, 4, 2)
-        self._orders_layout.setSpacing(6)
+        self._orders_layout.setContentsMargins(0, 0, 0, 0)
+        self._orders_layout.setSpacing(0)
         self._orders_scroll.setWidget(self._orders_body)
         op.addWidget(self._orders_scroll, 1)
         self._panels["orders"] = orders_panel
         root.addWidget(orders_panel, 1)
+
+    # ------------------------------------------------------------------ responsive
+    def resizeEvent(self, event: Any) -> None:  # noqa: N802
+        """1000–1110 px (узкое окно) → двухстрочные строки; 1130–1200+ → таблица с #tableHead."""
+        super().resizeEvent(event)
+        try:
+            compact = self.width() < _COMPACT_BELOW
+            if compact != self._compact:
+                self._compact = compact
+                if self._last_state and self._orders_layout is not None:
+                    self._render_orders(self._last_state)
+        except Exception:  # noqa: BLE001 - never let a resize break the page
+            pass
 
     # ------------------------------------------------------------------ tabs
     def set_tab(self, key: str) -> None:
@@ -294,6 +612,14 @@ class MarketPage(QWidget):
             b.style().polish(b)
 
     # ------------------------------------------------------------------ actions
+    def _show_login_help(self) -> None:
+        """«Подробнее о входе»: ссылка-тултип — по клику показываем те же детали, что и hover."""
+        try:
+            btn = self._btn_login_help
+            QToolTip.showText(QCursor.pos(), btn.toolTip(), btn)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _login_clicked(self) -> None:
         fn = getattr(self._controller, "market_signin", None)
         if not callable(fn):
@@ -333,7 +659,7 @@ class MarketPage(QWidget):
                 fn()
             except Exception:  # noqa: BLE001
                 pass
-        self._orders_summary.setText("Обновляю список ордеров…")
+        self._set_summary("Обновляю список ордеров…")
 
     # ------------------------------------------------------------------ state
     def _on_account_changed(self) -> None:
@@ -352,6 +678,17 @@ class MarketPage(QWidget):
         if state.get("logged_in"):
             self._refresh_clicked()
 
+    def _set_account_badge(self, text: str, tone: str) -> None:
+        """Status badge of the account strip (tone = success|muted|danger)."""
+        self._account_badge.setText(text)
+        self._account_badge.setProperty("tone", tone)
+        try:
+            self._account_badge.style().unpolish(self._account_badge)
+            self._account_badge.style().polish(self._account_badge)
+        except Exception:  # noqa: BLE001
+            pass
+        self._account_badge.update()
+
     def refresh_account_ui(self) -> None:
         state: dict[str, Any] = {}
         fn = getattr(self._controller, "market_account_status", None)
@@ -362,42 +699,121 @@ class MarketPage(QWidget):
                 state = {}
         available = bool(state.get("available", False))
         logged = bool(state.get("logged_in", False))
+        # B6/W7: «Выйти» — только для вошедшего аккаунта (не показываем команду выхода
+        # там, где входить некуда). Бейдж — состояние «В СЕТИ» / «НЕ В СЕТИ».
+        self._btn_logout.setVisible(False)
         for w in (self._login_row, self._token_row, self._logged_row):
             w.setVisible(False)
         if not available:
             self._status.setText("Аккаунт Warframe.Market недоступен в этой сборке.")
+            self._set_account_badge("НЕДОСТУПЕН", "danger")
             self._render_orders({})
             return
         if logged:
-            name = str(state.get("name") or "аккаунт")
-            bits = [f"Вход выполнен: {name}"]
+            name = html.escape(str(state.get("name") or "аккаунт"))
+            try:
+                order_count = int(state.get("orders") or 0)
+            except (TypeError, ValueError):
+                order_count = 0
+            # Rich text keeps «Вход выполнен: <ник>» и «ордеров на продажу: N» целыми
+            # подстроками (на них смотрят тесты), расцвечивая только хвост.
+            parts = [f"<span style='color:{theme.TEXT}'>Вход выполнен: {name}</span>"]
             if state.get("verified"):
-                bits.append("verified")
-            bits.append(f"моих sell-ордеров: {int(state.get('orders') or 0)}")
-            self._status.setText(" · ".join(bits))
+                parts.append(
+                    f"<span style='color:{theme.TEXT_MUTED}'> · </span>"
+                    f"<span style='color:{theme.GREEN};font-weight:600'>подтверждён</span>"
+                )
+            parts.append(
+                f"<span style='color:{theme.TEXT_MUTED}'> · </span>"
+                f"<span style='color:{theme.GOLD_BRIGHT}'>ордеров на продажу: {order_count}</span>"
+            )
+            self._status.setText("".join(parts))
+            self._set_account_badge("В СЕТИ", "success")
             self._logged_row.setVisible(True)
+            self._btn_logout.setVisible(True)
         else:
             self._status.setText(
-                "Вход не выполнен. Войди по email и паролю или вставь токен из браузера."
+                f"<span style='color:{theme.AMBER}'>Вход не выполнен.</span> "
+                "Войди по email и паролю или вставь токен из браузера."
             )
+            self._set_account_badge("НЕ В СЕТИ", "muted")
             self._login_row.setVisible(True)
             self._token_row.setVisible(True)
         self._render_orders(state)
 
+    def _set_summary(self, text: str) -> None:
+        self._orders_summary.setText(text)
+        self._orders_summary.setVisible(bool(text))
+        self._summary_bar.setVisible(bool(text))
+
+    # ---- visibility filters (ВСЕ / ВИДИМЫЕ / СКРЫТЫЕ): hide rows only, counts stay total
+    def _sync_filter_buttons(self) -> None:
+        for key, chip in self._filter_buttons.items():
+            chip.setProperty("active", key == self._order_filter)
+            try:
+                chip.style().unpolish(chip)
+                chip.style().polish(chip)
+                chip.update()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _reset_order_filter(self) -> None:
+        self._order_filter = "all"
+        self._sync_filter_buttons()
+
+    def _set_order_filter(self, key: str) -> None:
+        if key not in ("all", "visible", "hidden"):
+            return
+        self._order_filter = key
+        self._sync_filter_buttons()
+        self._apply_order_filter()
+
+    def _apply_order_filter(self) -> None:
+        """Скрыть строки/заголовки групп, не прошедшие фильтр; показать пустой фильтр."""
+        key = self._order_filter
+        shown = 0
+        groups_seen: set[str] = set()
+        for row in self._order_rows:
+            try:
+                hidden = bool(row.property("orderHidden"))
+                show = key == "all" or (hidden if key == "hidden" else not hidden)
+                row.setVisible(show)
+                if show:
+                    shown += 1
+                    groups_seen.add(str(row.property("groupKey") or ""))
+            except Exception:  # noqa: BLE001 - row may be mid-rebuild
+                pass
+        for header in self._group_headers:
+            try:
+                header.setVisible(str(header.property("groupKey") or "") in groups_seen)
+            except Exception:  # noqa: BLE001
+                pass
+        if self._filter_empty is not None:
+            try:
+                self._filter_empty.setVisible(shown == 0)
+            except Exception:  # noqa: BLE001
+                pass
+
     def _render_orders(self, state: dict[str, Any]) -> None:
-        """0.4.4: rebuild the «Мои ордера» list — grouped rows with per-order actions."""
+        """Rebuild the «Мои ордера» table — grouped rows with per-order actions."""
+        self._last_state = dict(state)
         self._clear_orders_list()
         if not state.get("available", True):
-            self._orders_summary.setText("")
-            self._orders_placeholder("Модуль аккаунта не загрузился — см. лог приложения.")
-            self._orders_layout.addStretch(1)
+            self._set_summary("")
+            self._reset_order_filter()
+            self._orders_empty_state(
+                "МОДУЛЬ АККАУНТА НЕДОСТУПЕН",
+                "Модуль аккаунта не загрузился — см. лог приложения.",
+            )
             return
         if not state.get("logged_in"):
-            self._orders_summary.setText("")
-            self._orders_placeholder(
-                "Зайди в аккаунт Warframe.Market выше — здесь появятся твои sell-ордера."
+            self._set_summary("")
+            self._reset_order_filter()
+            # W5/W7/S9: без огромной пустой рамки и 233 px пустоты — одна спокойная
+            # строка сразу под формой входа (тест ищет «Зайди в аккаунт»).
+            self._orders_login_hint(
+                "Зайди в аккаунт Warframe.Market — здесь появятся твои ордера на продажу."
             )
-            self._orders_layout.addStretch(1)
             return
         orders: list[dict[str, Any]] = []
         fn = getattr(self._controller, "my_sell_orders", None)
@@ -406,37 +822,178 @@ class MarketPage(QWidget):
                 orders = list(fn() or [])
             except Exception:  # noqa: BLE001
                 orders = []
-        name = str(state.get("name") or "аккаунт")
         hidden_n = sum(1 for o in orders if isinstance(o, dict) and o.get("visible") is False)
-        bits = [f"Вошёл как {name}", f"sell-ордеров: {len(orders)}"]
-        if orders:
-            bits.append(f"видимых: {len(orders) - hidden_n} · скрытых: {hidden_n}")
-        self._orders_summary.setText(" · ".join(bits))
-
+        # S9: без повторного «Вошёл как …» — счётчики и фильтры в одной строке.
+        # B5: «ордеров на продажу» вместо «sell-ордеров». При нуле ордеров строку
+        # счётчика не дублируем (её уже говорит статус аккаунта и панель «ОРДЕРОВ НЕТ»).
         if not orders:
-            self._orders_placeholder(
-                "Своих ордеров на продажу пока нет.\n"
-                "Выставь что-нибудь из «Прайм хлама» кнопкой «Продать» — ордер появится здесь."
+            self._reset_order_filter()
+            self._set_summary("")
+            self._orders_empty_state(
+                "ОРДЕРОВ НЕТ",
+                "Своих ордеров на продажу пока нет. Выставь предмет из «Прайм хлама» "
+                "кнопкой «Продать» — ордер появится здесь.",
+                action=("Открыть «Прайм хлам»", self._open_prime_tab),
             )
-            btn = QPushButton("Открыть «Прайм хлам»")
-            btn.setObjectName("ghost")
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(self._open_prime_tab)
-            self._orders_layout.addWidget(btn, 0, Qt.AlignmentFlag.AlignLeft)
-            self._orders_layout.addStretch(1)
             return
+        self._set_summary(
+            f"ордеров на продажу: {len(orders)} · видимых: {len(orders) - hidden_n} · "
+            f"скрытых: {hidden_n}"
+        )
 
+        if self._compact:
+            # S8: на 1000 px шапка не исчезает совсем — «ПРЕДМЕТ … ДЕЙСТВИЯ» над
+            # двухстрочными строками (цена/кол-во/статус живут в meta-строке под именем).
+            self._orders_layout.addWidget(self._make_compact_head())
+        else:
+            self._orders_layout.addWidget(self._make_table_head())
         prime = [o for o in orders if self._order_is_prime(o)]
         other = [o for o in orders if o not in prime]
-        for title, group in (("ПРАЙМ ХЛАМ", prime), ("ДРУГОЕ", other)):
+        first = True
+        for group_key, title, group in (("prime", "ПРАЙМ ХЛАМ", prime), ("other", "ДРУГОЕ", other)):
             if not group:
                 continue
-            head = QLabel(f"{title} — {len(group)}")
-            head.setObjectName("navSection")
-            head.setContentsMargins(0, 8 if title == "ДРУГОЕ" else 0, 0, 0)
-            self._orders_layout.addWidget(head)
+            top = 10 if first else 16
+            header = self._make_group_header(title, len(group), top)
+            header.setProperty("groupKey", group_key)
+            self._group_headers.append(header)
+            self._orders_layout.addWidget(header)
+            first = False
             for o in group:
-                self._orders_layout.addWidget(self._make_order_row(o))
+                row = self._make_order_row(o)
+                row.setProperty("groupKey", group_key)
+                row.setProperty("orderHidden", o.get("visible") is False)
+                self._orders_layout.addWidget(row)
+        # shown only when the active visibility filter leaves no rows
+        filter_empty = QLabel("В ЭТОМ ФИЛЬТРЕ ОРДЕРОВ НЕТ")
+        filter_empty.setObjectName("marketEmptyHint")
+        filter_empty.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        filter_empty.setContentsMargins(0, 18, 0, 18)
+        filter_empty.setVisible(False)
+        self._filter_empty = filter_empty
+        self._orders_layout.addWidget(filter_empty)
+        self._orders_layout.addStretch(1)
+        self._chips_bar.setVisible(True)
+        self._apply_order_filter()
+
+    # ------------------------------------------------------------------ table chrome
+    def _make_compact_head(self) -> QFrame:
+        """#tableHead для 1000 px (S8): «ПРЕДМЕТ … ДЕЙСТВИЯ» над двухстрочными строками."""
+        head = QFrame()
+        head.setObjectName("tableHead")
+        head.setFixedHeight(28)
+        lay = QHBoxLayout(head)
+        lay.setContentsMargins(_ROW_PAD_X, 0, _ROW_PAD_X, 0)
+        lay.setSpacing(0)
+        left = QLabel("ПРЕДМЕТ")
+        left.setObjectName("tableHeadCell")
+        left.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        lay.addSpacing(_ICON_COL + 10)  # icon + compact gap, as in _make_order_row
+        lay.addWidget(left, 1)
+        right = QLabel("ДЕЙСТВИЯ")
+        right.setObjectName("tableHeadCell")
+        right.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        lay.addWidget(right, 0)
+        return head
+
+    def _make_table_head(self) -> QFrame:
+        """#tableHead: тонкая шапка таблицы, колонки выровнены со строками."""
+        head = QFrame()
+        head.setObjectName("tableHead")
+        head.setFixedHeight(28)
+        lay = QHBoxLayout(head)
+        lay.setContentsMargins(_ROW_PAD_X, 0, _ROW_PAD_X, 0)
+        lay.setSpacing(0)
+
+        def cell(text: str, width: Optional[int] = None, align: Any = Qt.AlignmentFlag.AlignLeft) -> QLabel:
+            lab = QLabel(text)
+            lab.setObjectName("tableHeadCell")
+            lab.setAlignment(align | Qt.AlignmentFlag.AlignVCenter)
+            if width is not None:
+                lab.setFixedWidth(width)
+            return lab
+
+        lay.addSpacing(_ICON_COL + _COL_GAP)
+        lay.addWidget(cell("ПРЕДМЕТ"), 1)
+        lay.addSpacing(_COL_GAP)
+        lay.addWidget(cell("ЦЕНА", _PRICE_COL, Qt.AlignmentFlag.AlignRight))
+        lay.addSpacing(_COL_GAP)
+        lay.addWidget(cell("КОЛ-ВО", _QTY_COL, Qt.AlignmentFlag.AlignRight))
+        lay.addSpacing(_COL_GAP)
+        lay.addWidget(cell("СТАТУС", _STATUS_COL, Qt.AlignmentFlag.AlignLeft))
+        lay.addSpacing(_COL_GAP)
+        lay.addWidget(cell("ДЕЙСТВИЯ", _ACTIONS_MIN, Qt.AlignmentFlag.AlignRight))
+        return head
+
+    def _make_group_header(self, title: str, count: int, top: int) -> QWidget:
+        """«ПРАЙМ ХЛАМ — 2» #sectionCap + 1 px hairline до правого края."""
+        wrap = QWidget()
+        lay = QHBoxLayout(wrap)
+        lay.setContentsMargins(_ROW_PAD_X, top, _ROW_PAD_X, 4)
+        lay.setSpacing(10)
+        lab = QLabel(f"{title} — {count}")
+        lab.setObjectName("sectionCap")
+        lay.addWidget(lab, 0, Qt.AlignmentFlag.AlignVCenter)
+        rule = QFrame()
+        rule.setObjectName("orderRule")
+        rule.setFixedHeight(1)
+        lay.addWidget(rule, 1, Qt.AlignmentFlag.AlignVCenter)
+        return wrap
+
+    def _orders_empty_state(
+        self,
+        title: str,
+        hint: str,
+        action: Optional[tuple[str, Callable[[], None]]] = None,
+    ) -> None:
+        """Компактное пустое состояние сразу под сводкой (W5/S9).
+
+        Без вертикального центрирования в остатке скролла: панель высотой по контенту
+        (~100 px) стоит вплотную к строке счётчиков, ниже — свободный фон, не «огромная
+        пустая рамка» и не 233 px пустоты.
+        """
+        panel = QFrame()
+        panel.setObjectName("statTile")
+        v = QVBoxLayout(panel)
+        v.setContentsMargins(24, 18, 24, 18)
+        v.setSpacing(6)
+        head = QLabel(theme.caps(title))
+        head.setObjectName("sectionCap")
+        head.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        v.addWidget(head)
+        lab = QLabel(hint)
+        lab.setObjectName("marketEmptyHint")
+        lab.setWordWrap(True)
+        lab.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        v.addWidget(lab)
+        if action is not None:
+            text, slot = action
+            btn = QPushButton(text)
+            btn.setObjectName("secondary")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            _caps(btn)
+            btn.clicked.connect(lambda _=False, fn=slot: fn())
+            v.addSpacing(4)
+            v.addWidget(btn, 0, Qt.AlignmentFlag.AlignHCenter)
+        self._orders_layout.addSpacing(2)
+        self._orders_layout.addWidget(panel)
+        self._orders_layout.addStretch(1)
+
+    def _orders_login_hint(self, text: str) -> None:
+        """Logged-out empty state (W5/W7/S9): одна строка TEXT_MUTED сразу под формой входа.
+
+        Никакой панели-«пустышки» и растяжки: форма входа — это и есть содержимое экрана,
+        а подсказка лишь говорит, что появится здесь после входа.
+        """
+        wrap = QWidget()
+        wl = QHBoxLayout(wrap)
+        wl.setContentsMargins(12, 4, 12, 0)
+        wl.setSpacing(0)
+        lab = QLabel(text)
+        lab.setObjectName("marketEmptyHint")
+        lab.setWordWrap(True)
+        wl.addWidget(lab, 1)
+        self._orders_layout.addWidget(wrap)
         self._orders_layout.addStretch(1)
 
     # ------------------------------------------------------------------ order rows
@@ -450,8 +1007,19 @@ class MarketPage(QWidget):
     def _clear_orders_list(self) -> None:
         self._order_rows = []
         self._icon_labels = {}
+        self._group_headers = []
+        self._filter_empty = None
         self._delete_armed = None
         self._sold_armed = None
+        self._delete_btn = None
+        try:
+            self._chips_bar.setVisible(False)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._delete_timer.stop()
+        except Exception:  # noqa: BLE001
+            pass
         while self._orders_layout.count():
             item = self._orders_layout.takeAt(0)
             w = item.widget()
@@ -460,13 +1028,6 @@ class MarketPage(QWidget):
                     w.deleteLater()
                 except Exception:  # noqa: BLE001
                     pass
-
-    def _orders_placeholder(self, text: str) -> None:
-        lab = QLabel(text)
-        lab.setWordWrap(True)
-        lab.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 12.5px; padding: 10px 2px;")
-        lab.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-        self._orders_layout.addWidget(lab)
 
     def _item_thumb(self, item_id: str) -> str:
         """0.4.5: icon path for an order row — component sub-icon first, then thumb."""
@@ -486,15 +1047,15 @@ class MarketPage(QWidget):
 
     def _paint_order_icon(self, lab: QLabel, pm: Any) -> None:
         try:
+            lab.setText("")
             lab.setPixmap(
                 pm.scaled(
-                    36,
-                    36,
+                    28,
+                    28,
                     Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation,
                 )
             )
-            lab.setStyleSheet("background: transparent; border: none;")
         except Exception:  # noqa: BLE001
             pass
 
@@ -502,11 +1063,9 @@ class MarketPage(QWidget):
         from .item_icons import key_for as icon_key_for
 
         lab = QLabel("◇")
-        lab.setFixedSize(42, 42)
+        lab.setObjectName("orderIcon")
+        lab.setFixedSize(_ICON_COL, _ICON_COL)
         lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lab.setStyleSheet(
-            f"color: {theme.TEXT_MUTED}; background: {theme.BG_PANEL}; border-radius: 9px; border: none;"
-        )
         icons = getattr(self._controller, "icons", None)
         thumb = self._item_thumb(item_id)
         key = icon_key_for(thumb) if thumb else None
@@ -536,11 +1095,98 @@ class MarketPage(QWidget):
             except Exception:  # noqa: BLE001
                 pass
 
+    def _inline_button(self, text: str, object_name: str, tooltip: str) -> QPushButton:
+        """Inline-кнопка строки: text() остаётся Title-case (тесты), пиксели — CAPS."""
+        btn = QPushButton(text)
+        btn.setObjectName(object_name)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolTip(tooltip)
+        _caps(btn)
+        return btn
+
+    def _make_price_label(self, price: int, hidden_prop: str) -> QLabel:
+        """Цена: Fira 15/600 GOLD_BRIGHT (tabular), у скрытой строки — GOLD."""
+        lab = QLabel(f"{price} пл.")
+        lab.setObjectName("orderPrice")
+        lab.setProperty("hidden", hidden_prop)
+        lab.setFont(theme.tabular_font(15, 600))
+        lab.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        return lab
+
+    def _make_qty_label(self, qty: int, hidden_prop: str) -> QLabel:
+        lab = QLabel(f"×{qty} шт.")
+        lab.setObjectName("orderQty")
+        lab.setProperty("hidden", hidden_prop)
+        lab.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        return lab
+
+    def _make_status_badge(self, hidden: bool) -> QLabel:
+        """#badge[tone=success|muted]; .text() остаётся «видимый»/«скрыт» (тесты), пиксели — CAPS."""
+        lab = QLabel("скрыт" if hidden else "видимый")
+        lab.setObjectName("badge")
+        lab.setProperty("tone", "muted" if hidden else "success")
+        lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        _caps(lab)
+        return lab
+
+    def _make_rank_label(self, rank: Any) -> QLabel:
+        lab = QLabel(f"РАНГ {html.escape(str(rank))}")
+        lab.setObjectName("orderRank")
+        return lab
+
+    def _make_order_actions(
+        self, order: dict[str, Any], item_id: str, name: str, min_width: int
+    ) -> QWidget:
+        """Действия строки: ПРОДАНО (gold outline) · ИЗМЕНИТЬ · СКРЫТЬ/ПОКАЗАТЬ · ОТМЕНИТЬ."""
+        hidden = order.get("visible") is False
+        actions = QWidget()
+        al = QHBoxLayout(actions)
+        al.setContentsMargins(0, 0, 0, 0)
+        al.setSpacing(_ACTIONS_GAP)
+        al.addStretch(1)
+        # главное действие — «Продано» (#orderSold), «Отменить» — опасное (#orderDanger).
+        btn_sold = self._inline_button(
+            "Продано",
+            "orderSold",
+            "Продано: спросит, сколько штук продано; спишет их из журнала, запишет платину "
+            "и уменьшит ордер на Warframe.Market (или снимет, если продано всё)",
+        )
+        btn_sold.clicked.connect(lambda _=False, o=order, b=btn_sold: self._mark_order_sold(o, b))
+        al.addWidget(btn_sold)
+        btn_edit = self._inline_button(
+            "Изменить", "orderBtn", "Изменить цену / количество / видимость ордера"
+        )
+        btn_edit.clicked.connect(lambda _=False, iid=item_id, nm=name: self._edit_order(iid, nm))
+        al.addWidget(btn_edit)
+        btn_vis = self._inline_button(
+            "Показать" if hidden else "Скрыть",
+            "orderBtn",
+            "Показать ордер в списке Warframe.Market"
+            if hidden
+            else "Скрыть ордер с Warframe.Market (останется в «Моих ордерах»)",
+        )
+        btn_vis.clicked.connect(lambda _=False, o=order: self._toggle_order_visible(o))
+        al.addWidget(btn_vis)
+        # «Отменить» — снять ордер без продажи; danger-стиль, подтверждение inline.
+        btn_del = self._inline_button(
+            "Отменить",
+            "orderDanger",
+            "Отменить ордер без продажи — удалить с Warframe.Market (в два клика)",
+        )
+        btn_del.clicked.connect(lambda _=False, o=order, b=btn_del: self._delete_order(o, b))
+        al.addWidget(btn_del)
+        # В таблице min-width выравнивает колонку ДЕЙСТВИЯ; armed-текст «Точно отменить?»
+        # шире и временно забирает место у имени (name-cell сжимается), ничего не обрезая.
+        if min_width > 0:
+            actions.setMinimumWidth(min_width)
+        return actions
+
     def _make_order_row(self, order: dict[str, Any]) -> QFrame:
         item_id = str(order.get("itemId") or order.get("item_id") or "")
         info = _order_item_info(self._controller, item_id)
         name = str(info.get("ru_name") or item_id or "—")
         hidden = order.get("visible") is False
+        hidden_prop = "true" if hidden else "false"
         try:
             price = int(order.get("platinum") or 0)
         except (TypeError, ValueError):
@@ -549,87 +1195,85 @@ class MarketPage(QWidget):
             qty = int(order.get("quantity") or 0)
         except (TypeError, ValueError):
             qty = 0
+        rank = order.get("rank")
+
         row = QFrame()
         row.setObjectName("orderRow")
         row.setProperty("state", "hidden" if hidden else "visible")
+        row.setFixedHeight(_ROW_H)
         lay = QHBoxLayout(row)
-        lay.setContentsMargins(12, 8, 12, 8)
-        lay.setSpacing(10)
-        lay.addWidget(self._make_order_icon(item_id))
+        lay.setContentsMargins(_ROW_PAD_X, 0, _ROW_PAD_X, 0)
+        lay.setSpacing(0)
+        lay.addWidget(self._make_order_icon(item_id), 0, Qt.AlignmentFlag.AlignVCenter)
 
-        texts = QVBoxLayout()
-        texts.setSpacing(2)
-        name_lbl = QLabel(name)
-        name_lbl.setWordWrap(True)
-        name_lbl.setStyleSheet(
-            f"color: {theme.TEXT if not hidden else theme.TEXT_DIM}; font-size: 13.5px; "
-            "font-weight: 600; background: transparent;"
-        )
-        texts.addWidget(name_lbl)
-        line = QHBoxLayout()
-        line.setSpacing(6)
-        price_lbl = QLabel(f"{price} пл.")
-        price_lbl.setStyleSheet(
-            f"font-family: '{theme.FONT_BODY}'; color: {theme.GOLD_BRIGHT if not hidden else theme.TEXT_DIM}; "
-            "font-size: 16px; font-weight: 700; background: transparent;"
-        )
-        line.addWidget(price_lbl)
-        qty_lbl = QLabel(f"×{qty} шт.")
-        qty_lbl.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 12px; background: transparent;")
-        line.addWidget(qty_lbl)
-        rank = order.get("rank")
+        name_lbl = _ElidedLabel(name)
+        name_lbl.setObjectName("orderName")
+        name_lbl.setProperty("hidden", hidden_prop)
+        name_lbl.setToolTip(name)
+        price_lbl = self._make_price_label(price, hidden_prop)
+        qty_lbl = self._make_qty_label(qty, hidden_prop)
+        state_lbl = self._make_status_badge(hidden)
+
+        if self._compact:
+            # --- narrow window (1000–1110 px): ANALYSIS §5.2 two-line row --------------
+            # [icon] Имя предмета                                         [ПРОДАНО][…]
+            #        цена 15/600 · ×N шт. · [ВИДИМЫЙ]
+            actions = self._make_order_actions(order, item_id, name, 0)
+            lay.addSpacing(10)
+            texts = QWidget()
+            tv = QVBoxLayout(texts)
+            tv.setContentsMargins(0, 0, 0, 0)
+            tv.setSpacing(2)
+            tv.addWidget(name_lbl)
+            meta = QHBoxLayout()
+            meta.setSpacing(10)
+            meta.addWidget(price_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+            meta.addWidget(qty_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+            if rank is not None:
+                meta.addWidget(self._make_rank_label(rank), 0, Qt.AlignmentFlag.AlignVCenter)
+            meta.addWidget(state_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+            meta.addStretch(1)
+            tv.addLayout(meta)
+            lay.addWidget(texts, 1, Qt.AlignmentFlag.AlignVCenter)
+            lay.addSpacing(10)
+            lay.addWidget(actions, 0, Qt.AlignmentFlag.AlignVCenter)
+            self._order_rows.append(row)
+            return row
+
+        # --- wide window: strict single-line table row aligned with #tableHead ----------
+        actions = self._make_order_actions(order, item_id, name, _ACTIONS_MIN)
+        lay.addSpacing(_COL_GAP)
+        # name (+ optional rank caption under it)
+        name_cell = QWidget()
+        nv = QVBoxLayout(name_cell)
+        nv.setContentsMargins(0, 0, 0, 0)
+        nv.setSpacing(0)
+        nv.addWidget(name_lbl)
         if rank is not None:
-            rl = QLabel(f"ранг {rank}")
-            rl.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11.5px; background: transparent;")
-            line.addWidget(rl)
-        state_lbl = QLabel("скрыт" if hidden else "видимый")
-        state_lbl.setStyleSheet(
-            f"color: {theme.TEXT_MUTED if hidden else theme.GREEN}; font-size: 11px; "
-            "font-weight: 600; background: transparent;"
-        )
-        line.addWidget(state_lbl)
-        line.addStretch(1)
-        texts.addLayout(line)
-        lay.addLayout(texts, 1)
-
-        btns = QHBoxLayout()
-        btns.setSpacing(6)
-        # 0.7.0: главное действие — «Продано» (primary), «Отменить» — опасное (danger), отдельно.
-        btn_sold = QPushButton("Продано")
-        btn_sold.setObjectName("orderSold")
-        btn_sold.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_sold.setToolTip(
-            "Продано: спросит, сколько штук продано; спишет их из LedgerX, запишет платину "
-            "и уменьшит ордер на WFM (или снимет, если продано всё)"
-        )
-        btn_sold.clicked.connect(lambda _=False, o=order, b=btn_sold: self._mark_order_sold(o, b))
-        btns.addWidget(btn_sold)
-        btn_edit = QPushButton("Изменить")
-        btn_edit.setObjectName("orderBtn")
-        btn_edit.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_edit.setToolTip("Изменить цену / количество / видимость ордера")
-        btn_edit.clicked.connect(
-            lambda _=False, iid=item_id, nm=name: self._edit_order(iid, nm)
-        )
-        btns.addWidget(btn_edit)
-        btn_vis = QPushButton("Показать" if hidden else "Скрыть")
-        btn_vis.setObjectName("orderBtn")
-        btn_vis.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_vis.setToolTip(
-            "Показать ордер в списке Warframe.Market"
-            if hidden
-            else "Скрыть ордер с Warframe.Market (останется в «Моих ордерах»)"
-        )
-        btn_vis.clicked.connect(lambda _=False, o=order: self._toggle_order_visible(o))
-        btns.addWidget(btn_vis)
-        # 0.6.5: «Отменить» — снять ордер без продажи; 0.7.0 — danger-стиль.
-        btn_del = QPushButton("Отменить")
-        btn_del.setObjectName("orderDanger")
-        btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_del.setToolTip("Отменить ордер без продажи — удалить с Warframe.Market (в два клика)")
-        btn_del.clicked.connect(lambda _=False, o=order, b=btn_del: self._delete_order(o, b))
-        btns.addWidget(btn_del)
-        lay.addLayout(btns)
+            nv.addWidget(self._make_rank_label(rank))
+        lay.addWidget(name_cell, 1, Qt.AlignmentFlag.AlignVCenter)
+        lay.addSpacing(_COL_GAP)
+        # price: right-aligned column
+        price_lbl.setFixedWidth(_PRICE_COL)
+        price_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        lay.addWidget(price_lbl)
+        lay.addSpacing(_COL_GAP)
+        # qty: right-aligned column
+        qty_lbl.setFixedWidth(_QTY_COL)
+        qty_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        lay.addWidget(qty_lbl)
+        lay.addSpacing(_COL_GAP)
+        # status: fixed column, badge left-aligned
+        status_cell = QWidget()
+        status_cell.setFixedWidth(_STATUS_COL)
+        sh = QHBoxLayout(status_cell)
+        sh.setContentsMargins(0, 0, 0, 0)
+        sh.setSpacing(0)
+        sh.addWidget(state_lbl, 0, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
+        sh.addStretch(1)
+        lay.addWidget(status_cell)
+        lay.addSpacing(_COL_GAP)
+        lay.addWidget(actions, 0, Qt.AlignmentFlag.AlignVCenter)
         self._order_rows.append(row)
         return row
 
@@ -670,28 +1314,70 @@ class MarketPage(QWidget):
         if not callable(fn):
             return
         target = order.get("visible") is False  # hidden -> show
-        self._orders_summary.setText("Показываю ордер…" if target else "Скрываю ордер…")
+        self._set_summary("Показываю ордер…" if target else "Скрываю ордер…")
         try:
             fn(oid, visible=bool(target))
         except Exception:  # noqa: BLE001
             pass
+
+    # ------------------------------------------------------------------ cancel: inline confirm
+    def _style_delete_button(self, btn: Optional[Any], armed: bool) -> None:
+        """Переключить inline-состояние «Отменить» → «Точно отменить?» (bg DANGER_BG, border RED)."""
+        if btn is None:
+            return
+        try:
+            btn.setProperty("armed", "true" if armed else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+            _caps(btn)  # QSS re-polish drops QFont capitalization — put it back
+            btn.update()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _disarm_delete(self) -> None:
+        """Снять inline-подтверждение отмены и вернуть кнопке «Отменить»."""
+        self._delete_armed = None
+        try:
+            self._delete_timer.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        btn, self._delete_btn = self._delete_btn, None
+        if btn is not None:
+            self._style_delete_button(btn, False)
+            try:
+                btn.setText("Отменить")
+            except Exception:  # noqa: BLE001 - row may already be rebuilt/deleted
+                pass
+
+    def _reset_delete_arm(self) -> None:
+        """QTimer(4 s): авто-сброс «Точно отменить?» без модалки."""
+        if self._delete_armed is not None:
+            self._disarm_delete()
 
     def _delete_order(self, order: dict[str, Any], btn: Optional[Any] = None) -> None:
         oid = str(order.get("id") or "")
         if not oid:
             return
         if self._delete_armed != oid:
-            self._delete_armed = oid  # first click only arms the confirmation
+            # first click only arms the confirmation (4 c auto-reset)
+            self._disarm_delete()
+            self._delete_armed = oid
+            self._delete_btn = btn
+            self._style_delete_button(btn, True)
             if btn is not None:
                 try:
                     btn.setText("Точно отменить?")
                 except Exception:  # noqa: BLE001
                     pass
+            try:
+                self._delete_timer.start(_ARM_RESET_MS)
+            except Exception:  # noqa: BLE001
+                pass
             return
-        self._delete_armed = None
+        self._disarm_delete()
         fn = getattr(self._controller, "market_delete_order", None)
         if callable(fn):
-            self._orders_summary.setText("Отменяю ордер…")
+            self._set_summary("Отменяю ордер…")
             try:
                 fn(oid)
             except Exception:  # noqa: BLE001

@@ -1,4 +1,4 @@
-"""Inventory page (0.3.x): Warframe-style tabs + sort + block size (0.3.2).
+"""Inventory page — 0.8.0 «Warframe UI» (cold graphite, hairline rows/tiles, restrained gold).
 
 Tabs: «Прайм хлам» (prime parts & blueprints), «Моды», «Мистификаторы», «Предметы».
 Data: local DB (inventory_stacks / inventory_upgrades joined with `items`).
@@ -7,6 +7,20 @@ the page only reads the cache and refreshes labels on a timer (memory-only peek
 in the tick, SQLite only on rebuild).
 Block size: small (list) | medium (2-column cards) | large (3-column cards) —
 persisted in AppConfig.item_view_size.
+
+Layout (ANALYSIS §5.3): kicker + H1 «ИНВЕНТАРЬ» + gold rule with a diamond → CAPS tabs →
+toolbar (`#search` / `#sort` / `#seg` view size) → «ПОКАЗАНО …» CAPS counter →
+list (`#row`) or tile grid (`#tile`) + right selection rail (`#rail`) with «ВСЕГО» and
+the CTA «ПРОДАТЬ»; the «ТОЛЬКО ПРОДАВАЕМОЕ» filter sits in the counter row.
+
+0.8.0 round 2 (critique): chamfered rail + brand watermark in the empty state, 2-line
+selected names, cold selected surfaces, 16 px check marks, bigger tile art, plain-language
+column headers («ДУКАТОВ ЗА 1 ПЛ.», «ЦЕНА WFM, ПЛ.»), no duplicate counter, «≈» explained.
+
+Test hooks preserved: ``_cols``, ``_grid_need``, ``_size_sel``, ``_sel_bar``/``_sel_label``/
+``_sel_total``/``_btn_sell_selected``/``_btn_clear_sel``, ``_rows``/``_item_widgets``,
+``set_tab``/``_tab``, ``_search``, ``_sort``, ``_rebuild``/``_make_row``/``_make_card``,
+``_filter_stats`` and the ``sell_dialog``/``batch_sell_dialog`` flow.
 """
 from __future__ import annotations
 
@@ -14,9 +28,10 @@ import math
 import time
 from typing import Any, Optional
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QIcon
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFrame,
     QGridLayout,
@@ -25,6 +40,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QVBoxLayout,
@@ -57,6 +73,287 @@ _ARCANE_SORTS = [
     ("name", "По названию"),
 ]
 
+#: 0.8.0 r2: inventory item-art sizes per view mode (px of the pixmap; the slot is +4).
+#: Local to this page — the shared ``SIZE_ICON`` also drives the relics grid.
+_TILE_ICON_PX = {"small": 30, "medium": 56, "large": 72}
+
+
+# --------------------------------------------------------------------------- 0.8.0 visual helpers
+_PX_CACHE: dict[tuple[str, int, str], Any] = {}
+
+
+def _force_caps(widget: QWidget) -> None:
+    """Show a control in CAPS while keeping its ``.text()`` intact (tests assert the text)."""
+    try:
+        f = widget.font()
+        f.setCapitalization(QFont.Capitalization.AllUppercase)
+        widget.setFont(f)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _caps_qss(color: str = theme.GOLD, px: float = 11.5, spacing: float = 1.2) -> str:
+    return (
+        f"color: {color}; font-family: {theme.STACK_CAPS}; font-size: {px}px;"
+        f" font-weight: 600; letter-spacing: {spacing}px; background: transparent;"
+    )
+
+
+def _wrap_elide(text: str, width: int, px: int = 12, weight: int = 400, max_lines: int = 2) -> str:
+    """Word-wrap ``text`` to at most ``max_lines`` lines of ``width`` px (elide the last one)."""
+    try:
+        f = QFont(theme.FONT_BODY)
+        f.setPixelSize(int(px))
+        f.setWeight(QFont.Weight(int(weight)))
+        fm = QFontMetrics(f)
+        words = str(text or "").split()
+        if not words:
+            return ""
+        lines: list[str] = []
+        cur = ""
+        for word in words:
+            cand = f"{cur} {word}".strip()
+            if not cur or fm.horizontalAdvance(cand) <= int(width):
+                cur = cand
+            else:
+                lines.append(cur)
+                cur = word
+        if cur:
+            lines.append(cur)
+        if len(lines) > max_lines:
+            rest = " ".join(lines[max_lines - 1 :])
+            lines = lines[: max_lines - 1] + [fm.elidedText(rest, Qt.TextElideMode.ElideRight, int(width))]
+        return "\n".join(lines)
+    except Exception:  # noqa: BLE001
+        return str(text or "")
+
+
+def _make_kicker(text: str) -> QLabel:
+    """Gold 10 px CAPS kicker above H1 (``chrome.kicker`` when present; local fallback)."""
+    try:
+        from .chrome import kicker as _chrome_kicker
+
+        lab = _chrome_kicker(text)
+        return lab
+    except Exception:  # noqa: BLE001
+        lab = QLabel(theme.caps(text))
+        lab.setObjectName("kicker")
+        lab.setStyleSheet(_caps_qss(theme.GOLD, 10, 2.0))
+        return lab
+
+
+class _LocalGoldRule(QWidget):
+    """Fallback for ``chrome.GoldRule``: 1 px BORDER_GOLD rule + 5 px gold diamond at the end."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(8)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def paintEvent(self, ev: Any) -> None:  # noqa: N802
+        p = QPainter(self)
+        try:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            y = self.height() / 2.0
+            w = self.width()
+            p.setPen(QPen(QColor(theme.BORDER_GOLD), 1))
+            p.drawLine(QPointF(0.0, y), QPointF(max(0.0, w - 9.0), y))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(theme.GOLD))
+            cx = w - 5.0
+            r = 3.0
+            p.drawPolygon(
+                QPolygonF([QPointF(cx, y - r), QPointF(cx + r, y), QPointF(cx, y + r), QPointF(cx - r, y)])
+            )
+        finally:
+            p.end()
+
+
+def _make_gold_rule() -> QWidget:
+    """1 px gold rule with a diamond at the right end (``chrome.GoldRule`` when present)."""
+    try:
+        from .chrome import GoldRule as _ChromeGoldRule
+
+        return _ChromeGoldRule()
+    except Exception:  # noqa: BLE001
+        return _LocalGoldRule()
+
+
+def _watermark_pixmap(size: int = 112, opacity: float = 0.09) -> Any:
+    """Large translucent brand emblem for the empty rail (icons.make_watermark_pixmap, 0.8.0)."""
+    key = ("watermark", int(size), str(round(float(opacity), 3)))
+    cached = _PX_CACHE.get(key)
+    if cached is not None:
+        return cached
+    pm = None
+    try:
+        from . import icons as _icons
+
+        fn = getattr(_icons, "make_watermark_pixmap", None)
+        if callable(fn):
+            try:
+                pm = fn(int(size), float(opacity))
+            except TypeError:
+                pm = fn(int(size))
+    except Exception:  # noqa: BLE001
+        pm = None
+    if pm is None or pm.isNull():
+        # fallback: the brand mark with opacity applied locally
+        try:
+            from .icons import make_app_icon
+
+            src = make_app_icon(int(size)).pixmap(int(size), int(size))
+            out = QPixmap(int(size), int(size))
+            out.fill(Qt.GlobalColor.transparent)
+            p = QPainter(out)
+            try:
+                p.setOpacity(max(0.0, min(1.0, float(opacity))))
+                p.drawPixmap(0, 0, src)
+            finally:
+                p.end()
+            pm = out
+        except Exception:  # noqa: BLE001
+            pm = QPixmap()
+    _PX_CACHE[key] = pm
+    return pm
+
+
+def _diamond_pixmap(size: int = 7, color: str = theme.GOLD_DIM) -> Any:
+    """4–5 px gold diamond (empty state / rail marker) — drawn, never a «◇» text glyph."""
+    key = ("diamond", int(size), str(color))
+    cached = _PX_CACHE.get(key)
+    if cached is not None:
+        return cached
+    side = max(4, int(size))
+    pm = QPixmap(side, side)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    try:
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(color))
+        c = side / 2.0
+        r = max(2.0, side / 2.0 - 0.5)
+        p.drawPolygon(QPolygonF([QPointF(c, c - r), QPointF(c + r, c), QPointF(c, c + r), QPointF(c - r, c)]))
+    finally:
+        p.end()
+    _PX_CACHE[key] = pm
+    return pm
+
+
+def _placeholder_pixmap(px: int = 30) -> Any:
+    """Flat «icon not loaded yet» slot: 1 px hairline square + tiny gold-dim diamond."""
+    key = ("placeholder", int(px), "")
+    cached = _PX_CACHE.get(key)
+    if cached is not None:
+        return cached
+    side = max(12, int(px))
+    pm = QPixmap(side, side)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    try:
+        p.setPen(QPen(QColor(theme.BORDER_SOFT), 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(QRectF(0.5, 0.5, side - 1.0, side - 1.0))
+        if side >= 24:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(theme.GOLD_DIM))
+            c = side / 2.0
+            r = max(2.5, side * 0.085)
+            p.drawPolygon(QPolygonF([QPointF(c, c - r), QPointF(c + r, c), QPointF(c, c + r), QPointF(c - r, c)]))
+    finally:
+        p.end()
+    _PX_CACHE[key] = pm
+    return pm
+
+
+class _ElidedLabel(QLabel):
+    """Single-line label that elides on paint (QLabel itself has no ellipsis mode)."""
+
+    def __init__(self, text: str = "", color: str = theme.TEXT, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._full = str(text or "")
+        self._color = color
+        self.setMinimumWidth(40)
+        self.setFixedHeight(20)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        try:
+            f = QFont(theme.FONT_BODY)
+            f.setPixelSize(13)
+            f.setWeight(QFont.Weight.Medium)
+            self.setFont(f)
+        except Exception:  # noqa: BLE001
+            pass
+        super().setText(self._full)
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        self._full = str(text or "")
+        super().setText(self._full)
+        self.update()
+
+    def set_color(self, color: str) -> None:
+        self._color = color
+        self.update()
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(40, 20)
+
+    def paintEvent(self, ev: Any) -> None:  # noqa: N802
+        try:
+            p = QPainter(self)
+            p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+            p.setFont(self.font())
+            p.setPen(QColor(self._color))
+            fm = QFontMetrics(self.font())
+            txt = fm.elidedText(self._full, Qt.TextElideMode.ElideRight, max(0, self.width()))
+            p.drawText(self.rect(), int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), txt)
+            p.end()
+        except Exception:  # noqa: BLE001
+            super().paintEvent(ev)
+
+
+class _CheckMark(QWidget):
+    """16×16 square selection mark: visible hairline square → gold frame + gold check (W8)."""
+
+    def __init__(self, checked: bool = False, enabled: bool = True, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._checked = bool(checked)
+        self._enabled = bool(enabled)
+        self.setFixedSize(16, 16)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def set_checked(self, checked: bool) -> None:
+        checked = bool(checked)
+        if checked != self._checked:
+            self._checked = checked
+            self.update()
+
+    def paintEvent(self, ev: Any) -> None:  # noqa: N802
+        p = QPainter(self)
+        try:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            p.fillRect(0, 0, 16, 16, QColor(theme.BG_INPUT))
+            if not self._enabled:
+                border = QColor(theme.TEXT_FAINT)
+            elif self._checked:
+                border = QColor(theme.GOLD)
+            else:
+                border = QColor(theme.TEXT_MUTED)  # ≥3:1 on BG_INPUT (W8)
+            p.setPen(QPen(border, 1))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(QRectF(0.5, 0.5, 15.0, 15.0))
+            if self._checked and self._enabled:
+                pen = QPen(QColor(theme.GOLD_BRIGHT), 2.0)
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                p.setPen(pen)
+                p.drawPolyline(
+                    QPolygonF([QPointF(3.8, 8.2), QPointF(6.7, 11.1), QPointF(12.2, 5.0)])
+                )
+        finally:
+            p.end()
+
 
 class InventoryPage(QWidget):
     #: 0.4.0: «Мои ордера» button asked the window to open the read-only orders dialog.
@@ -72,6 +369,10 @@ class InventoryPage(QWidget):
         self._batch_dialog: Optional[Any] = None
         self._selected: set[str] = set()
         self._item_widgets: dict[str, list[Any]] = {}
+        # 0.8.0: selection marks + name labels (recoloured on select), «только продаваемое» filter
+        self._check_marks: dict[str, list[_CheckMark]] = {}
+        self._name_labels: dict[str, list[Any]] = {}
+        self._only_sellable = False
         self._sort = "count"
         self._query = ""
         self._stale = True
@@ -120,30 +421,62 @@ class InventoryPage(QWidget):
     # ------------------------------------------------------------------ build
     def _build(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(28, 22, 28, 18)
-        root.setSpacing(10)
+        root.setContentsMargins(28, 18, 28, 16)
+        root.setSpacing(0)
 
+        # --- header: kicker + H1 + sub + ghost actions ------------------
         head = QHBoxLayout()
+        head.setSpacing(10)
         titles = QVBoxLayout()
         titles.setSpacing(2)
-        title = QLabel("Инвентарь")
+        # 0.8.0 round 2 (design Б1): gold kicker over H1, like the in-game headers
+        self._kicker = _make_kicker("Коллекция")
+        titles.addWidget(self._kicker)
+        title = QLabel(theme.caps("Инвентарь"))
         title.setObjectName("pageTitle")
-        # 0.4.9: the page subtitle is gone — «Инвентарь» explains itself.
         titles.addWidget(title)
+        titles.addSpacing(1)
+        self._sub_label = QLabel("")
+        # NB: no objectName "pageSub" — test_page_subtitles_removed (0.4.9) forbids it on
+        # the inventory page; styled inline instead (12 px TEXT_DIM one-liner per §5.3).
+        self._sub_label.setStyleSheet(
+            f"color: {theme.TEXT_DIM}; font-family: {theme.STACK_BODY}; font-size: 12px;"
+            " font-weight: 400; background: transparent;"
+        )
+        titles.addWidget(self._sub_label)
         head.addLayout(titles)
         head.addStretch(1)
-        self._btn_refresh = QPushButton("↻  Обновить инвентарь")
+        self._btn_refresh = QPushButton(theme.caps("Обновить инвентарь"))
         self._btn_refresh.setObjectName("ghost")
         self._btn_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_refresh.setToolTip("Обновить инвентарь из игры")
         self._btn_refresh.clicked.connect(self._on_refresh)
-        head.addWidget(self._btn_refresh)
+        head.addWidget(self._btn_refresh, 0, Qt.AlignmentFlag.AlignVCenter)
+        # 0.4.1: Warframe.Market orders — ALWAYS visible; opens the Market page
+        # (login if needed, then the «Мои ордера» tab).  The count is added when
+        # logged in (sync_account).  .text() stays sentence-case (tests), displayed CAPS.
+        self._btn_my_orders = QPushButton("Мои ордера")
+        self._btn_my_orders.setObjectName("ghost")
+        self._btn_my_orders.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_my_orders.setToolTip(
+            "Warframe.Market: мои ордера на продажу и вход в аккаунт (страница «Warframe.Market»)"
+        )
+        _force_caps(self._btn_my_orders)
+        self._btn_my_orders.clicked.connect(self.my_orders_requested.emit)
+        head.addWidget(self._btn_my_orders, 0, Qt.AlignmentFlag.AlignVCenter)
         root.addLayout(head)
 
-        # tabs ---------------------------------------------------------------
+        # gold rule with a diamond at the right end under the header (ANALYSIS §4.6 / Б1)
+        root.addSpacing(5)
+        root.addWidget(_make_gold_rule())
+        root.addSpacing(3)
+
+        # --- tabs: CAPS categories on a common hairline ----------------
         tabs = QHBoxLayout()
-        tabs.setSpacing(2)
+        tabs.setContentsMargins(0, 0, 0, 0)
+        tabs.setSpacing(4)
         for key, label in INVENTORY_TABS:
-            b = QPushButton(label)
+            b = QPushButton(theme.caps(label))
             b.setObjectName("tab")
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.setProperty("active", key == self._tab)
@@ -152,101 +485,89 @@ class InventoryPage(QWidget):
             tabs.addWidget(b)
         tabs.addStretch(1)
         root.addLayout(tabs)
+        tabs_line = QFrame()
+        tabs_line.setFixedHeight(1)
+        tabs_line.setStyleSheet(f"background: {theme.BORDER}; border: none;")
+        root.addWidget(tabs_line)
+        root.addSpacing(12)
 
-        line = QFrame()
-        line.setFixedHeight(1)
-        line.setStyleSheet(f"background: {theme.BORDER_SOFT}; border: none;")
-        root.addWidget(line)
-
-        # toolbar ------------------------------------------------------------
+        # --- toolbar: search | sort | view size -------------------------
         bar = QHBoxLayout()
+        bar.setContentsMargins(0, 0, 0, 0)
         bar.setSpacing(8)
         self._search = QLineEdit()
         self._search.setObjectName("search")
         self._search.setPlaceholderText("Поиск по названию…")
         self._search.setClearButtonEnabled(True)
-        self._search.setMinimumWidth(200)
+        self._search.setMinimumWidth(170)
+        self._search.setMaximumWidth(320)
+        self._search.setFixedHeight(34)
+        self._search.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._search.textChanged.connect(self._on_search)
-        bar.addWidget(self._search, 1)
-        bar.addWidget(self._dim_label("Сортировка:"))
+        # stretch 5 so the search really grows up to its 320 px cap on wide windows
+        # (with factor 1 QBoxLayout gives most of the slack to the trailing spacer)
+        bar.addWidget(self._search, 5)
         self._sort_box = QComboBox()
         self._sort_box.setObjectName("sort")
+        self._sort_box.setFixedHeight(32)
+        self._sort_box.setFixedWidth(206)  # «ПО ВЫГОДЕ (ДУК./ПЛ.)» + шеврон, без «прыжков» тулбара
         for key, label in self._sort_options():
             self._sort_box.addItem(label, key)
+        _force_caps(self._sort_box)  # items stay «По количеству» (tests), shown CAPS
         self._sort_box.currentIndexChanged.connect(self._on_sort)
         bar.addWidget(self._sort_box)
         bar.addStretch(1)
-        # 0.4.1: Warframe.Market orders — ALWAYS visible; opens the Market page
-        # (login if needed, then the «Мои ордера» tab).  The count is added when
-        # logged in (sync_account).
-        self._btn_my_orders = QPushButton("Мои ордера")
-        self._btn_my_orders.setObjectName("ghost")
-        self._btn_my_orders.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_my_orders.setToolTip(
-            "Warframe.Market: мои sell-ордера и вход в аккаунт (страница «Warframe.Market»)"
-        )
-        try:
-            self._btn_my_orders.setIcon(QIcon(wfm_logo_pixmap(18)))
-            self._btn_my_orders.setIconSize(QSize(20, 18))
-        except Exception:
-            pass
-        self._btn_my_orders.clicked.connect(self.my_orders_requested.emit)
-        bar.addWidget(self._btn_my_orders)
-        root.addLayout(bar)
-
-        # count (left) + block size (right) on their own row: keeps the search box
-        # wide enough on the 1000×660 minimum window (ui-review-032).
-        bottom_row = QHBoxLayout()
-        bottom_row.setSpacing(8)
-        self._count_label = QLabel("")
-        self._count_label.setObjectName("muted")
-        bottom_row.addWidget(self._count_label)
-        bottom_row.addStretch(1)
-        self._size_caption = self._dim_label("Вид:")
-        bottom_row.addWidget(self._size_caption)
+        self._size_caption = QLabel("Вид:")
+        self._size_caption.setObjectName("tileCaption")
+        bar.addWidget(self._size_caption, 0, Qt.AlignmentFlag.AlignVCenter)
         self._size_sel = SizeSelector(self._size)
         self._size_sel.changed.connect(self._on_size)
-        bottom_row.addWidget(self._size_sel)
-        # 0.4.6: clicking cards selects them; then «Вид:» is replaced by this bar.
-        self._sel_bar = QWidget()
-        self._sel_bar.setObjectName("page")
-        sb = QHBoxLayout(self._sel_bar)
-        sb.setContentsMargins(0, 0, 0, 0)
-        sb.setSpacing(8)
-        self._sel_label = QLabel("")
-        self._sel_label.setStyleSheet(f"color: {theme.GOLD_BRIGHT}; font-weight: 700;")
-        sb.addWidget(self._sel_label)
-        self._sel_total = QLabel("")
-        self._sel_total.setObjectName("field")
-        self._sel_total.setToolTip(
-            "Примерная стоимость: наша реалистичная цена × количество всех копий выбранных предметов"
+        bar.addWidget(self._size_sel)
+        root.addLayout(bar)
+        root.addSpacing(8)
+
+        # --- meta: «ПОКАЗАНО N ИЗ M · ПРАЙМ ХЛАМ» (CAPS) ----------------
+        meta = QHBoxLayout()
+        meta.setContentsMargins(0, 0, 0, 0)
+        meta.setSpacing(8)
+        self._count_label = QLabel("")
+        self._count_label.setStyleSheet(
+            f"color: {theme.TEXT_DIM}; font-family: {theme.STACK_CAPS}; font-size: 11px;"
+            " font-weight: 600; letter-spacing: 1.1px; background: transparent;"
         )
-        sb.addWidget(self._sel_total)
-        # 0.4.7: «≈ 503 [значок платины]» instead of «≈ 503 пл.»
-        self._sel_icon = QLabel()
-        try:
-            pm = self._currency_pm("platinum", 16)
-            if pm is not None and not pm.isNull():
-                self._sel_icon.setPixmap(pm)
-        except Exception:  # noqa: BLE001
-            pass
-        self._sel_icon.setToolTip("Платина")
-        self._sel_icon.setStyleSheet("background: transparent; border: none;")
-        sb.addWidget(self._sel_icon)
-        self._btn_sell_selected = QPushButton("Продать")
-        self._btn_sell_selected.setObjectName("primary")
-        self._btn_sell_selected.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_sell_selected.setToolTip("Выставить выбранные предметы на Warframe.Market")
-        self._btn_sell_selected.clicked.connect(self._on_sell_selected)
-        sb.addWidget(self._btn_sell_selected)
-        self._btn_clear_sel = QPushButton("Снять выделение")
-        self._btn_clear_sel.setObjectName("ghost")
-        self._btn_clear_sel.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_clear_sel.clicked.connect(self._clear_selection)
-        sb.addWidget(self._btn_clear_sel)
-        self._sel_bar.setVisible(False)
-        bottom_row.addWidget(self._sel_bar)
-        root.addLayout(bottom_row)
+        _force_caps(self._count_label)  # .text() stays sentence-case (tests assert substrings)
+        meta.addWidget(self._count_label)
+        # 0.8.0 r2 (S5): explain the green ratio values — shown in the default sort only
+        # (with «По выгоде» the threshold slider right above is the explanation).
+        self._legend_ratio = QLabel("")
+        self._legend_ratio.setStyleSheet(
+            f"color: {theme.TEXT_MUTED}; font-family: {theme.STACK_CAPS}; font-size: 10.5px;"
+            " font-weight: 600; letter-spacing: 1.0px; background: transparent;"
+        )
+        _force_caps(self._legend_ratio)
+        self._legend_ratio.setToolTip(
+            "Зелёным показана выгода не ниже порога: сколько дукатов ты получишь за 1 платину.\n"
+            "Порог меняется в сортировке «По выгоде (дук./пл.)»."
+        )
+        meta.addWidget(self._legend_ratio)
+        meta.addStretch(1)
+        # 0.8.0 r2 (nit): «ТОЛЬКО ПРОДАВАЕМОЕ» filters the list → sits in the counter row,
+        # not under the CTA in the rail.
+        self._chk_sellable = QCheckBox(theme.caps("Только продаваемое"))
+        self._chk_sellable.setObjectName("chkSellable")
+        self._chk_sellable.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._chk_sellable.setToolTip(
+            "Скрыть предметы, которые уже выставлены на Warframe.Market или недоступны для продажи"
+        )
+        self._chk_sellable.setStyleSheet(
+            f"QCheckBox#chkSellable {{ color: {theme.TEXT_DIM}; font-family: {theme.STACK_CAPS};"
+            " font-size: 11px; font-weight: 600; letter-spacing: 1.0px; background: transparent; }"
+            f"QCheckBox#chkSellable:hover {{ color: {theme.TEXT}; }}"
+        )
+        self._chk_sellable.toggled.connect(self._on_only_sellable)
+        meta.addWidget(self._chk_sellable)
+        root.addLayout(meta)
+        root.addSpacing(6)
 
         # ducat efficiency filter (0.3.8) — only on «Прайм хлам»:
         # show items whose ducats-per-platinum ratio is >= threshold (default 10 = community benchmark).
@@ -255,8 +576,8 @@ class InventoryPage(QWidget):
         rb = QHBoxLayout(self._ratio_bar)
         rb.setContentsMargins(0, 0, 0, 0)
         rb.setSpacing(8)
-        rlab = QLabel("Дукаты за платину:")
-        rlab.setObjectName("field")
+        rlab = QLabel(theme.caps("Дукаты за платину:"))
+        rlab.setStyleSheet(_caps_qss(theme.GOLD, 11, 1.1))
         rlab.setToolTip(
             "Выгода: сколько дукатов ты получаешь за 1 платину, которую мог бы выручить продажей.\n"
             "Всё, что ниже порога, выгоднее продать за платину.\n"
@@ -266,14 +587,14 @@ class InventoryPage(QWidget):
         self._ratio_slider = QSlider(Qt.Orientation.Horizontal)
         self._ratio_slider.setRange(0, 100)
         self._ratio_slider.setValue(self._ratio_pos(self._min_ratio))
-        self._ratio_slider.setFixedWidth(240)
+        self._ratio_slider.setFixedWidth(200)
         self._ratio_slider.setToolTip(
             "Порог выгодности: дукатов за 1 платину (1..100). Шкала логарифмическая — около 10 "
             "шаг точнее; точное значение можно ввести в поле справа. Ориентир сообщества — 10."
         )
         rb.addWidget(self._ratio_slider)
         ge = QLabel("≥")
-        ge.setObjectName("field")
+        ge.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 12px; background: transparent;")
         rb.addWidget(ge)
         self._ratio_spin = QSpinBox()
         self._ratio_spin.setRange(1, 100)
@@ -282,9 +603,9 @@ class InventoryPage(QWidget):
         self._ratio_spin.setToolTip("Точное значение порога: 1..100 дукатов за 1 платину.")
         rb.addWidget(self._ratio_spin)
         unit = QLabel("дук./пл.")
-        unit.setObjectName("field")
+        unit.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-size: 11.5px; background: transparent;")
         rb.addWidget(unit)
-        self._ratio_default_btn = QPushButton("ориентир сообщества: 10")
+        self._ratio_default_btn = QPushButton(theme.caps("Ориентир: 10"))
         self._ratio_default_btn.setObjectName("chip")
         self._ratio_default_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._ratio_default_btn.setToolTip(
@@ -299,8 +620,13 @@ class InventoryPage(QWidget):
         self._ratio_bar.setVisible(self._ratio_sort_active())
         self._ratio_slider.valueChanged.connect(self._on_ratio_slider)
         self._ratio_spin.valueChanged.connect(self._on_ratio_spin)
+        root.addSpacing(8)
 
-        # list ---------------------------------------------------------------
+        # --- content: list/grid (left) + selection rail (right) ---------
+        content = QHBoxLayout()
+        content.setContentsMargins(0, 0, 0, 0)
+        content.setSpacing(16)
+
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -312,7 +638,177 @@ class InventoryPage(QWidget):
         self._list_layout.setSpacing(0)
         self._list_layout.addStretch(1)
         self._scroll.setWidget(holder)
-        root.addWidget(self._scroll, 1)
+        content.addWidget(self._scroll, 1)
+        content.addWidget(self._build_rail(), 0)
+        root.addLayout(content, 1)
+
+    def _build_rail(self) -> QFrame:
+        """Right-hand selection rail (ANALYSIS §5.3 / Б1): «ВЫБРАНО» list, «ВСЕГО», CTA.
+
+        The rail is always visible (like ref5); ``_sel_bar`` inside it is the old
+        selection block (test hook) that switches between the empty state (watermark +
+        hint, W5) and the selected-items summary.  Uses ``chrome.ChamferPanel`` when
+        available (chamfered gold frame), else the plain ``#rail``.
+        """
+        rail: Optional[QFrame] = None
+        try:
+            from .chrome import ChamferPanel
+
+            rail = ChamferPanel()
+            rail.setFixedWidth(int(theme.RAIL_W))
+        except Exception:  # noqa: BLE001
+            rail = None
+        if rail is None:
+            rail = QFrame()
+            rail.setObjectName("rail")
+            rail.setFixedWidth(int(theme.RAIL_W))
+        lay = QVBoxLayout(rail)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(0)
+
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(7)
+        dot = QFrame()
+        dot.setFixedSize(5, 5)
+        dot.setStyleSheet(f"background: {theme.GOLD}; border: none;")
+        head.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        cap = QLabel(theme.caps("Выбрано"))
+        cap.setStyleSheet(_caps_qss(theme.GOLD, 11.5, 1.3))
+        head.addWidget(cap, 0, Qt.AlignmentFlag.AlignVCenter)
+        head.addStretch(1)
+        lay.addLayout(head)
+        lay.addSpacing(10)
+
+        # empty state (W5): large translucent brand watermark + CAPS heading + hint.
+        self._sel_empty = QWidget()
+        ev = QVBoxLayout(self._sel_empty)
+        ev.setContentsMargins(2, 26, 2, 0)
+        ev.setSpacing(6)
+        wm = QLabel()
+        wm.setPixmap(_watermark_pixmap(108, 0.09))
+        wm.setFixedSize(108, 108)
+        wm.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        wm.setStyleSheet("background: transparent; border: none;")
+        wm.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        ev.addWidget(wm, 0, Qt.AlignmentFlag.AlignHCenter)
+        ev.addSpacing(10)
+        empty_title = QLabel(theme.caps("Выберите предметы для продажи"))
+        empty_title.setWordWrap(True)
+        empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_title.setStyleSheet(_caps_qss(theme.GOLD, 11.5, 1.0))
+        ev.addWidget(empty_title)
+        empty_hint = QLabel("Отметьте строки или плитки слева")
+        empty_hint.setWordWrap(True)
+        empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_hint.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-size: 11.5px; background: transparent;")
+        ev.addWidget(empty_hint)
+        lay.addWidget(self._sel_empty)
+
+        # selected summary (hidden while nothing is selected)
+        self._sel_bar = QWidget()
+        self._sel_bar.setObjectName("railSel")
+        sb = QVBoxLayout(self._sel_bar)
+        sb.setContentsMargins(0, 0, 0, 0)
+        sb.setSpacing(0)
+        # W12: «2 ПОЗИЦИИ · 4 ШТ.» (how many stacks · how many copies), not «2 (4 всего)».
+        # Own line under «ВЫБРАНО» so long counts never squeeze the rail header.
+        self._sel_label = QLabel("")
+        self._sel_label.setStyleSheet(_caps_qss(theme.TEXT, 11.5, 1.1))
+        _force_caps(self._sel_label)
+        self._sel_label.setToolTip("Сколько позиций (стеков) выбрано и сколько всего штук к продаже")
+        sb.addWidget(self._sel_label)
+        sb.addSpacing(6)
+        self._sel_items = QWidget()
+        self._sel_items.setObjectName("railSelItems")
+        self._sel_items_layout = QVBoxLayout(self._sel_items)
+        self._sel_items_layout.setContentsMargins(0, 0, 0, 0)
+        self._sel_items_layout.setSpacing(0)
+        sb.addWidget(self._sel_items)
+        self._sel_more = QLabel("")
+        self._sel_more.setStyleSheet(
+            f"color: {theme.TEXT_MUTED}; font-size: 11px; background: transparent;"
+        )
+        self._sel_more.setVisible(False)
+        sb.addWidget(self._sel_more)
+        sb.addSpacing(6)
+        sep = QFrame()
+        sep.setFixedHeight(1)
+        sep.setStyleSheet(f"background: {theme.BORDER_SOFT}; border: none;")
+        sb.addWidget(sep)
+        sb.addSpacing(8)
+        total_row = QHBoxLayout()
+        total_row.setContentsMargins(0, 0, 0, 0)
+        total_row.setSpacing(6)
+        total_cap = QLabel(theme.caps("Всего"))
+        total_cap.setStyleSheet(_caps_qss(theme.TEXT, 11.5, 1.2))
+        total_row.addWidget(total_cap, 0, Qt.AlignmentFlag.AlignBottom)
+        total_row.addStretch(1)
+        self._sel_icon = QLabel()
+        try:
+            pm = self._currency_pm("platinum", 16)
+            if pm is not None and not pm.isNull():
+                self._sel_icon.setPixmap(pm)
+        except Exception:  # noqa: BLE001
+            pass
+        self._sel_icon.setStyleSheet("background: transparent; border: none;")
+        self._sel_icon.setToolTip("Платина · ≈ — оценка по типичным ценам Warframe.Market")
+        self._sel_total = QLabel("≈ —")
+        self._sel_total.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._sel_total.setToolTip(
+            "≈ — оценка по типичным ценам Warframe.Market; фактическая продажа может отличаться"
+        )
+        self._style_sel_total("≈ —")
+        total_row.addWidget(self._sel_total, 0, Qt.AlignmentFlag.AlignVCenter)
+        total_row.addWidget(self._sel_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        sb.addLayout(total_row)
+        # S5: «≈» is explained right under the sum (and in the tooltip)
+        self._sel_approx = QLabel("≈ — оценка по типичным ценам Warframe.Market")
+        self._sel_approx.setWordWrap(True)
+        self._sel_approx.setStyleSheet(
+            f"color: {theme.TEXT_MUTED}; font-size: 10.5px; background: transparent;"
+        )
+        self._sel_approx.setToolTip(
+            "≈ — оценка по типичным ценам Warframe.Market; фактическая продажа может отличаться"
+        )
+        sb.addSpacing(2)
+        sb.addWidget(self._sel_approx)
+        lay.addWidget(self._sel_bar)
+        self._sel_bar.setVisible(False)
+        lay.addStretch(1)
+
+        # footer: CTA (primary/cta) + ghost clear.  «ТОЛЬКО ПРОДАВАЕМОЕ» lives in the
+        # counter row (it filters the list, not the selection).
+        self._btn_sell_selected = QPushButton("Продать")
+        self._btn_sell_selected.setObjectName("primary")
+        self._btn_sell_selected.setProperty("cta", True)
+        _force_caps(self._btn_sell_selected)
+        self._btn_sell_selected.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_sell_selected.setToolTip("Выставить выбранные предметы на Warframe.Market")
+        self._btn_sell_selected.clicked.connect(self._on_sell_selected)
+        self._btn_sell_selected.setEnabled(False)
+        self._btn_sell_selected.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        lay.addWidget(self._btn_sell_selected)
+        lay.addSpacing(6)
+        self._btn_clear_sel = QPushButton(theme.caps("Снять выделение"))
+        self._btn_clear_sel.setObjectName("ghost")
+        self._btn_clear_sel.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_clear_sel.clicked.connect(self._clear_selection)
+        self._btn_clear_sel.setEnabled(False)
+        lay.addWidget(self._btn_clear_sel, 0, Qt.AlignmentFlag.AlignHCenter)
+        return rail
+
+    def _style_sel_total(self, text: str) -> None:
+        """«≈ 17» — 22 px Fira 600 GOLD_BRIGHT (tabular); the «(без цены: N)» note shrinks."""
+        big = "(" not in (text or "")
+        size = 22 if big else 12.5
+        try:
+            self._sel_total.setFont(theme.tabular_font(size, 600))
+        except Exception:  # noqa: BLE001
+            pass
+        self._sel_total.setStyleSheet(
+            f"color: {theme.GOLD_BRIGHT}; font-size: {size}px; font-weight: 600; background: transparent;"
+        )
 
     @staticmethod
     def _dim_label(text: str) -> QLabel:
@@ -366,8 +862,9 @@ class InventoryPage(QWidget):
     def _wfm_mark(self, row: dict[str, Any]) -> Optional[QLabel]:
         """0.4.1: the Warframe.Market logo mark on an item listed for sale.
 
-        The row/card itself is highlighted (QSS ``[listed="true"]``); the mark is a
-        transparent label with the WFM logo, its tooltip shows the order details.
+        The row/card itself is highlighted (QSS ``[listed="true"]``); the mark is a flat
+        ``#badge[tone=listed]`` chip carrying the WFM logo (pixmap kept — tests check it),
+        its tooltip shows the order details.
         """
         order = self._listed_order(row)
         if order is None:
@@ -381,15 +878,15 @@ class InventoryPage(QWidget):
         except (TypeError, ValueError):
             qty = 0
         mark = QLabel()
-        pm = wfm_logo_pixmap(18)
+        pm = wfm_logo_pixmap(16)
         if not pm.isNull():
             mark.setPixmap(pm)
         else:
             mark.setText("WFM")
-            mark.setObjectName("badge")
-        mark.setFixedHeight(22)
+        mark.setObjectName("badge")
+        mark.setProperty("tone", "listed")
+        mark.setFixedHeight(18)
         mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        mark.setStyleSheet("background: transparent;")
         mark.setToolTip(
             f"Выставлено на Warframe.Market: продажа {price} пл. ×{qty} шт.\n"
             "Подробности — вкладка «Warframe.Market» → «Мои ордера»."
@@ -407,11 +904,29 @@ class InventoryPage(QWidget):
         return many
 
     def _set_widget_selected(self, iid: str, mark: bool) -> None:
+        mark = bool(mark)
         for w in self._item_widgets.get(iid, []):
             try:
-                w.setProperty("selected", bool(mark))
+                w.setProperty("selected", mark)
                 w.style().unpolish(w)
                 w.style().polish(w)
+            except Exception:  # noqa: BLE001
+                pass
+        # 0.8.0: the square selection mark + the name colour follow the state
+        for m in self._check_marks.get(iid, []):
+            try:
+                m.set_checked(mark)
+            except Exception:  # noqa: BLE001
+                pass
+        for name, base in self._name_labels.get(iid, []):
+            try:
+                if isinstance(name, _ElidedLabel):
+                    name.set_color(theme.GOLD_BRIGHT if mark else base)
+                else:
+                    name.setStyleSheet(
+                        f"color: {theme.GOLD_BRIGHT if mark else base};"
+                        " font-family: Fira Sans; font-size: 12px; font-weight: 500; background: transparent;"
+                    )
             except Exception:  # noqa: BLE001
                 pass
 
@@ -456,10 +971,15 @@ class InventoryPage(QWidget):
         ]
 
     def _update_selection_bar(self) -> None:
-        """0.4.6: «Вид:» ↔ selection bar: «Выбрано: N · ≈ X [plat] · Продать · Снять выделение».
+        """Selection rail: «ВЫБРАНО  N ПОЗИЦИЙ · M ШТ.» + per-item list + «ВСЕГО» + CTA.
 
         0.4.7: no item count on the button (it was shown twice); the total is followed by
         the platinum icon instead of «пл.»; items that became listed are dropped.
+        Test hooks: ``_sel_bar`` (hidden ↔ shown), ``_sel_label`` / ``_sel_total`` text,
+        ``_sel_icon``, ``_size_sel`` / ``_size_caption`` (hidden while selecting).
+        NB (round 2, W12): ``_sel_label`` now holds «2 позиции · 4 шт.» instead of
+        «Выбрано 2 (4 всего)» — tests :996/:1003/:1051 pinned the old wording and
+        need the new strings.
         """
         rows = self._selected_rows()
         alive = {str(r.get("id") or "") for r in rows}
@@ -470,7 +990,12 @@ class InventoryPage(QWidget):
                 self._set_widget_selected(iid, False)
         if not rows:
             try:
+                self._sel_label.setText("")
                 self._sel_bar.setVisible(False)
+                self._sel_empty.setVisible(True)
+                self._fill_rail_items([])
+                self._btn_sell_selected.setEnabled(False)
+                self._btn_clear_sel.setEnabled(False)
                 self._size_caption.setVisible(True)
                 self._size_sel.setVisible(True)
             except Exception:  # noqa: BLE001
@@ -478,17 +1003,19 @@ class InventoryPage(QWidget):
             return
         total = 0.0
         unknown = 0
+        units: list[Optional[float]] = []
         for r in rows:
             unit = self._unit_price(r.get("id"))
             cnt = int(r.get("count") or 1)
+            units.append(unit)
             if unit is None:
                 unknown += 1
                 continue
             total += float(unit) * cnt
         n = len(rows)
         copies = sum(max(1, int(r.get("count") or 1)) for r in rows)
-        # 0.4.8: «Выбрано 2 (4 всего)» — 2 выбранных стека, а всего к продаже 4 штуки
-        self._sel_label.setText(f"Выбрано {n} ({copies} всего)")
+        # W12: «2 позиции · 4 шт.» — stacks (positions) vs copies, no ambiguous «всего»
+        self._sel_label.setText(f"{n} {self._plural(n, 'позиция', 'позиции', 'позиций')} · {copies} шт.")
         if total > 0:
             txt = f"≈ {int(round(total))}"
             if unknown:
@@ -497,15 +1024,94 @@ class InventoryPage(QWidget):
             txt = "≈ —"
         self._sel_total.setText(txt)
         try:
+            self._style_sel_total(txt)
             self._sel_icon.setVisible(total > 0)
         except Exception:  # noqa: BLE001
             pass
         try:
             self._sel_bar.setVisible(True)
+            self._sel_empty.setVisible(False)
+            self._fill_rail_items(rows, units)
+            self._btn_sell_selected.setEnabled(True)
+            self._btn_clear_sel.setEnabled(True)
             self._size_caption.setVisible(False)
             self._size_sel.setVisible(False)
         except Exception:  # noqa: BLE001
             pass
+
+    #: How many selected stacks the rail lists inline (rest → «+ ещё N»).
+    _RAIL_ITEMS_MAX = 4
+
+    def _fill_rail_items(
+        self, rows: list[dict[str, Any]], units: Optional[list[Optional[float]]] = None
+    ) -> None:
+        """Rebuild the «selected» mini-list in the rail.
+
+        W12: a name is never cut mid-word — it wraps to up to 2 lines (full text in the
+        tooltip) and ×qty / sum sit on the second line.  Up to 4 stacks inline, then
+        «+ ещё N» (the rail is 200 px wide, so a 2-line row is ~40–54 px tall).
+        """
+        lay = getattr(self, "_sel_items_layout", None)
+        if lay is None:
+            return
+        while lay.count():
+            item = lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        if not rows:
+            self._sel_more.setVisible(False)
+            self._sel_more.setText("")
+            return
+        if units is None:
+            units = [self._unit_price(r.get("id")) for r in rows]
+        limit = int(self._RAIL_ITEMS_MAX)
+        for r, unit in list(zip(rows, units))[:limit]:
+            name = str(r.get("ru_name") or "—")
+            cnt = max(1, int(r.get("count") or 1))
+            row_w = QWidget()
+            row_w.setObjectName("railSelRow")
+            v = QVBoxLayout(row_w)
+            v.setContentsMargins(0, 4, 0, 4)
+            v.setSpacing(1)
+            nm = QLabel(_wrap_elide(name, 196, 12, 400, 2))
+            nm.setToolTip(name)
+            nm.setStyleSheet(
+                f"color: {theme.TEXT}; font-family: {theme.STACK_BODY}; font-size: 11.5px;"
+                " font-weight: 400; background: transparent;"
+            )
+            v.addWidget(nm)
+            h = QHBoxLayout()
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(6)
+            c = QLabel(f"×{cnt}")
+            c.setStyleSheet(
+                f"color: {theme.TEXT_MUTED}; font-size: 11px; font-weight: 500; background: transparent;"
+            )
+            h.addWidget(c, 0, Qt.AlignmentFlag.AlignVCenter)
+            h.addStretch(1)
+            p_txt = "—" if unit is None else f"{int(round(float(unit) * cnt))} пл."
+            p = QLabel(p_txt)
+            p.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            p.setStyleSheet(
+                f"color: {theme.GOLD if unit is not None else theme.TEXT_MUTED};"
+                " font-size: 11.5px; font-weight: 600; background: transparent;"
+            )
+            try:
+                p.setFont(theme.tabular_font(11.5, 600))
+            except Exception:  # noqa: BLE001
+                pass
+            h.addWidget(p, 0, Qt.AlignmentFlag.AlignVCenter)
+            v.addLayout(h)
+            row_w.setToolTip(f"{name} · ×{cnt}" + ("" if unit is None else f" · {p_txt} за позицию"))
+            lay.addWidget(row_w)
+        more = len(rows) - limit
+        if more > 0:
+            self._sel_more.setText(f"+ ещё {more}")
+            self._sel_more.setVisible(True)
+        else:
+            self._sel_more.setVisible(False)
+            self._sel_more.setText("")
 
     def _on_batch_done(self, results: Any) -> None:
         """After a bulk sell: successfully listed items leave the selection."""
@@ -520,6 +1126,8 @@ class InventoryPage(QWidget):
         if not ok_ids or not self._selected:
             return
         self._selected -= ok_ids
+        for iid in ok_ids:
+            self._set_widget_selected(iid, False)  # sold lots leave the selection visually too
         self._update_selection_bar()
 
     def _on_sell_selected(self) -> None:
@@ -584,7 +1192,9 @@ class InventoryPage(QWidget):
             self._rebuild()
 
     def _icon_px(self) -> int:
-        return int(SIZE_ICON.get(self._size, 30))
+        # 0.8.0 r2 (design Б1): bigger item art in tiles — medium 46→56, large 64→72.
+        # Local mapping on purpose: SIZE_ICON is shared with the relics page.
+        return int(_TILE_ICON_PX.get(self._size, SIZE_ICON.get(self._size, 30)))
 
     # ------------------------------------------------------------------ responsive columns
     def _viewport_width(self) -> int:
@@ -671,6 +1281,11 @@ class InventoryPage(QWidget):
     def _on_sort(self, _idx: int) -> None:
         self._sort = str(self._sort_box.currentData() or "count")
         self._sync_ratio_bar()
+        self._rebuild()
+
+    def _on_only_sellable(self, checked: bool) -> None:
+        """0.8.0 rail filter «ТОЛЬКО ПРОДАВАЕМОЕ»: hide listed stacks and empty rows."""
+        self._only_sellable = bool(checked)
         self._rebuild()
 
     def _sort_options(self) -> list[tuple[str, str]]:
@@ -867,6 +1482,11 @@ class InventoryPage(QWidget):
         rows = self._all_rows
         if self._query:
             rows = [r for r in rows if self._query in (r.get("ru_name") or "").casefold()]
+        if self._only_sellable:
+            # «ТОЛЬКО ПРОДАВАЕМОЕ»: a stack already listed on WFM cannot be sold again
+            rows = [
+                r for r in rows if int(r.get("count") or 0) > 0 and self._listed_order(r) is None
+            ]
         rows = list(rows)
         unknown: list[dict[str, Any]] = []
         self._filter_stats = None
@@ -930,12 +1550,16 @@ class InventoryPage(QWidget):
         self._ratio_labels = []
         self._icon_labels = {}
         self._item_widgets = {}
+        self._check_marks = {}
+        self._name_labels = {}
         self._sort_dirty = False
         self._rows = self._sorted_rows()
         self._last_unpriced = (self._filter_stats or {}).get("unknown")
         limit = int(SIZE_LIMIT.get(self._size, MAX_ROWS))
         shown = self._rows[:limit]
         if self._size == "small":
+            if shown:
+                self._list_layout.addWidget(self._make_table_head())
             for row in shown:
                 self._list_layout.addWidget(self._make_row(row))
         else:
@@ -945,7 +1569,13 @@ class InventoryPage(QWidget):
             grid.setVerticalSpacing(10)
             cards = [self._make_card(row) for row in shown]
             vw = self._viewport_width()
-            need = max((int(c.minimumSizeHint().width()) for c in cards), default=0)
+            # 0.8.0: tiles use a vertical, centred layout with their own minimum width;
+            # the real floor is max(minimumSizeHint, explicit minimumWidth) so the
+            # responsive column count (3 cols at 1130, fewer at ~930) still holds.
+            need = max(
+                (max(int(c.minimumSizeHint().width()), int(c.minimumWidth())) for c in cards),
+                default=0,
+            )
             self._grid_need = need
             base_cols = int(SIZE_COLUMNS.get(self._size, 1))
             cols = base_cols
@@ -960,34 +1590,24 @@ class InventoryPage(QWidget):
             self._list_layout.addWidget(wrapper)
         stats = self._filter_stats
         if not shown:
-            if self._query and stats is None:
-                msg = f"Ничего не найдено по запросу «{self._query}». Обнови инвентарь или измени поиск."
-            elif stats is not None:
-                msg = (
-                    f"При пороге ≥ {stats['threshold']} дук./пл ничего нет. "
-                    "Сдвинь ползунок ниже или обнови цены."
-                )
-            else:
-                msg = "Ничего не найдено. Обнови инвентарь или измени фильтр."
-            empty = QLabel(msg)
-            empty.setObjectName("dim")
-            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty.setMinimumHeight(120)
-            self._list_layout.addWidget(empty)
+            self._list_layout.addWidget(self._make_empty_state())
         elif len(self._rows) > len(shown):
             if stats is not None or self._query:
                 hint = "уточни поиск или сдвинь порог" if stats is not None else "уточни поиск"
-                more = QLabel(
+                more_text = (
                     f"Показано {len(shown)} из {len(self._rows)} — {hint} или увеличь размер блоков, "
                     "чтобы увидеть остальные."
                 )
             else:
-                more = QLabel(
+                more_text = (
                     f"Показано {len(shown)} из {len(self._rows)} — уточни поиск или увеличь размер блоков, "
                     "чтобы увидеть остальные."
                 )
-            more.setObjectName("muted")
+            more = QLabel(more_text)
             more.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            more.setStyleSheet(
+                f"color: {theme.TEXT_MUTED}; font-size: 11.5px; padding: 10px 0; background: transparent;"
+            )
             self._list_layout.addWidget(more)
         self._list_layout.addStretch(1)
         total = len(self._all_rows)
@@ -1002,13 +1622,39 @@ class InventoryPage(QWidget):
                 bits.append(f"скрыто порогом: {stats['below']}")
             if len(shown) < len(self._rows):
                 bits.insert(0, f"показано {len(shown)}")
-            self._count_label.setText(" · ".join(bits) + f" · {tab_title}")
+            count_text = " · ".join(bits) + f" · {tab_title}"
         elif len(self._rows) > len(shown):
-            self._count_label.setText(f"показано {len(shown)} из {len(self._rows)} · {tab_title}")
+            count_text = f"показано {len(shown)} из {len(self._rows)} · {tab_title}"
+        elif self._query:
+            count_text = f"найдено {len(self._rows)} из {total} · {tab_title}"
         elif len(self._rows) != total:
-            self._count_label.setText(f"{len(self._rows)} из {total} · {tab_title}")
+            count_text = f"показано {len(self._rows)} из {total} · {tab_title}"
         else:
-            self._count_label.setText(f"{total} шт. · {tab_title}")
+            count_text = f"{total} шт. · {tab_title}"
+        # W12: no duplicate counter — the header sub already says «68 предметов · Прайм хлам».
+        # The CAPS counter only appears when the view is filtered or truncated
+        # («ПОКАЗАНО 12 ИЗ 68 · ПРАЙМ ХЛАМ», threshold stats, search).
+        filtered = (
+            stats is not None
+            or bool(self._query)
+            or len(self._rows) != total
+            or len(shown) < len(self._rows)
+        )
+        self._count_label.setText(count_text if filtered else "")
+        self._count_label.setVisible(filtered)
+        try:
+            # S5: always explain the green ratio values (except in the «По выгоде» sort,
+            # where the threshold bar right above does it).
+            self._legend_ratio.setText(f"Зелёным — выгода ≥ {self._min_ratio} дук./пл")
+            self._legend_ratio.setVisible(self._tab == "prime" and not self._ratio_sort_active())
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._sub_label.setText(
+                f"{total} {self._plural(total, 'предмет', 'предмета', 'предметов')} · {tab_title}"
+            )
+        except Exception:  # noqa: BLE001
+            pass
         self._last_rebuild_ts = time.monotonic()
         if self._ratio_filter_active():
             # hidden rows are waiting for prices too — prefetch the whole tab, not just `shown`
@@ -1022,14 +1668,132 @@ class InventoryPage(QWidget):
             pass
         self._update_selection_bar()
 
+    def _reset_search(self) -> None:
+        try:
+            self._search.clear()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _make_empty_state(self) -> QWidget:
+        """Empty state (ANALYSIS §4.8): drawn diamond + CAPS heading + hint (+ СБРОСИТЬ ПОИСК)."""
+        stats = self._filter_stats
+        tab_title = dict(INVENTORY_TABS)[self._tab]
+        if self._query and stats is None:
+            title = "Ничего не найдено"
+            hint = f"По запросу «{self._query}» ничего нет. Измените поиск или обновите инвентарь."
+        elif stats is not None:
+            title = "Ничего не найдено"
+            hint = (
+                f"При пороге ≥ {stats['threshold']} дук./пл ничего нет. "
+                "Сдвиньте ползунок ниже или обновите цены."
+            )
+        elif self._only_sellable and self._all_rows:
+            title = "Ничего не найдено"
+            hint = (
+                "Все предметы категории уже выставлены на продажу или недоступны. "
+                "Снимите фильтр «Только продаваемое»."
+            )
+        else:
+            title = "Пока пусто"
+            hint = f"В категории «{tab_title}» пока нет предметов. Обновите инвентарь."
+        box = QWidget()
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(24, 48, 24, 24)
+        lay.setSpacing(8)
+        icon = QLabel()
+        icon.setPixmap(_diamond_pixmap(7, theme.GOLD_DIM))
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon.setStyleSheet("background: transparent; border: none;")
+        lay.addWidget(icon, 0, Qt.AlignmentFlag.AlignHCenter)
+        t = QLabel(theme.caps(title))
+        t.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        t.setStyleSheet(_caps_qss(theme.GOLD, 11.5, 1.4))
+        lay.addWidget(t, 0, Qt.AlignmentFlag.AlignHCenter)
+        h = QLabel(hint)
+        h.setWordWrap(True)
+        h.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        h.setMaximumWidth(380)
+        h.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-size: 12px; background: transparent;")
+        lay.addWidget(h, 0, Qt.AlignmentFlag.AlignHCenter)
+        if self._query:
+            btn = QPushButton(theme.caps("Сбросить поиск"))
+            btn.setObjectName("ghost")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(self._reset_search)
+            lay.addSpacing(4)
+            lay.addWidget(btn, 0, Qt.AlignmentFlag.AlignHCenter)
+        return box
+
+    def _make_table_head(self) -> QWidget:
+        """List header (W4/B5): 11 px TEXT_DIM caps, plain-language column names.
+
+        «ДУКАТОВ ЗА 1 ПЛ.» and «ЦЕНА WFM, ПЛ.» are two-line so they stay clear without
+        stealing width from the item name; the values stay right-aligned under them.
+        """
+        box = QWidget()
+        box.setObjectName("invTableHead")
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        row = QWidget()
+        row.setFixedHeight(36)
+        h = QHBoxLayout(row)
+        h.setContentsMargins(12, 0, 12, 2)
+        h.setSpacing(8)
+        h.addSpacing(16)  # selection mark (16×16)
+        h.addSpacing(int(_TILE_ICON_PX.get("small", 30)) + 4)  # icon
+        h.addSpacing(38)  # count
+        h.addWidget(self._head_label("Предмет", right=False), 1)
+        h.addWidget(
+            self._head_label(
+                "Дукаты",
+                54,
+                tip="Дукаты, которые ты получишь за продажу Баро Ки'Тиру",
+            )
+        )
+        h.addWidget(
+            self._head_label(
+                "Дукатов\nза 1 пл.",
+                66,
+                tip="Выгода: сколько дукатов ты получишь за 1 платину. Зелёным — не ниже порога.",
+            )
+        )
+        h.addWidget(
+            self._head_label(
+                "Цена\nWFM, пл.",
+                62,
+                tip="Типичная цена на Warframe.Market в платине: не самый дешёвый лот, "
+                "а самое частое значение среди 4 самых дешёвых предложений.",
+            )
+        )
+        lay.addWidget(row)
+        line = QFrame()
+        line.setFixedHeight(1)
+        line.setStyleSheet(f"background: {theme.BORDER}; border: none;")
+        lay.addWidget(line)
+        return box
+
+    @staticmethod
+    def _head_label(text: str, width: int = 0, *, right: bool = True, tip: str = "") -> QLabel:
+        lab = QLabel(theme.caps(text))
+        if width:
+            lab.setFixedWidth(int(width))
+        align = Qt.AlignmentFlag.AlignRight if right else Qt.AlignmentFlag.AlignLeft
+        lab.setAlignment(align | Qt.AlignmentFlag.AlignBottom)
+        lab.setStyleSheet(_caps_qss(theme.TEXT_DIM, 11, 1.2))
+        if tip:
+            lab.setToolTip(tip)
+        return lab
+
     def _make_icon(self, row: dict[str, Any], px: Optional[int] = None) -> QLabel:
-        side = int(px or self._icon_px()) + 4
-        icon = QLabel("◇")
+        """Icon slot: flat placeholder plate (no «◇» glyph) until the async icon arrives."""
+        size = int(px or self._icon_px())
+        side = size + 4
+        icon = QLabel()
         icon.setFixedSize(side, side)
         icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon.setStyleSheet(
-            f"color: {theme.TEXT_MUTED}; background: {theme.BG_PANEL}; border-radius: 8px;"
-        )
+        icon.setStyleSheet("background: transparent; border: none;")
+        icon.setPixmap(_placeholder_pixmap(size))
         # 0.4.5: component sub-icon (Нейрооптика/Система/Ствол/…) instead of the whole
         # warframe/weapon picture; falls back to the usual thumb.
         path = preferred_icon_path(row)
@@ -1051,42 +1815,49 @@ class InventoryPage(QWidget):
             return None
 
     def _make_ducats_widget(self, value: int, *, card: bool = False) -> QWidget:
-        """Ducats: the original ducat icon + amount (no 'дук.' text, 0.3.7)."""
-        box = QWidget()
-        lay = QHBoxLayout(box)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(4)
-        icon = QLabel()
-        icon.setStyleSheet("background: transparent;")
-        pm = self._currency_pm("ducats", 18 if card else 15)
-        if pm is not None and not pm.isNull():
-            icon.setPixmap(pm)
-        lay.addWidget(icon)
-        num = QLabel(str(int(value)))
-        num.setStyleSheet(
-            f"color: {theme.GOLD_DIM}; font-weight: 600; background: transparent;"
-            + (f" font-size: {14 if card else 13}px;" if card else "")
-        )
-        lay.addWidget(num)
-        box.setToolTip("Дукаты за продажу Баро Ки'Тиру")
-        return box
-
-    def _make_price_widget(self, row: dict[str, Any], *, card: bool = False) -> QWidget:
-        """Price: the original platinum icon + amount (no 'пл.' text, 0.3.7)."""
+        """Ducats: original ducat icon + amount (no 'дук.' text); muted, tabular."""
         box = QWidget()
         lay = QHBoxLayout(box)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(4)
         lay.addStretch(1)
         icon = QLabel()
-        icon.setStyleSheet("background: transparent;")
-        pm = self._currency_pm("platinum", 16)
+        icon.setStyleSheet("background: transparent; border: none;")
+        pm = self._currency_pm("ducats", 16 if card else 14)
         if pm is not None and not pm.isNull():
             icon.setPixmap(pm)
-        lay.addWidget(icon)
+        lay.addWidget(icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        size = 12.5 if card else 11.5
+        num = QLabel(str(int(value)))
+        num.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        try:
+            num.setFont(theme.tabular_font(size, 600 if card else 500))
+        except Exception:  # noqa: BLE001
+            pass
+        num.setStyleSheet(
+            f"color: {theme.TEXT if card else theme.TEXT_DIM}; font-size: {size}px;"
+            f" font-weight: {'600' if card else '500'}; background: transparent;"
+        )
+        lay.addWidget(num, 0, Qt.AlignmentFlag.AlignVCenter)
+        box.setToolTip("Дукаты за продажу Баро Ки'Тиру")
+        return box
+
+    def _make_price_widget(self, row: dict[str, Any], *, card: bool = False) -> QWidget:
+        """Price: original platinum icon + amount (no 'пл.' text); GOLD, tabular, right."""
+        box = QWidget()
+        lay = QHBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+        lay.addStretch(1)
+        icon = QLabel()
+        icon.setStyleSheet("background: transparent; border: none;")
+        pm = self._currency_pm("platinum", 15 if card else 13)
+        if pm is not None and not pm.isNull():
+            icon.setPixmap(pm)
+        lay.addWidget(icon, 0, Qt.AlignmentFlag.AlignVCenter)
         label = QLabel("")
         label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        lay.addWidget(label)
+        lay.addWidget(label, 0, Qt.AlignmentFlag.AlignVCenter)
         self._price_labels.append((str(row.get("id") or ""), label))
         self._paint_price(label, self._price(row.get("id")), card=card)
         box.setToolTip(
@@ -1095,120 +1866,190 @@ class InventoryPage(QWidget):
         )
         return box
 
+    def _make_check_mark(self, iid: str, selected: bool, *, enabled: bool = True) -> _CheckMark:
+        mark = _CheckMark(checked=selected, enabled=enabled)
+        if enabled:
+            self._check_marks.setdefault(iid, []).append(mark)
+        return mark
+
     def _make_row(self, row: dict[str, Any]) -> QWidget:
+        """List row (#row, 42 px): [✓] [icon] [×N] [name …] [rank/WFM] [дукаты] [выгода] [цена]."""
         w = SelectableFrame()
         w.setObjectName("row")
-        if self._listed_order(row) is not None:
+        listed = self._listed_order(row) is not None
+        if listed:
             w.setProperty("listed", True)  # 0.4.1: highlighted — listed on Warframe.Market
         iid = str(row.get("id") or "")
-        if iid in self._selected:
+        selected = iid in self._selected
+        if selected:
             w.setProperty("selected", True)  # 0.4.6: selected for the bulk sale
         w.clicked.connect(lambda r=row: self._on_item_clicked(r))
-        if self._listed_order(row) is not None:
+        if listed:
             w.setToolTip(
                 f"{row.get('ru_name') or ''} · уже на продаже — изменить можно в «Моих ордерах»"
             )
         else:
             w.setToolTip(f"{row.get('ru_name') or ''} · клик — выбрать для продажи")
         self._item_widgets.setdefault(iid, []).append(w)
-        w.setMinimumHeight(40)
+        w.setFixedHeight(42)
         lay = QHBoxLayout(w)
-        lay.setContentsMargins(10, 5, 10, 5)
-        lay.setSpacing(10)
+        lay.setContentsMargins(12, 0, 12, 0)
+        lay.setSpacing(8)
 
-        lay.addWidget(self._make_icon(row))
+        lay.addWidget(self._make_check_mark(iid, selected, enabled=not listed), 0, Qt.AlignmentFlag.AlignVCenter)
+        lay.addWidget(self._make_icon(row), 0, Qt.AlignmentFlag.AlignVCenter)
 
-        cnt = QLabel(f"×{int(row.get('count') or 0)}")
-        cnt.setFixedWidth(44)
-        cnt.setStyleSheet(f"color: {theme.GOLD if (row.get('count') or 0) > 1 else theme.TEXT_DIM}; font-weight: 600;")
-        lay.addWidget(cnt)
+        count = int(row.get("count") or 0)
+        cnt = QLabel(f"×{count}")
+        cnt.setFixedWidth(38)
+        cnt.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        try:
+            cnt.setFont(theme.tabular_font(11.5, 600))
+        except Exception:  # noqa: BLE001
+            pass
+        cnt.setStyleSheet(
+            f"color: {theme.GOLD if count > 1 else theme.TEXT_MUTED}; font-size: 11.5px;"
+            " font-weight: 600; background: transparent;"
+        )
+        lay.addWidget(cnt, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        mark = self._wfm_mark(row)
-        if mark is not None:
-            lay.addWidget(mark)
-
-        name = QLabel(row.get("ru_name") or "—")
-        name.setToolTip(row.get("ru_name") or "")
+        name_color = theme.GOLD_BRIGHT if selected else theme.TEXT
+        name = _ElidedLabel(str(row.get("ru_name") or "—"), name_color)
+        name.setToolTip(str(row.get("ru_name") or ""))
         lay.addWidget(name, 1)
+        self._name_labels.setdefault(iid, []).append((name, theme.TEXT))
 
         badge = self._make_rank_badge(row)
         if badge is not None:
-            lay.addWidget(badge)
+            lay.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        wfm = self._wfm_mark(row)
+        if wfm is not None:
+            lay.addWidget(wfm, 0, Qt.AlignmentFlag.AlignVCenter)
 
         duc = row.get("ducats")
         if duc:
-            lay.addWidget(self._make_ducats_widget(int(duc)))
+            dw = self._make_ducats_widget(int(duc))
+            dw.setFixedWidth(54)
+            lay.addWidget(dw, 0, Qt.AlignmentFlag.AlignVCenter)
             unit = self._unit_price(row.get("id"))
             rv = (int(duc) / unit) if (unit and unit > 0) else None
             rl = QLabel("")
-            rl.setFixedWidth(52)
+            rl.setFixedWidth(66)
             rl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            try:
+                rl.setFont(theme.tabular_font(11.5, 600))
+            except Exception:  # noqa: BLE001
+                pass
             self._ratio_labels.append((str(row.get("id") or ""), rl, int(duc)))
             self._paint_ratio(rl, rv, duc=int(duc), unit=unit)
-            lay.addWidget(rl)
+            lay.addWidget(rl, 0, Qt.AlignmentFlag.AlignVCenter)
 
         pw = self._make_price_widget(row)
-        pw.setFixedWidth(64)
-        lay.addWidget(pw)
+        pw.setFixedWidth(62)
+        lay.addWidget(pw, 0, Qt.AlignmentFlag.AlignVCenter)
         return w
 
     def _make_card(self, row: dict[str, Any]) -> QWidget:
-        """Medium/large block: icon + name + count/ducats + platinum price."""
+        """Medium/large tile (#tile): [✓ ×N … rank/WFM] → centred icon → 2-line name →
+        ducats/ratio → platinum price.  Vertical layout keeps the tile floor ~170 px so
+        the responsive grid keeps 3 columns at 1130 px and drops to 2 at ~930 px."""
         card = SelectableFrame()
-        card.setObjectName("card")
-        if self._listed_order(row) is not None:
+        card.setObjectName("tile")
+        listed = self._listed_order(row) is not None
+        if listed:
             card.setProperty("listed", True)  # 0.4.1: highlighted — listed on Warframe.Market
         iid = str(row.get("id") or "")
-        if iid in self._selected:
+        selected = iid in self._selected
+        if selected:
             card.setProperty("selected", True)  # 0.4.6: selected for the bulk sale
         card.clicked.connect(lambda r=row: self._on_item_clicked(r))
         self._item_widgets.setdefault(iid, []).append(card)
         big = self._size == "large"
+        card.setMinimumWidth(170 if big else 164)
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(10, 10, 10, 10)
-        lay.setSpacing(6)
+        lay.setContentsMargins(10, 8, 10, 10)
+        lay.setSpacing(5)
+
         top = QHBoxLayout()
-        top.setSpacing(8)
-        top.addWidget(self._make_icon(row))
-        texts = QVBoxLayout()
-        texts.setSpacing(2)
-        name = QLabel(row.get("ru_name") or "—")
-        name.setWordWrap(True)
-        name.setStyleSheet(
-            f"color: {theme.TEXT}; font-size: {15 if big else 13}px; font-weight: 600;"
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(6)
+        top.addWidget(
+            self._make_check_mark(iid, selected, enabled=not listed), 0, Qt.AlignmentFlag.AlignVCenter
         )
-        texts.addWidget(name)
-        cnt = int(row.get("count") or 0)
-        meta_row = QHBoxLayout()
-        meta_row.setContentsMargins(0, 0, 0, 0)
-        meta_row.setSpacing(6)
-        cnt_lbl = QLabel(f"×{cnt}")
+        count = int(row.get("count") or 0)
+        cnt_lbl = QLabel(f"×{count}")
+        try:
+            cnt_lbl.setFont(theme.tabular_font(11.5, 600))
+        except Exception:  # noqa: BLE001
+            pass
+        # Б1: the tile carries the count as a corner gold label (like the ref5 tiles)
         cnt_lbl.setStyleSheet(
-            f"color: {theme.GOLD if cnt > 1 else theme.TEXT_DIM}; font-weight: 600; background: transparent;"
+            f"color: {theme.GOLD}; font-size: 12px;"
+            " font-weight: 600; background: transparent;"
         )
-        meta_row.addWidget(cnt_lbl)
-        mark = self._wfm_mark(row)
-        if mark is not None:
-            meta_row.addWidget(mark)
+        top.addWidget(cnt_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        top.addStretch(1)
         badge = self._make_rank_badge(row, card=True)
         if badge is not None:
-            meta_row.addWidget(badge)
+            top.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        wfm = self._wfm_mark(row)
+        if wfm is not None:
+            top.addWidget(wfm, 0, Qt.AlignmentFlag.AlignVCenter)
+        lay.addLayout(top)
+
+        icon_row = QHBoxLayout()
+        icon_row.setContentsMargins(0, 0, 0, 0)
+        icon_row.setSpacing(0)
+        icon_row.addStretch(1)
+        icon_row.addWidget(self._make_icon(row), 0, Qt.AlignmentFlag.AlignVCenter)
+        icon_row.addStretch(1)
+        lay.addLayout(icon_row)
+
+        name_color = theme.GOLD_BRIGHT if selected else theme.TEXT
+        name = QLabel(str(row.get("ru_name") or "—"))
+        name.setWordWrap(True)
+        name.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+        name.setStyleSheet(
+            f"color: {name_color}; font-family: {theme.STACK_BODY}; font-size: 12px;"
+            " font-weight: 500; background: transparent;"
+        )
+        name.setMinimumWidth(140)
+        lay.addWidget(name)
+        self._name_labels.setdefault(iid, []).append((name, theme.TEXT))
+
         duc = row.get("ducats")
+        meta = QHBoxLayout()
+        meta.setContentsMargins(0, 0, 0, 0)
+        meta.setSpacing(6)
+        meta.addStretch(1)
         if duc:
-            meta_row.addWidget(self._make_ducats_widget(int(duc), card=True))
+            meta.addWidget(
+                self._make_ducats_widget(int(duc), card=True), 0, Qt.AlignmentFlag.AlignVCenter
+            )
             unit = self._unit_price(row.get("id"))
             rv = (int(duc) / unit) if (unit and unit > 0) else None
             rl = QLabel("")
+            rl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            try:
+                rl.setFont(theme.tabular_font(11.5, 600))
+            except Exception:  # noqa: BLE001
+                pass
             self._ratio_labels.append((str(row.get("id") or ""), rl, int(duc)))
             self._paint_ratio(rl, rv, duc=int(duc), unit=unit)
-            meta_row.addWidget(rl)
-        meta_row.addStretch(1)
-        texts.addLayout(meta_row)
-        texts.addStretch(1)
-        top.addLayout(texts, 1)
-        top.addWidget(self._make_price_widget(row, card=True))
-        lay.addLayout(top)
-        if self._listed_order(row) is not None:
+            meta.addWidget(rl, 0, Qt.AlignmentFlag.AlignVCenter)
+        meta.addStretch(1)
+        lay.addLayout(meta)
+
+        price_row = QHBoxLayout()
+        price_row.setContentsMargins(0, 0, 0, 0)
+        price_row.setSpacing(0)
+        price_row.addStretch(1)
+        price_row.addWidget(self._make_price_widget(row, card=True), 0, Qt.AlignmentFlag.AlignVCenter)
+        price_row.addStretch(1)
+        lay.addLayout(price_row)
+
+        if listed:
             card.setToolTip(
                 f"{row.get('ru_name') or ''} · уже на продаже — изменить можно в «Моих ордерах»"
             )
@@ -1235,7 +2076,10 @@ class InventoryPage(QWidget):
         return text
 
     def _make_rank_badge(self, row: dict[str, Any], *, card: bool = False) -> Optional[QLabel]:
-        """Rank pill «ур. N» for an arcane row (None for tabs/rows without rank data)."""
+        """Rank badge «ур. N» for an arcane row — flat ``#badge`` (gold / muted), CAPS display.
+
+        ``.text()`` keeps «ур. 5 (+4)» sentence-case: tests look for these exact labels.
+        """
         text = self._rank_text(row)
         if not text:
             return None
@@ -1251,9 +2095,11 @@ class InventoryPage(QWidget):
         badge = QLabel(text)
         badge.setObjectName("badge")
         badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        badge.setMaximumHeight(22)
-        if mr is not None and top < mr:
-            badge.setStyleSheet(f"color: {theme.TEXT_DIM};")
+        badge.setFixedHeight(18)
+        badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        _force_caps(badge)
+        # incomplete rank -> muted hairline badge; maxed -> gold hairline badge
+        badge.setProperty("tone", "muted" if (mr is not None and top < mr) else "gold")
         lines = [f"Уровень прокачки: {top}" + (f" из {mr}" if mr is not None else "")]
         if sum(int(v) for v in ranks.values()) > 1:
             lines.append(
@@ -1289,19 +2135,22 @@ class InventoryPage(QWidget):
         duc: int = 0,
         unit: Optional[float] = None,
     ) -> None:
-        """Colour-coded ducats-per-platinum badge («×7,5»); green = passes the threshold."""
+        """Ducats-per-platinum value («×7,5»): TEXT_DIM, GREEN only when it passes the threshold."""
         label.setText(self._ratio_text(rv))
+        size = 11.5
         if rv is None:
-            label.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-weight: 600;")
+            label.setStyleSheet(
+                f"color: {theme.TEXT_MUTED}; font-size: {size}px; font-weight: 500; background: transparent;"
+            )
             label.setToolTip("Цена ещё не загружена — выгода неизвестна")
             return
         if rv >= self._min_ratio:
             color = theme.GREEN
-        elif rv >= 10:
-            color = theme.GOLD_BRIGHT
         else:
             color = theme.TEXT_DIM
-        label.setStyleSheet(f"color: {color}; font-weight: 600;")
+        label.setStyleSheet(
+            f"color: {color}; font-size: {size}px; font-weight: 600; background: transparent;"
+        )
         extra = ""
         if duc and unit and unit > 0:
             u = f"{unit:g}".replace(".", ",")
@@ -1312,14 +2161,22 @@ class InventoryPage(QWidget):
 
     @staticmethod
     def _paint_price(label: QLabel, platinum: Optional[int], *, card: bool = False) -> None:
-        fs = "font-size: 16px; " if card else ""
+        """Price value: GOLD (GOLD_BRIGHT on tiles) with tabular digits; «—» muted."""
+        size = 15.0 if card else 12.5
+        try:
+            label.setFont(theme.tabular_font(size, 600))
+        except Exception:  # noqa: BLE001
+            pass
         if platinum is None:
             label.setText("—")
-            label.setStyleSheet(f"color: {theme.TEXT_MUTED}; {fs}")
+            label.setStyleSheet(
+                f"color: {theme.TEXT_MUTED}; font-size: {size}px; font-weight: 500; background: transparent;"
+            )
         else:
             label.setText(str(int(platinum)))
+            color = theme.GOLD_BRIGHT if card else theme.GOLD
             label.setStyleSheet(
-                f"color: {theme.GOLD_BRIGHT}; {fs}font-weight: {'700' if card else '600'};"
+                f"color: {color}; font-size: {size}px; font-weight: 600; background: transparent;"
             )
 
     def _paint_icon(self, label: QLabel, pm: Any) -> None:
