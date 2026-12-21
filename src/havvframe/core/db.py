@@ -20,6 +20,7 @@ the inventory service.  Referential integrity is maintained by the callers.
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -30,6 +31,8 @@ from pathlib import Path
 from typing import Any, Iterator, Sequence
 
 from . import paths
+
+log = logging.getLogger(__name__)
 
 Params = "Mapping[str, Any] | Sequence[Any]"
 
@@ -229,7 +232,72 @@ class Database:
             conn = self._connect()
             for statement in RUNTIME_SCHEMA_STATEMENTS:
                 conn.execute(statement)
+            self._migrate_item_sub_icons()
             return self._has_table_unlocked("items")
+
+    def _migrate_item_sub_icons(self) -> None:
+        """0.4.5: add ``items.sub_icon`` to an older local DB and fill it from the asset.
+
+        The shipped catalog is only copied when the local DB is missing, so existing
+        installs keep the old ``items`` table (no ``sub_icon`` column).  WFM's component
+        sub-icons (нейрооптика → prime_helmet, система → prime_systems, …) live in the
+        catalog asset: attach it read-only and copy the column once.
+        """
+        conn = self._conn
+        if conn is None:
+            return
+        try:
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(items)")}
+        except sqlite3.Error:
+            return
+        if not cols:
+            return  # no catalog in this DB at all
+        added = False
+        if "sub_icon" not in cols:
+            try:
+                conn.execute("ALTER TABLE items ADD COLUMN sub_icon TEXT")
+                added = True
+            except sqlite3.Error:
+                log.info("items.sub_icon: ALTER TABLE failed", exc_info=True)
+                return
+        source = self.catalog_path
+        if not source.is_file():
+            return
+        try:
+            if source.resolve() == self.path.resolve():
+                return
+        except OSError:
+            pass
+        try:
+            if not added:
+                has_any = conn.execute(
+                    "SELECT COUNT(*) FROM items WHERE sub_icon IS NOT NULL"
+                ).fetchone()[0]
+                if has_any:
+                    return
+        except sqlite3.Error:
+            return
+        attached = False
+        try:
+            conn.execute("ATTACH DATABASE ? AS catalog_src", (str(source),))
+            attached = True
+            src_cols = {
+                str(r[1]) for r in conn.execute("PRAGMA catalog_src.table_info(items)")
+            }
+            if "sub_icon" in src_cols:
+                conn.execute(
+                    "UPDATE items SET sub_icon = (SELECT s.sub_icon FROM catalog_src.items s "
+                    "WHERE s.id = items.id) WHERE sub_icon IS NULL"
+                )
+                log.info("items.sub_icon migrated from the catalog asset")
+        except sqlite3.Error:
+            log.info("items.sub_icon migration failed", exc_info=True)
+        finally:
+            if attached:
+                try:
+                    conn.execute("DETACH DATABASE catalog_src")
+                except sqlite3.Error:
+                    pass
 
     def _copy_catalog_if_needed(self) -> None:
         target = self.path

@@ -1167,3 +1167,67 @@ def test_sell_dialog_refresh_price(new_window):
         assert dlg._price_spin.value() == 11
     finally:
         dlg.close()
+
+
+# --------------------------------------------------------------------------- 0.4.5: component sub-icons
+def test_inventory_and_order_icons_prefer_component_sub_icon(new_window):
+    from havvframe.ui.item_icons import key_for
+
+    w = new_window
+    page = w._inventory_page
+    row = {
+        "id": "p1",
+        "ru_name": "Октавия Прайм: Система (Чертеж)",
+        "count": 1,
+        "thumb": "items/images/en/thumbs/octavia_prime_systems.4e24ab1ec9ff333596952d391e69b397.128x128.png",
+        "sub_icon": "sub_icons/warframe/prime_systems_128x128.png",
+    }
+
+    class _Icons:
+        def __init__(self):
+            self.req = []
+
+        def request(self, path):
+            self.req.append(path)
+            return None
+
+        def pixmap(self, key):
+            return None
+
+    icons = _Icons()
+    page._icons = icons
+    page._icon_labels = {}
+    page._make_icon(row)
+    # 0.4.5: «Система» shows the systems sub-icon instead of the Octavia picture
+    assert icons.req == ["sub_icons/warframe/prime_systems_128x128.png"]
+    assert key_for("sub_icons/warframe/prime_systems_128x128.png") in page._icon_labels
+
+    # a full blueprint uses the generic blueprint sub-icon (not the "?" placeholder thumb)
+    icons.req.clear()
+    page._icon_labels = {}
+    page._make_icon(
+        {
+            "id": "p2",
+            "thumb": "items/images/en/thumbs/sevagoth_prime_blueprint.a81cadf3c1f6e67c92c188534ced77b2.128x128.webp",
+            "sub_icon": "sub_icons/blueprint_128x128.png",
+        }
+    )
+    assert icons.req == ["sub_icons/blueprint_128x128.png"]
+    # an item without a sub-icon keeps its thumb
+    icons.req.clear()
+    page._icon_labels = {}
+    page._make_icon({"id": "p3", "thumb": "items/images/en/thumbs/x.4e24ab1ec9ff333596952d391e69b397.128x128.png"})
+    assert icons.req == ["items/images/en/thumbs/x.4e24ab1ec9ff333596952d391e69b397.128x128.png"]
+
+    # «Мои ордера» rows follow the same rule
+    class _Db:
+        def query(self, sql, params=()):
+            return [
+                {
+                    "thumb": "items/images/en/thumbs/n.4e24ab1ec9ff333596952d391e69b397.128x128.webp",
+                    "sub_icon": "sub_icons/weapon/prime_carapace_128x128.png",
+                }
+            ]
+
+    w._controller.db = _Db()
+    assert w._market_page._item_thumb("p1") == "sub_icons/weapon/prime_carapace_128x128.png"

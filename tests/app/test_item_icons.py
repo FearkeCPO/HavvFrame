@@ -121,7 +121,7 @@ class _Db:
         self.con.executescript(
             """
             create table items(id text, ru_name text, slug text, ducats int, category text,
-                               game_ref text, icon text, thumb text, max_rank int);
+                               game_ref text, icon text, thumb text, sub_icon text, max_rank int);
             create table inventory_stacks(game_ref text, item_count int, sections text, updated_at int);
             create table inventory_upgrades(game_ref text, source text, item_count int, updated_at int);
             create table inventory_upgrade_levels(game_ref text, source text, level int,
@@ -164,6 +164,7 @@ def test_inventory_and_relic_data_expose_icon_fields():
     prime = inventory_rows(db, "prime")
     assert len(prime) == 1 and prime[0]["count"] == 3
     assert prime[0]["thumb"] == THUMB and prime[0]["icon"].endswith(".webp")
+    assert prime[0]["sub_icon"] == ""  # 0.4.5: exposed even when the item has no sub-icon
     mods = inventory_rows(db, "mods")
     assert len(mods) == 1 and mods[0]["count"] == 2 and mods[0]["thumb"].endswith("128x128.png")
     assert inventory_rows(db, "items") == []
@@ -277,3 +278,54 @@ def test_arcane_rank_tolerates_db_without_level_table():
     db.con.execute("insert into inventory_upgrades values('/Lotus/Upgrades/CosmeticEnhancers/Test/Arc1','Upgrades',2,1)")
     rows = inventory_rows(db, "arcanes")
     assert len(rows) == 1 and rows[0]["ranks"] == {} and rows[0]["rank"] == 0
+
+
+# --------------------------------------------------------------------------- 0.4.5: component sub-icons
+SUB = "sub_icons/warframe/prime_helmet_128x128.png"
+
+
+def test_sub_icon_keys_and_preferred_path():
+    from havvframe.ui.item_icons import preferred_path
+
+    k = key_for(SUB)
+    assert k is not None and k.endswith(":sub") and k != key_for(THUMB)
+    assert key_for("sub_icons/weapon/prime_barrel_128x128.png") not in (None, k)
+    assert url_for(SUB) == ICON_BASE + SUB
+    # unsafe / unsupported sub-icon paths are rejected like the other paths
+    assert key_for("sub_icons/../evil.png") is None
+    assert key_for("sub_icons/evil.exe") is None
+    assert key_for("sub_icons/x/y/z_128x128.svg") is None
+
+    # component → its part icon (нейрооптика = prime_helmet, система = prime_systems, …)
+    assert preferred_path({"thumb": THUMB, "sub_icon": SUB}) == SUB
+    assert preferred_path({"thumb": THUMB, "sub_icon": "sub_icons/weapon/prime_barrel_128x128.png"}) == "sub_icons/weapon/prime_barrel_128x128.png"
+    # a full blueprint gets the generic blueprint sub-icon as well (not the warframe render
+    # and not WFM's "?" placeholder, e.g. Sevagoth Prime Blueprint)
+    assert preferred_path({"thumb": THUMB, "sub_icon": "sub_icons/blueprint_128x128.png"}) == "sub_icons/blueprint_128x128.png"
+    # no sub-icon → thumb; nothing at all → ''
+    assert preferred_path({"thumb": THUMB}) == THUMB
+    assert preferred_path({"thumb": "", "sub_icon": ""}) == ""
+    assert preferred_path({}) == "" and preferred_path(None) == ""
+
+
+def test_sub_icon_is_fetched_and_cached(tmp_path, qapp, wait_until):
+    import hashlib
+
+    got: list[str] = []
+    calls: list[str] = []
+    cache = ItemIconCache(tmp_path, fetch=lambda url: calls.append(url) or _png_bytes())
+    cache.icon_ready.connect(got.append)
+    try:
+        key = key_for(SUB)
+        assert cache.request(SUB) is None  # queued → placeholder for now
+        assert wait_until(lambda: got == [key], timeout=5.0)
+        assert calls == [ICON_BASE + SUB]
+        pm = cache.pixmap(key)
+        assert pm is not None and not pm.isNull()
+        # cached on disk under the md5-based name with the `sub` kind
+        h = hashlib.md5(SUB.encode("utf-8")).hexdigest()
+        assert (tmp_path / f"{h}_sub.png").is_file()
+        assert cache.request(SUB) is not None  # second request: memory hit, no fetch
+        assert calls == [ICON_BASE + SUB]
+    finally:
+        cache.close()

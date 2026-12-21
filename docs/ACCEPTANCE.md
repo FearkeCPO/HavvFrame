@@ -1067,3 +1067,38 @@ docs/dev/reward_hud_incident_2325.md, docs/dev/ocr_timing_forensics.md.
   Обновлены старые проверки (`_orders_view` → `_orders_body`/`_order_rows`, статус карточки маркета).
 - **Скриншоты**: ui_inventory_large_grid.png (1130 px, 3 колонки), ui_market_orders.png (новый вид),
   ui_sell_dialog_new.png / ui_sell_dialog_edit.png (с «Обновить цену»).
+
+
+## 39. v0.4.5 (2026-12-21): иконки компонентов (`subIcon`) — нейрооптика/система/ствол/…, без «?»
+
+Фидбек 0.4.4: «некоторые предметы (будь то нейрооптика) имеют рисунок чертежа (хотя должен быть
+рисунок нейрооптики), а у некоторых вообще нет рисунка… возможно как-то исправить?».
+- **Причина**: WFM `icon`/`thumb` для prime-частей — общий рендер варфрейма/оружия (иногда чертёж), а
+  для новых предметов (Наутилус Прайм, Севагот Прайм) — картинка-заглушка «?» (hash `a81cadf…`,
+  500 байт). У WFM есть отдельные `subIcon` (`sub_icons/warframe/prime_helmet_128x128.png` для
+  нейрооптики, `prime_systems`, `prime_chassis`, `weapon/prime_barrel`, `prime_receiver`,
+  `prime_stock`, `prime_carapace`, `prime_cerebrum`, `blueprint_128x128.png` для полного чертежа и т.д.).
+- **Каталог**: `research/data/schema.sql` → `items.sub_icon TEXT`; `build_catalog.py` →
+  `"sub_icon": ru.get("subIcon")` (+ `None` для specials); пересобран каталог: 4009 items, 813 с
+  sub_icon, остальные колонки/таблицы идентичны старому (diff = 0 кроме sub_icon/updated_at),
+  размер 10 788 864 (было 10 752 000) → `assets/havvframe_catalog.sqlite`.
+- **`ui/item_icons.py`**: `_SUB_RE` (`sub_icons/...`), `key_for` → `md5(path):sub`; `_disk_path` /
+  `_save_disk` допускают kind `sub` (`{md5}_sub.png|webp`); `url_for` → static/assets/sub_icons/...;
+  `preferred_path(row)` → `sub_icon` если есть, иначе `thumb`. Все 65 sub-icon URL проверены — 200.
+- **`ui/data.py`**: `inventory_rows` SELECT + `_row()` → `sub_icon`; `pages_inventory._make_icon` →
+  `preferred_icon_path(row)` (все 72 «Прайм хлама» имеют sub-icon); `pages_market._item_thumb` →
+  `SELECT thumb, sub_icon` + `preferred_icon_path` (иконки «Моих ордеров»).
+- **Миграция**: `Database.ensure_catalog()` → `_migrate_item_sub_icons()`: нет колонки → `ALTER TABLE
+  items ADD COLUMN sub_icon TEXT`; `ATTACH` ассета (если путь != локального) → `UPDATE items SET
+  sub_icon = (SELECT s.sub_icon FROM catalog_src.items s WHERE s.id = items.id) WHERE sub_icon IS
+  NULL` → `DETACH`; идемпотентно (если колонка есть и заполнена — no-op; если есть, но пустая — залить).
+  Проверено на копии старой локальной БД: 813 значений, инвентарь/цены целы; в реальной локальной БД
+  пользователя миграция выполнена (813).
+- **Тесты**: +5 → 664 passed, 1 skipped: `test_sub_icon_keys_and_preferred_path`,
+  `test_sub_icon_is_fetched_and_cached` (md5_sub файл), `test_old_db_without_sub_icon_column_is_migrated`
+  (DROP COLUMN → ensure → 813), `test_migration_fills_empty_sub_icon_column`,
+  `test_inventory_and_order_icons_prefer_component_sub_icon`; обновлены ожидания: размер ассета,
+  `sub_icon` в inventory_rows, `preferred_path` (generic blueprint → blueprint sub-icon).
+  Чистый клон — 654 passed, 11 skipped.
+- **Скриншоты**: ui_inventory_subicons.png (72 предмета: у частей — значки частей, у чертежей —
+  Blueprint, «?» нет), ui_inventory_large_grid.png, ui_market_orders.png (обновлены).

@@ -113,8 +113,9 @@ it is assembled into the release zip/setup by `HavvFrame.spec`.
 ### Warframe item/relic icons (Warframe.Market static assets)
 
 The user UI (0.4.0+) displays Warframe item/relic icons fetched on demand from
-`https://warframe.market/static/assets/items/images/...` (128px thumbs, WebP/PNG) and caches them in
-`%LOCALAPPDATA%\HavvFrame\icons\`. They are game artwork © Digital Extremes, served by
+`https://warframe.market/static/assets/items/images/...` (128px thumbs, WebP/PNG) and from 0.4.5
+also the component sub-icons `https://warframe.market/static/assets/sub_icons/...` (e.g.
+`warframe/prime_helmet_128x128.png`), cached in `%LOCALAPPDATA%\HavvFrame\icons\`. They are game artwork © Digital Extremes, served by
 Warframe.Market; they are **not** shipped in this repository or in the release bundle and are **not**
 covered by the MIT license. Not affiliated with Digital Extremes or Warframe.Market.
 

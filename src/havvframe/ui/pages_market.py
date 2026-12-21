@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 
 from . import theme
 from .icons import wfm_logo_pixmap
+from .item_icons import preferred_path as preferred_icon_path
 
 #: Warframe.Market order categories that belong to the «Прайм хлам» tab.
 _PRIME_CATEGORIES = ("prime_blueprint", "prime_part")
@@ -472,17 +473,18 @@ class MarketPage(QWidget):
         self._orders_layout.addWidget(lab)
 
     def _item_thumb(self, item_id: str) -> str:
+        """0.4.5: icon path for an order row — component sub-icon first, then thumb."""
         db = getattr(self._controller, "db", None)
         if db is None or not item_id:
             return ""
         try:
-            rows = db.query("SELECT thumb FROM items WHERE id = ?", (str(item_id),))
+            rows = db.query("SELECT thumb, sub_icon FROM items WHERE id = ?", (str(item_id),))
         except Exception:  # noqa: BLE001
             return ""
         if not rows:
             return ""
         try:
-            return str(rows[0].get("thumb") or "")
+            return preferred_icon_path(rows[0])
         except Exception:  # noqa: BLE001
             return ""
 

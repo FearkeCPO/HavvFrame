@@ -48,6 +48,7 @@ def _row(r: dict[str, Any]) -> dict[str, Any]:
         "count": int(r.get("cnt") or 0),
         "icon": r.get("icon") or "",
         "thumb": r.get("thumb") or "",
+        "sub_icon": r.get("sub_icon") or "",
     }
 
 
@@ -56,7 +57,7 @@ def inventory_rows(db: Any, tab: str) -> list[dict[str, Any]]:
     if tab in ("mods", "arcanes"):
         where = _MODS_WHERE if tab == "mods" else _ARCANES_WHERE
         rows = db.query(
-            "SELECT i.id, i.ru_name, i.slug, i.ducats, i.category, i.game_ref, i.icon, i.thumb, "
+            "SELECT i.id, i.ru_name, i.slug, i.ducats, i.category, i.game_ref, i.icon, i.thumb, i.sub_icon, "
             "SUM(u.item_count) AS cnt "
             "FROM inventory_upgrades u JOIN items i ON i.game_ref = u.game_ref "
             f"WHERE {where} GROUP BY i.id ORDER BY cnt DESC, i.ru_name"
@@ -64,7 +65,7 @@ def inventory_rows(db: Any, tab: str) -> list[dict[str, Any]]:
     else:
         where = _PRIME_WHERE if tab == "prime" else _ITEMS_WHERE
         rows = db.query(
-            "SELECT i.id, i.ru_name, i.slug, i.ducats, i.category, i.game_ref, i.icon, i.thumb, "
+            "SELECT i.id, i.ru_name, i.slug, i.ducats, i.category, i.game_ref, i.icon, i.thumb, i.sub_icon, "
             "SUM(s.item_count) AS cnt "
             "FROM inventory_stacks s JOIN items i ON i.game_ref = s.game_ref "
             f"WHERE {where} GROUP BY i.id ORDER BY cnt DESC, i.ru_name"
@@ -74,7 +75,7 @@ def inventory_rows(db: Any, tab: str) -> list[dict[str, Any]]:
         # leftovers held in the upgrades tables (e.g. an augment blueprint that
         # AlecaFrame stores in Upgrades, category 'prime_part') — merge by id.
         extra = db.query(
-            "SELECT i.id, i.ru_name, i.slug, i.ducats, i.category, i.game_ref, i.icon, i.thumb, "
+            "SELECT i.id, i.ru_name, i.slug, i.ducats, i.category, i.game_ref, i.icon, i.thumb, i.sub_icon, "
             "SUM(u.item_count) AS cnt "
             "FROM inventory_upgrades u JOIN items i ON i.game_ref = u.game_ref "
             "WHERE i.category NOT IN ('mod','riven') "

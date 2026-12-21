@@ -35,6 +35,7 @@ from . import theme
 from .data import INVENTORY_TABS, inventory_rows
 from .icons import wfm_logo_pixmap
 from .item_icons import key_for as icon_key_for
+from .item_icons import preferred_path as preferred_icon_path
 from .widgets import SIZE_COLUMNS, SIZE_ICON, SIZE_LIMIT, SizeSelector, columns_for, normalize_size
 
 MAX_ROWS = 250
@@ -851,10 +852,13 @@ class InventoryPage(QWidget):
         icon.setStyleSheet(
             f"color: {theme.TEXT_MUTED}; background: {theme.BG_PANEL}; border-radius: 8px;"
         )
-        if self._icons is not None and row.get("thumb"):
-            key = icon_key_for(row.get("thumb"))
+        # 0.4.5: component sub-icon (Нейрооптика/Система/Ствол/…) instead of the whole
+        # warframe/weapon picture; falls back to the usual thumb.
+        path = preferred_icon_path(row)
+        if self._icons is not None and path:
+            key = icon_key_for(path)
             if key:
-                pm = self._icons.request(row.get("thumb"))
+                pm = self._icons.request(path)
                 if pm is not None:
                     self._paint_icon(icon, pm)
                 self._icon_labels.setdefault(key, []).append(icon)

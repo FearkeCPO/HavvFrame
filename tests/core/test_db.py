@@ -25,6 +25,7 @@ def test_first_launch_copies_catalog_and_enables_wal(tmp_path: Path):
         assert db.query_one("SELECT COUNT(*) AS n FROM items")["n"] == 4009
         assert db.query_one("SELECT COUNT(*) AS n FROM items WHERE is_reward = 1")["n"] == 618
         assert db.query_one("SELECT COUNT(*) AS n FROM relics")["n"] == 3361
+        assert db.query_one("SELECT COUNT(*) AS n FROM items WHERE sub_icon IS NOT NULL")["n"] == 813
         mode = db.query_one("PRAGMA journal_mode")["journal_mode"]
         assert str(mode).lower() == "wal"
         # runtime tables exist even though the asset already ships them
@@ -32,7 +33,7 @@ def test_first_launch_copies_catalog_and_enables_wal(tmp_path: Path):
             assert db.has_table(table), table
         # the asset must never be modified
         asset_stat = CATALOG_PATH.stat()
-        assert asset_stat.st_size == 10_752_000
+        assert asset_stat.st_size == 10_788_864  # 0.4.5: + items.sub_icon
     finally:
         db.close()
 
@@ -211,5 +212,58 @@ def test_has_table_rejects_invalid_names_and_does_not_mutate_on_ensure(tmp_path:
         # runtime DDL never touches the runtime data or price_cache structure
         cols = {r["name"] for r in db.query("PRAGMA table_info(price_cache)")}
         assert {"item_id", "platform", "crossplay", "min_price", "fetched_at"} <= cols
+    finally:
+        db.close()
+
+
+# --------------------------------------------------------------------------- 0.4.5: items.sub_icon migration
+def test_old_db_without_sub_icon_column_is_migrated(tmp_path: Path):
+    """An existing local DB (old schema, no ``items.sub_icon``) gets the column + values
+    from the shipped catalog asset on the next start (the asset is never overwritten)."""
+    import shutil
+
+    path = tmp_path / "old_local.sqlite"
+    shutil.copyfile(CATALOG_PATH, path)
+    con = sqlite3.connect(path)
+    con.execute("ALTER TABLE items DROP COLUMN sub_icon")  # simulate pre-0.4.5 schema
+    con.commit()
+    assert "sub_icon" not in [r[1] for r in con.execute("PRAGMA table_info(items)")]
+    con.close()
+
+    db = Database(path, catalog_path=CATALOG_PATH)
+    try:
+        cols = [r["name"] for r in db.query("PRAGMA table_info(items)")]
+        assert "sub_icon" in cols
+        assert db.query_one("SELECT COUNT(*) AS n FROM items WHERE sub_icon IS NOT NULL")["n"] == 813
+        row = db.query_one(
+            "SELECT sub_icon FROM items WHERE ru_name = ?", ("Наутилус Прайм: Панцирь",)
+        )
+        assert row["sub_icon"] == "sub_icons/weapon/prime_carapace_128x128.png"
+        # other data is intact
+        assert db.query_one("SELECT COUNT(*) AS n FROM items")["n"] == 4009
+    finally:
+        db.close()
+
+    # idempotent on the next start (column present, already filled)
+    db2 = Database(path, catalog_path=CATALOG_PATH)
+    try:
+        assert db2.query_one("SELECT COUNT(*) AS n FROM items WHERE sub_icon IS NOT NULL")["n"] == 813
+    finally:
+        db2.close()
+
+
+def test_migration_fills_empty_sub_icon_column(tmp_path: Path):
+    """If the column exists but is empty (e.g. half-migrated DB), it is filled from the asset."""
+    import shutil
+
+    path = tmp_path / "half.sqlite"
+    shutil.copyfile(CATALOG_PATH, path)
+    con = sqlite3.connect(path)
+    con.execute("UPDATE items SET sub_icon = NULL")
+    con.commit()
+    con.close()
+    db = Database(path, catalog_path=CATALOG_PATH)
+    try:
+        assert db.query_one("SELECT COUNT(*) AS n FROM items WHERE sub_icon IS NOT NULL")["n"] == 813
     finally:
         db.close()

@@ -35,7 +35,7 @@
 
 ```
 assets/
-  havvframe_catalog.sqlite        # каталог (10.7 МБ): items/sets/relics/relic_rewards/recipe_products
+  havvframe_catalog.sqlite        # каталог (10.8 МБ): items/sets/relics/relic_rewards/recipe_products
   havvframe.ico
   fixtures/                       # ОБЕЗЛИЧЕННЫЕ фикстуры: инвентарь, 3 кадра наград, ocr_live_ref_cells.json
 docs/                             # SAFETY, architecture, ACCEPTANCE, PUBLISHING, screenshots/
@@ -254,7 +254,7 @@ Warframe / `steamapps\common` / путь к `Warframe.x64.exe`; `WarframeAlready
 фикстурах); `tests/vision` — EE.log, DBWIN, state machine, OCR/матчинг, раскладки 1080p/4K/16:10/
 21:9/UI scale/1–4 карточки, capture, HUD; `tests/market` — Market-клиент (мок HTTP) + opt-in live;
 `tests/app` — конфиг, single-instance, selfcheck, UI smoke, лаунчер, layout propagation.
-Итог v0.4.4 (локально, с research-фикстурами и Tesseract): **557 passed, 1 skipped**; чистый
+Итог v0.4.5 (локально, с research-фикстурами и Tesseract): **557 passed, 1 skipped**; чистый
 клон без `research/` и `assets/tesseract`: **547 passed, 11 skipped** (live-тесты и Tesseract-
 тесты пропускаются; перепроверено перед релизом).
 CI: `.github/workflows/ci.yml`
