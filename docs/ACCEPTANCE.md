@@ -1353,3 +1353,43 @@ WFM); на скриншоте дважды написано количество
   ui_settings_system.png.
 - **Не проверено вживую**: скачивание/тихая установка Tesseract (сеть/установщик) — только
   unit-тесты обвязки (find/remove/кандидаты/env).
+
+
+## 47. v0.6.0 (2026-12-21): LedgerX — собственное ядро учёта инвентаря + вкладка «Инвентарь и учёт»
+
+Запрос: «Давай поработаем исключительно над Ядром (LedgerX). Добавь в настройки „Инвентарь и учёт“
+переключение между Алекой и LedgerX, описание как оно работает и зачем нужно (если Алека сломается),
+выборочная функция с автоопределением „мёртвой“ Алеки; при отказе — оповещение с предложением
+перейти на LedgerX. Главное — не сломать существующее».
+- **`inventory/ledger.py` — InventoryLedger**: таблицы `ledger_state(section,ref,qty,updated_at)`,
+  `ledger_events(id,ts,section,ref,delta,reason,source,detail,dedupe)`, `ledger_meta`. Секции:
+  stack/equip/upgrade (+mastery/pending как значения). `apply_snapshot` — полная замена состояния,
+  первый снимок без событий, последующие — события `snapshot` на каждый diff; `add_event` — дельта
+  с dedupe и clamp ≥0; `to_snapshot` (source="ledgerx", relic_counts из is_relic_ref);
+  `stats`, `events(limit)`, `clear`.
+- **app.py**: `self.ledger` в `__init__`; сид из сохранённого снимка (`source="seed"`) при пустой
+  книге; `_apply_inventory` → `ledger.apply_snapshot(snapshot, source)` (всегда при `ledger_enabled`);
+  `_handle_ee_event` → `local_reward` → `_ledger_record_reward` (normalize_game_ref → catalog
+  lookup → `add_event("stack", ref, +1, "reward")`, в режиме ledgerx сразу `_apply_inventory_view`);
+  `inventory_mode()`, `set_inventory_mode()` (+`_apply_inventory_view`, `replace_snapshot` в
+  `InventoryService`), `set_ledger_enabled()`, `ledger_status()`, `_aleca_age_s()`,
+  `inventory_health()` (ok/missing/error/stale; fallback), `_check_inventory_health()` (в `_on_tick`,
+  ≤1 раза/5с, notice при переходе в fallback), `_aleca_last_error_ts` в `_handle_aleca_error`.
+- **config**: `inventory_mode="alecaframe"`, `ledger_enabled=True`, `alecaframe_max_age_days=10`.
+- **MainWindow**: `_aleca_banner` над стеком страниц (`_build_aleca_banner`: текст + «Перейти на
+  LedgerX» + «Позже»), `_sync_aleca_banner()` из `_refresh_status`, `_on_aleca_banner_switch`
+  (`set_inventory_mode("ledgerx")`), `_on_aleca_banner_dismiss` (до перезапуска).
+- **SettingsPage**: 5-я вкладка `ledger` «Инвентарь и учёт» (`_build_ledger_panel`): `_inv_mode_box`
+  (AlecaFrame / LedgerX), `_ledger_cb`, `_aleca_status_label`, `_ledger_status_label`,
+  `_ledger_events_label` (журнал: время · ±дельта · basename · причина), описание из 3 абзацев
+  («что такое LedgerX и зачем», «автоопределение»); `_refresh_ledger_status` в `sync_from_config`.
+- **Тесты**: +6 → 690 passed, 1 skipped; чистый клон — 680 passed, 11 skipped.
+  `tests/core/test_ledger.py` (3), `test_settings_ledger_tab_and_switch`,
+  `test_settings_ledger_status_labels`, `test_aleca_dead_banner_offers_ledgerx`;
+  FakeController: `inventory_mode/set_inventory_mode/set_ledger_enabled/ledger_status/
+  inventory_health` (+ override). Обновлён список вкладок (5).
+- **Smoke на реальном приложении**: LedgerX засеян из БД (1913 позиций, 1042 стека, платина 45);
+  переключение alecaframe↔ledgerx сохраняет снимок; `_ledger_record_reward` (+1
+  GyrePrimeSystemsBlueprint) → events=1, в ledgerx-режиме сразу в snapshot; затем ledger
+  пересобран из сохранённого снимка.
+- **Скриншоты**: ui_settings_ledger.png, ui_aleca_banner.png.

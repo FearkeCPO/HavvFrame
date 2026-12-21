@@ -7,6 +7,7 @@ from typing import Any, Optional
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -217,6 +218,7 @@ class SettingsPage(QWidget):
         ("main", "Основные"),
         ("overlay", "Оверлей"),
         ("notify", "Оповещения"),
+        ("ledger", "Инвентарь и учёт"),
         ("system", "Система"),
     ]
 
@@ -292,6 +294,8 @@ class SettingsPage(QWidget):
             self._build_overlay_panel(pl)
         elif key == "notify":
             self._build_notify_panel(pl)
+        elif key == "ledger":
+            self._build_ledger_panel(pl)
         else:
             self._build_system_panel(pl)
 
@@ -694,6 +698,221 @@ class SettingsPage(QWidget):
                 pass
         self.refresh_system_status()
 
+    # ---- Инвентарь и учёт (0.6.0 LedgerX) --------------------------------------
+    def _build_ledger_panel(self, pl: QVBoxLayout) -> None:
+        c = _card()
+        l = QVBoxLayout(c)
+        l.setContentsMargins(16, 12, 16, 12)
+        l.setSpacing(8)
+        l.addWidget(_section_title("ИНВЕНТАРЬ И УЧЁТ"))
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        cap = QLabel("Источник инвентаря:")
+        cap.setObjectName("field")
+        row.addWidget(cap)
+        self._inv_mode_box = QComboBox()
+        self._inv_mode_box.addItem("AlecaFrame — как раньше", "alecaframe")
+        self._inv_mode_box.addItem("LedgerX — собственный учёт", "ledgerx")
+        self._inv_mode_box.setToolTip(
+            "Кто отвечает за инвентарь: AlecaFrame (её кэш) или LedgerX (наш учёт)."
+        )
+        self._inv_mode_box.currentIndexChanged.connect(self._on_inv_mode_changed)
+        row.addWidget(self._inv_mode_box)
+        row.addStretch(1)
+        l.addLayout(row)
+
+        self._ledger_cb = QCheckBox("Вести учёт LedgerX в фоне (рекомендуется)")
+        self._ledger_cb.setChecked(True)
+        self._ledger_cb.setToolTip(
+            "LedgerX собирает данные всегда, даже когда активна AlecaFrame — "
+            "чтобы переключение источника было мгновенным и без устаревших данных."
+        )
+        self._ledger_cb.toggled.connect(self._on_ledger_toggled)
+        l.addWidget(self._ledger_cb)
+
+        self._aleca_status_label = QLabel("")
+        self._aleca_status_label.setWordWrap(True)
+        l.addWidget(self._aleca_status_label)
+        self._ledger_status_label = QLabel("")
+        self._ledger_status_label.setWordWrap(True)
+        l.addWidget(self._ledger_status_label)
+        pl.addWidget(c)
+
+        c2 = _card()
+        l2 = QVBoxLayout(c2)
+        l2.setContentsMargins(16, 12, 16, 12)
+        l2.setSpacing(6)
+        l2.addWidget(_section_title("ЧТО ТАКОЕ LEDGERX И ЗАЧЕМ ОН НУЖЕН"))
+        for text in (
+            "LedgerX — собственное ядро учёта HavvFrame. Оно хранит последний известный "
+            "снимок инвентаря (из AlecaFrame или импорта) и ведёт журнал изменений: награды "
+            "за релики из EE.log, сверку снимков. Пока AlecaFrame активна, LedgerX всё равно "
+            "собирает данные в фоне — поэтому переключение источника мгновенное и ничего "
+            "не устаревает.",
+            "Зачем: если AlecaFrame сломается, отвалится, её удалят или она сменит формат — "
+            "переключаешься на LedgerX и продолжаешь работать. Учёт идёт по последнему снимку "
+            "+ событиям; часть операций (крафт, трейды, покупки) пока не учитывается — данные "
+            "могут быть неполными.",
+            "Автоопределение: если AlecaFrame не отвечает (файл не обновлялся 10 дн., ошибка "
+            "чтения или файл не найден) — вверху окна появится баннер с кнопкой «Перейти на "
+            "LedgerX». Выключить фоновый сбор можно чекбоксом выше — тогда LedgerX не пишет "
+            "новые данные.",
+        ):
+            lab = QLabel(text)
+            lab.setWordWrap(True)
+            lab.setObjectName("hint")
+            l2.addWidget(lab)
+        pl.addWidget(c2)
+
+        c3 = _card()
+        l3 = QVBoxLayout(c3)
+        l3.setContentsMargins(16, 12, 16, 12)
+        l3.setSpacing(6)
+        l3.addWidget(_section_title("ЖУРНАЛ LEDGERX"))
+        self._ledger_events_label = QLabel("—")
+        self._ledger_events_label.setWordWrap(True)
+        self._ledger_events_label.setObjectName("hint")
+        l3.addWidget(self._ledger_events_label)
+        pl.addWidget(c3)
+        pl.addStretch(1)
+        self._refresh_ledger_status()
+
+    @staticmethod
+    def _fmt_age(seconds: Any) -> str:
+        try:
+            s = float(seconds)
+        except (TypeError, ValueError):
+            return "?"
+        if s < 60:
+            return "только что"
+        if s < 3600:
+            return f"{int(s // 60)} мин назад"
+        if s < 86400:
+            return f"{int(s // 3600)} ч назад"
+        return f"{int(s // 86400)} дн назад"
+
+    def _refresh_ledger_status(self) -> None:
+        try:
+            fn = getattr(self._controller, "inventory_health", None)
+            health = dict(fn() or {}) if callable(fn) else {}
+        except Exception:  # noqa: BLE001
+            health = {}
+        mode = str(health.get("mode") or "alecaframe")
+        try:
+            idx = self._inv_mode_box.findData(mode)
+            if idx >= 0 and idx != self._inv_mode_box.currentIndex():
+                self._inv_mode_box.blockSignals(True)
+                self._inv_mode_box.setCurrentIndex(idx)
+                self._inv_mode_box.blockSignals(False)
+        except Exception:  # noqa: BLE001
+            pass
+        cfg = controller_cfg(self._controller)
+        self._set_cb(self._ledger_cb, bool(getattr(cfg, "ledger_enabled", True)))
+
+        aleca = health.get("alecaframe") or {}
+        st = str(aleca.get("state") or "")
+        age = aleca.get("age_s")
+        if st == "ok":
+            self._aleca_status_label.setText(
+                f"AlecaFrame: свежая (обновлена {self._fmt_age(age)})"
+            )
+            self._aleca_status_label.setStyleSheet(f"color: {theme.GREEN}; font-weight: 600;")
+        elif st == "missing":
+            self._aleca_status_label.setText("AlecaFrame: не найдена (файл кэша отсутствует)")
+            self._aleca_status_label.setStyleSheet(f"color: {theme.RED}; font-weight: 600;")
+        elif st == "error":
+            self._aleca_status_label.setText("AlecaFrame: ошибка чтения кэша (возможно, сменился формат)")
+            self._aleca_status_label.setStyleSheet(f"color: {theme.RED}; font-weight: 600;")
+        elif st == "stale":
+            self._aleca_status_label.setText(
+                f"AlecaFrame: не отвечает — данные старше {self._fmt_age(age)}"
+            )
+            self._aleca_status_label.setStyleSheet(f"color: {theme.RED}; font-weight: 600;")
+        else:
+            self._aleca_status_label.setText("AlecaFrame: состояние неизвестно")
+            self._aleca_status_label.setStyleSheet(f"color: {theme.TEXT_DIM};")
+
+        ledger = health.get("ledger") or {}
+        items = int(ledger.get("items") or 0)
+        events = int(ledger.get("events") or 0)
+        snap_ts = ledger.get("last_snapshot_ts")
+        enabled = bool(getattr(cfg, "ledger_enabled", True))
+        if not enabled:
+            self._ledger_status_label.setText("LedgerX: фоновый сбор выключен")
+            self._ledger_status_label.setStyleSheet(f"color: {theme.TEXT_DIM}; font-weight: 600;")
+        elif items:
+            snap_txt = f" · снимок {self._fmt_ts(snap_ts)}" if snap_ts else ""
+            active = " (активен)" if mode == "ledgerx" else ""
+            self._ledger_status_label.setText(
+                f"LedgerX: {items} позиций · событий {events}{snap_txt}{active}"
+            )
+            self._ledger_status_label.setStyleSheet(
+                f"color: {theme.GREEN if mode == 'ledgerx' else theme.TEXT}; font-weight: 600;"
+            )
+        else:
+            self._ledger_status_label.setText(
+                "LedgerX: данных пока нет — появятся после первого снимка AlecaFrame или импорта"
+            )
+            self._ledger_status_label.setStyleSheet(f"color: {theme.TEXT_DIM}; font-weight: 600;")
+
+        # журнал
+        try:
+            lst = getattr(self._controller, "ledger_status", None)
+            st_data = dict(lst() or {}) if callable(lst) else {}
+            recent = list(st_data.get("recent") or [])
+        except Exception:  # noqa: BLE001
+            recent = []
+        if not recent:
+            self._ledger_events_label.setText("— пока пусто")
+        else:
+            lines = []
+            reasons = {"reward": "награда релика", "snapshot": "сверка снимка", "manual": "вручную"}
+            for e in recent[:5]:
+                try:
+                    ts = float(e.get("ts") or 0)
+                    clock = time.strftime("%H:%M", time.localtime(ts)) if ts else "--:--"
+                    d = int(e.get("delta") or 0)
+                    sign = "+" if d > 0 else "−"
+                    ref = str(e.get("ref") or "")
+                    name = ref.rsplit("/", 1)[-1] or ref
+                    why = reasons.get(str(e.get("reason") or ""), str(e.get("reason") or ""))
+                    lines.append(f"{clock} · {sign}{abs(d)} {name} · {why}")
+                except Exception:  # noqa: BLE001
+                    continue
+            self._ledger_events_label.setText("\n".join(lines) or "—")
+
+    @staticmethod
+    def _fmt_ts(ts: Any) -> str:
+        try:
+            return time.strftime("%d.%m %H:%M", time.localtime(float(ts)))
+        except (TypeError, ValueError):
+            return "?"
+
+    def _on_inv_mode_changed(self, index: int) -> None:
+        try:
+            mode = self._inv_mode_box.itemData(index)
+        except Exception:  # noqa: BLE001
+            mode = None
+        if not mode:
+            return
+        fn = getattr(self._controller, "set_inventory_mode", None)
+        if callable(fn):
+            try:
+                fn(str(mode))
+            except Exception:  # noqa: BLE001
+                pass
+        self._refresh_ledger_status()
+
+    def _on_ledger_toggled(self, checked: bool) -> None:
+        fn = getattr(self._controller, "set_ledger_enabled", None)
+        if callable(fn):
+            try:
+                fn(bool(checked))
+            except Exception:  # noqa: BLE001
+                pass
+        self._refresh_ledger_status()
+
     # ---- OCR / Tesseract status ------------------------------------------------
     def refresh_system_status(self) -> None:
         st: dict[str, Any] = {}
@@ -918,6 +1137,8 @@ class SettingsPage(QWidget):
             # 0.5.0: mirrors in «Основные» + OCR/Tesseract state
             self._refresh_toggles_from_config()
             self.refresh_system_status()
+            # 0.6.0: LedgerX status + journal
+            self._refresh_ledger_status()
         except Exception:
             pass
 

@@ -3,6 +3,55 @@
 Все заметные изменения HavvFrame. Формат — по мотивам [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [0.6.0] — 2026-12-21
+
+**LedgerX** — собственное ядро учёта инвентаря; раздел настроек **«Инвентарь и учёт»**:
+переключение источника AlecaFrame ↔ LedgerX, описание и статусы, автоопределение «мёртвой»
+AlecaFrame → баннер «Перейти на LedgerX».
+
+### Added
+
+- **LedgerX** (`havvframe.inventory.ledger.InventoryLedger`) — книга учёта в тех же таблицах БД
+  (`ledger_state`, `ledger_events`, `ledger_meta`): последний известный снимок инвентаря (стаки,
+  снаряжение, апгрейды, мастерство, кузница + кредиты/платина/MR) и журнал изменений.
+  `apply_snapshot(snapshot, source)` заменяет состояние; разница с прошлым состоянием пишется в
+  журнал событиями `snapshot` (первый снимок просто закладывает базу — без спама);
+  `add_event(section, ref, delta, reason, source, dedupe=…)` — дельта с идемпотентностью;
+  `to_snapshot()` собирает `InventorySnapshot` обратно; `stats()`, `events()`, `clear()`.
+- **Сбор в фоне** (shadow ledger): при каждом применённом снимке (AlecaFrame/импорт) +
+  `local_reward` из EE.log (+1 награда релика; путь нормализуется и матчится по каталогу).
+  Работает всегда, пока включён `ledger_enabled` — даже если активна AlecaFrame: переключение
+  источника не «устаревает». При первом запуске после обновления LedgerX засевается из уже
+  сохранённого снимка в БД (`source="seed"`).
+- **Переключение источника**: config `inventory_mode` (`alecaframe` по умолчанию | `ledgerx`);
+  `set_inventory_mode()` / `set_ledger_enabled()`; в режиме `ledgerx` показывается снимок из
+  LedgerX (`InventoryService.replace_snapshot`), награды из EE.log сразу попадают в инвентарь
+  (`_apply_inventory_view`). Назад — снимок из БД.
+- **Настройки → «Инвентарь и учёт»** — новая вкладка (5 разделов: Основные, Оверлей, Оповещения,
+  Инвентарь и учёт, Система): комбобокс источника (`AlecaFrame — как раньше` / `LedgerX — собственный
+  учёт`), чекбокс «Вести учёт LedgerX в фоне», статусы (AlecaFrame: свежая/не отвечает/не найдена/
+  ошибка чтения; LedgerX: N позиций · событий · снимок), «Журнал LedgerX» (последние события) и
+  описание «Что такое LedgerX и зачем он нужен» (на случай, если AlecaFrame сломается/исчезнет).
+- **Автоопределение «мёртвой» AlecaFrame**: `inventory_health()` — `ok` / `missing` (файла нет) /
+  `error` (ошибка чтения за последние 10 мин) / `stale` (файл старше `alecaframe_max_age_days`,
+  по умолчанию 10 дн.); `fallback=True`, когда режим `alecaframe`, AlecaFrame не `ok`, а в LedgerX
+  есть данные. Проверка в `_on_tick` (не чаще 5 с) + `notice` при переходе.
+- **Баннер** в главном окне (`_aleca_banner`): «AlecaFrame не отвечает (…). LedgerX знает N позиций —
+  перейти на собственный учёт инвентаря?» + кнопки **«Перейти на LedgerX»** (вызывает
+  `set_inventory_mode("ledgerx")`) и «Позже» (скрыть до перезапуска). `_sync_aleca_banner()` из
+  `_refresh_status()`.
+- Config: `inventory_mode`, `ledger_enabled`, `alecaframe_max_age_days`.
+- Тесты: +6 → **690 passed, 1 skipped**; чистый клон — 680 passed, 11 skipped.
+  (`tests/core/test_ledger.py` — снимок→награда→сверка, dedupe/clamp, clear/limit;
+  `test_settings_ledger_tab_and_switch`, `test_settings_ledger_status_labels`,
+  `test_aleca_dead_banner_offers_ledgerx`.)
+- Скриншоты: `ui_settings_ledger.png` (вкладка «Инвентарь и учёт»), `ui_aleca_banner.png` (баннер).
+
+### Note
+- Журнал LedgerX пока учитывает награды из EE.log и сверку снимков; крафт/продажи/трейды —
+  следующие этапы (см. docs/dev/inventory_ledger_design.md).
+- Вкладок в настройках теперь пять; прежние разделы и их настройки не менялись.
+
 ## [0.5.0] — 2026-12-21
 
 Настройки: четыре раздела (Основные / Оверлей / Оповещения / Система), автозапуск Windows,
@@ -1330,3 +1379,4 @@ Tesseract 5 с русской моделью (`rus`), включается ав�
 [0.4.10]: #0410--2026-12-21
 [0.4.11]: #0411--2026-12-21
 [0.5.0]: #050--2026-12-21
+[0.6.0]: #060--2026-12-21

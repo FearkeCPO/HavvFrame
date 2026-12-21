@@ -32,6 +32,7 @@ from .game.ee_log import EELogEvent, EELogWatcher
 from .game.debug_output import DebugOutputWatcher, event_timestamp
 from .game.state_machine import OPEN, READY, RewardStateMachine
 from .inventory.alecaframe import AlecaFrameWatcher, read_alecaframe
+from .inventory.ledger import InventoryLedger
 from .inventory.service import InventoryService
 from .market.account import MarketAccount
 from .market.client import MarketClient
@@ -165,6 +166,27 @@ class HavvFrameApp(QObject):
         self.matcher = RewardMatcher(self.catalog)
         self.inventory = InventoryService(self.db, self.catalog)
         self.snapshot: InventorySnapshot = self.inventory.load_snapshot()
+        # 0.6.0 LedgerX: собственный учёт инвентаря (shadow ledger) + переключение источника.
+        self.ledger = InventoryLedger(self.db)
+        self._aleca_last_error_ts = 0.0
+        self._health_key: tuple[Any, ...] = ()
+        self._last_health_check = 0.0
+        try:
+            # 0.6.0: первый запуск после обновления — заложить базу LedgerX из уже
+            # сохранённого снимка инвентаря (из БД), чтобы LedgerX сразу был не пуст.
+            if not self.ledger.stats().get("has_state") and not self.snapshot.is_empty():
+                self.ledger.apply_snapshot(self.snapshot, source="seed")
+                log.info("LedgerX seeded from stored inventory snapshot")
+        except Exception:  # noqa: BLE001
+            log.debug("ledger seed failed", exc_info=True)
+        try:
+            if self.inventory_mode() == "ledgerx":
+                view = self.ledger.to_snapshot()
+                if not view.is_empty():
+                    self.inventory.replace_snapshot(view)
+                    self.snapshot = view
+        except Exception:  # noqa: BLE001
+            log.debug("ledger view at startup failed", exc_info=True)
         self.market = MarketClient(
             self.db,
             self.catalog,
@@ -548,6 +570,12 @@ class HavvFrameApp(QObject):
                 return
             self._watchdog_ready = False
         self.state_machine.handle_event(ev)
+        if ev.kind == "local_reward":
+            # 0.6.0 LedgerX: награда релика (EE.log) -> +1 в книгу учёта.
+            try:
+                self._ledger_record_reward(ev.uid)
+            except Exception:  # noqa: BLE001
+                log.debug("ledger reward hook failed", exc_info=True)
         if ev.kind == "open":
             # 0.3.13: only a real `open` (Relic rewards initialized / PostMigration)
             # arms the 2 s watchdog.  `open_rmi` is a pre-announcement that can lead
@@ -918,6 +946,190 @@ class HavvFrameApp(QObject):
             self.state_machine.tick()
         except Exception:  # noqa: BLE001
             log.exception("state machine tick failed")
+        try:
+            self._check_inventory_health()
+        except Exception:  # noqa: BLE001
+            log.debug("inventory health check failed", exc_info=True)
+
+    # ------------------------------------------------------------------ 0.6.0 LedgerX
+    def inventory_mode(self) -> str:
+        value = str(getattr(self.config, "inventory_mode", "alecaframe") or "alecaframe").lower()
+        return value if value in ("alecaframe", "ledgerx") else "alecaframe"
+
+    def _apply_inventory_view(self) -> None:
+        """0.6.0: показать инвентарь из выбранного источника (LedgerX / AlecaFrame)."""
+        if self.inventory_mode() == "ledgerx":
+            try:
+                view = self.ledger.to_snapshot()
+            except Exception:  # noqa: BLE001
+                view = None
+            if view is not None:
+                self.inventory.replace_snapshot(view)
+                self.snapshot = view
+        else:
+            try:
+                self.snapshot = self.inventory.load_snapshot(refresh=True)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self._refresh_cards_marks()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.inventory_changed.emit(self.snapshot)
+        except Exception:  # noqa: BLE001
+            pass
+        self.status_changed.emit()
+
+    def set_inventory_mode(self, mode: str) -> None:
+        value = str(mode or "").lower()
+        if value not in ("alecaframe", "ledgerx") or value == self.inventory_mode():
+            return
+        self.config.inventory_mode = value
+        self._persist_config()
+        self._apply_inventory_view()
+        self.notice.emit(
+            "Источник инвентаря: "
+            + ("LedgerX — собственный учёт" if value == "ledgerx" else "AlecaFrame")
+        )
+
+    def set_ledger_enabled(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if bool(getattr(self.config, "ledger_enabled", True)) == enabled:
+            return
+        self.config.ledger_enabled = enabled
+        self._persist_config()
+        self.notice.emit("LedgerX: сбор " + ("включён" if enabled else "выключен"))
+        self.status_changed.emit()
+
+    def ledger_status(self) -> dict[str, Any]:
+        try:
+            st = dict(self.ledger.stats())
+        except Exception:  # noqa: BLE001
+            st = {}
+        st["enabled"] = bool(getattr(self.config, "ledger_enabled", True))
+        st["mode"] = self.inventory_mode()
+        try:
+            st["recent"] = self.ledger.events(limit=5)
+        except Exception:  # noqa: BLE001
+            st["recent"] = []
+        return st
+
+    def _aleca_age_s(self) -> Optional[float]:
+        try:
+            p = self._aleca_file
+            if p.is_file():
+                return max(0.0, time.time() - p.stat().st_mtime)
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+    def inventory_health(self) -> dict[str, Any]:
+        """0.6.0: состояние источника инвентаря — для настроек и баннера."""
+        mode = self.inventory_mode()
+        enabled = bool(getattr(self.config, "ledger_enabled", True))
+        age = self._aleca_age_s()
+        now = time.time()
+        err_age: Optional[float] = None
+        try:
+            if self._aleca_last_error_ts:
+                err_age = now - float(self._aleca_last_error_ts)
+        except Exception:  # noqa: BLE001
+            err_age = None
+        max_days = 10
+        try:
+            max_days = max(1, int(getattr(self.config, "alecaframe_max_age_days", 10) or 10))
+        except (TypeError, ValueError):
+            pass
+        if age is None:
+            state, message = "missing", "файл AlecaFrame не найден"
+        elif err_age is not None and err_age < 600:
+            state, message = "error", "ошибка чтения кэша AlecaFrame"
+        elif age > max_days * 86400:
+            state, message = "stale", f"данные AlecaFrame старше {int(age // 86400)} дн."
+        else:
+            state, message = "ok", "AlecaFrame свежая"
+        try:
+            lst = self.ledger.stats()
+        except Exception:  # noqa: BLE001
+            lst = {}
+        ledger_items = int(lst.get("items") or 0)
+        fallback = bool(mode == "alecaframe" and state != "ok" and ledger_items > 0)
+        return {
+            "mode": mode,
+            "collection": enabled,
+            "alecaframe": {"state": state, "message": message, "age_s": age, "exists": age is not None},
+            "ledger": {
+                "items": ledger_items,
+                "events": int(lst.get("events") or 0),
+                "last_snapshot_ts": lst.get("last_snapshot_ts"),
+                "last_event_ts": lst.get("last_event_ts"),
+                "has_state": bool(lst.get("has_state")),
+            },
+            "fallback": fallback,
+        }
+
+    def _ledger_record_reward(self, path: str) -> None:
+        """0.6.0: награда релика из EE.log → +1 в книгу учёта (LedgerX)."""
+        if not bool(getattr(self.config, "ledger_enabled", True)):
+            return
+        try:
+            from .core.catalog import normalize_game_ref
+
+            ref = normalize_game_ref(path)
+        except Exception:  # noqa: BLE001
+            ref = str(path or "").strip()
+        if not ref:
+            return
+        try:
+            state = self.ledger.state()
+            known = ref in state.get("stack", {}) or ref in state.get("upgrade", {})
+        except Exception:  # noqa: BLE001
+            known = False
+        if not known:
+            try:
+                item = self.catalog.find_item_by_game_ref(ref)
+                if item and item.get("game_ref"):
+                    norm = normalize_game_ref(item.get("game_ref"))
+                    if norm:
+                        ref = norm
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            changed = self.ledger.add_event(
+                "stack", ref, 1, reason="reward", source="ee_log", detail=str(path)[:200]
+            )
+        except Exception:  # noqa: BLE001
+            log.warning("ledger reward event failed")
+            return
+        if changed and self.inventory_mode() == "ledgerx":
+            self._apply_inventory_view()
+
+    def _check_inventory_health(self) -> None:
+        """0.6.0: следим за «живостью» AlecaFrame; при отказе — оповещение + баннер."""
+        now = time.monotonic()
+        if now - self._last_health_check < 5.0:
+            return
+        self._last_health_check = now
+        try:
+            h = self.inventory_health()
+        except Exception:  # noqa: BLE001
+            return
+        key = (
+            h.get("mode"),
+            (h.get("alecaframe") or {}).get("state"),
+            bool(h.get("fallback")),
+            bool(h.get("collection")),
+        )
+        if key == self._health_key:
+            return
+        self._health_key = key
+        st = (h.get("alecaframe") or {}).get("state")
+        if h.get("fallback") and st in ("stale", "error", "missing"):
+            self.notice.emit(
+                "AlecaFrame не отвечает — открой «Настройки → Инвентарь и учёт», чтобы перейти на LedgerX"
+            )
+        self.status_changed.emit()
 
     def _enrich_card(self, card: RewardCard) -> None:
         if card.item_id:
@@ -1155,6 +1367,7 @@ class HavvFrameApp(QObject):
     def _handle_aleca_error(self, exc: object) -> None:
         if self._shutdown:
             return
+        self._aleca_last_error_ts = time.time()
         log.info("AlecaFrame cache not updated (%s)", type(exc).__name__)
         self.status_changed.emit()
 
@@ -1167,6 +1380,15 @@ class HavvFrameApp(QObject):
             log.warning("inventory payload rejected (%s): %s", type(exc).__name__, exc)
             self.error.emit(f"Инвентарь не обновлён: {exc}")
             return
+        # 0.6.0: LedgerX собирает данные всегда (пока сбор не отключён) — даже если
+        # активна AlecaFrame; так переключение источника ничего не «устаревает».
+        try:
+            if bool(getattr(self.config, "ledger_enabled", True)):
+                self.ledger.apply_snapshot(snapshot, source=source)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("ledger snapshot skipped (%s)", type(exc).__name__)
+        if source == "alecaframe":
+            self._aleca_last_error_ts = 0.0
         self.snapshot = snapshot
         self._refresh_cards_marks()
         self.inventory_changed.emit(snapshot)

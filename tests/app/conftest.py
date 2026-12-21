@@ -177,6 +177,55 @@ class FakeController:
             st["size_mb"] = 120.0
         self.tesseract_done.emit(True)
 
+    # -- 0.6.0 LedgerX ---------------------------------------------------------
+    def inventory_mode(self) -> str:
+        return str(getattr(self.config, "inventory_mode", "alecaframe") or "alecaframe")
+
+    def set_inventory_mode(self, mode: str) -> None:
+        mode = str(mode or "").lower()
+        self.config.inventory_mode = mode
+        self.calls.append(("set_inventory_mode", mode))
+
+    def set_ledger_enabled(self, enabled: bool) -> None:
+        self.config.ledger_enabled = bool(enabled)
+        self.calls.append(("set_ledger_enabled", bool(enabled)))
+
+    def ledger_status(self) -> dict[str, Any]:
+        st = dict(getattr(self, "ledger_state", None) or {})
+        base = {
+            "enabled": bool(getattr(self.config, "ledger_enabled", True)),
+            "mode": self.inventory_mode(),
+            "items": 0,
+            "events": 0,
+            "recent": [],
+        }
+        base.update(st)
+        return base
+
+    def inventory_health(self) -> dict[str, Any]:
+        base = {
+            "mode": self.inventory_mode(),
+            "collection": bool(getattr(self.config, "ledger_enabled", True)),
+            "alecaframe": {
+                "state": "ok",
+                "message": "AlecaFrame свежая",
+                "age_s": 60.0,
+                "exists": True,
+            },
+            "ledger": {
+                "items": 0,
+                "events": 0,
+                "last_snapshot_ts": None,
+                "last_event_ts": None,
+                "has_state": False,
+            },
+            "fallback": False,
+        }
+        override = getattr(self, "inventory_health_override", None)
+        if isinstance(override, dict):
+            base.update(override)
+        return base
+
     def set_game_dir(self, path: str) -> None:
         self.config.game_dir = str(path or "").strip()
         self.calls.append(("set_game_dir", self.config.game_dir))

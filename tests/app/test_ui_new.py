@@ -1616,8 +1616,10 @@ def test_settings_tabs_and_quick_toggles(new_window):
     w = new_window
     page = w._settings_page
     ctrl = w._controller
-    assert [b.text() for b in page._tab_buttons.values()] == ["Основные", "Оверлей", "Оповещения", "Система"]
-    assert set(page._tab_buttons) == {"main", "overlay", "notify", "system"}
+    assert [b.text() for b in page._tab_buttons.values()] == [
+        "Основные", "Оверлей", "Оповещения", "Инвентарь и учёт", "Система"
+    ]
+    assert set(page._tab_buttons) == {"main", "overlay", "notify", "ledger", "system"}
     assert page._tab == "main" and page._panels["main"].isHidden() is False
     assert page._panels["overlay"].isHidden() is True
     page.set_tab("overlay")
@@ -1718,3 +1720,103 @@ def test_settings_tesseract_block_states(new_window):
 
     QTest.qWait(600)
     assert "Установлена версия" in page._updates_label.text()
+
+
+# --------------------------------------------------------------------------- 0.6.0: LedgerX core
+def test_settings_ledger_tab_and_switch(new_window):
+    from PySide6.QtWidgets import QLabel
+
+    w = new_window
+    page = w._settings_page
+    ctrl = w._controller
+    assert page._tab_buttons["ledger"].text() == "Инвентарь и учёт"
+    page.set_tab("ledger")
+    assert page._panels["ledger"].isHidden() is False
+    assert page._inv_mode_box.count() == 2
+    assert page._inv_mode_box.itemData(0) == "alecaframe"
+    assert page._inv_mode_box.itemData(1) == "ledgerx"
+    assert page._inv_mode_box.currentData() == "alecaframe"
+    # switch to LedgerX
+    page._inv_mode_box.setCurrentIndex(page._inv_mode_box.findData("ledgerx"))
+    assert ("set_inventory_mode", "ledgerx") in ctrl.calls
+    assert ctrl.config.inventory_mode == "ledgerx"
+    # switch back
+    page._inv_mode_box.setCurrentIndex(page._inv_mode_box.findData("alecaframe"))
+    assert ("set_inventory_mode", "alecaframe") in ctrl.calls
+    # background collection toggle
+    page._ledger_cb.setChecked(False)
+    assert ("set_ledger_enabled", False) in ctrl.calls
+    page._ledger_cb.setChecked(True)
+    assert ("set_ledger_enabled", True) in ctrl.calls
+    # description mentions why it exists
+    texts = " ".join(lab.text() for lab in page._panels["ledger"].findChildren(QLabel))
+    assert "LedgerX" in texts and "AlecaFrame" in texts
+    assert "сломается" in texts or "не отвечает" in texts
+
+
+def test_settings_ledger_status_labels(new_window):
+    w = new_window
+    page = w._settings_page
+    ctrl = w._controller
+    page.set_tab("ledger")
+    # stale AlecaFrame + ledger with data → red status + ledger line + journal
+    ctrl.inventory_health_override = {
+        "alecaframe": {"state": "stale", "message": "данные AlecaFrame старше 12 дн.",
+                       "age_s": 12 * 86400, "exists": True},
+        "ledger": {"items": 1042, "events": 3, "last_snapshot_ts": 1_700_000_000,
+                   "last_event_ts": 1_700_000_100, "has_state": True},
+        "fallback": True,
+    }
+    ctrl.ledger_state = {
+        "items": 1042, "events": 3,
+        "recent": [{"ts": 1_700_000_100, "delta": 1, "ref": "/Lotus/Types/Recipe/Foo",
+                    "reason": "reward"}],
+    }
+    page._refresh_ledger_status()
+    assert "не отвечает" in page._aleca_status_label.text()
+    assert "1042" in page._ledger_status_label.text()
+    assert "награда релика" in page._ledger_events_label.text()
+    # missing AlecaFrame
+    ctrl.inventory_health_override = {
+        "alecaframe": {"state": "missing", "message": "файл AlecaFrame не найден",
+                       "age_s": None, "exists": False},
+        "fallback": False,
+    }
+    page._refresh_ledger_status()
+    assert "не найдена" in page._aleca_status_label.text()
+    # ok state
+    ctrl.inventory_health_override = None
+    page._refresh_ledger_status()
+    assert page._aleca_status_label.text().startswith("AlecaFrame: свежая")
+
+
+def test_aleca_dead_banner_offers_ledgerx(new_window):
+    w = new_window
+    ctrl = w._controller
+    ctrl.inventory_health_override = {
+        "alecaframe": {"state": "stale", "message": "данные AlecaFrame старше 12 дн.",
+                       "age_s": 12 * 86400, "exists": True},
+        "ledger": {"items": 42, "events": 2, "last_snapshot_ts": 1, "last_event_ts": 2,
+                   "has_state": True},
+        "fallback": True,
+    }
+    w._refresh_status()
+    assert w._aleca_banner.isHidden() is False
+    txt = w._aleca_banner_label.text()
+    assert "AlecaFrame не отвечает" in txt and "LedgerX" in txt and "42" in txt
+    # «Позже» hides it for this session
+    w._btn_aleca_banner_later.click()
+    assert w._aleca_banner.isHidden() is True
+    # a fresh window: «Перейти на LedgerX» switches the source
+    w._aleca_banner_dismissed = False
+    w._refresh_status()
+    assert w._aleca_banner.isHidden() is False
+    w._btn_aleca_banner_switch.click()
+    assert ("set_inventory_mode", "ledgerx") in ctrl.calls
+    assert ctrl.config.inventory_mode == "ledgerx"
+    assert w._aleca_banner.isHidden() is True
+    # no banner when everything is fine
+    ctrl.inventory_health_override = None
+    w._aleca_banner_dismissed = False
+    w._refresh_status()
+    assert w._aleca_banner.isHidden() is True

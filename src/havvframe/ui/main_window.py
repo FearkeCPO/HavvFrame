@@ -49,6 +49,8 @@ class MainWindow(QWidget):
         self._tray_notified = False
         self._notice_until = 0.0
         self._notice_is_error = False
+        # 0.6.0: баннер «AlecaFrame не отвечает → перейти на LedgerX»
+        self._aleca_banner_dismissed = False
         self._admin_window: Optional[Any] = None
         self._profile_popup: Optional[ProfilePopup] = None
         self._selfcheck_dialog: Optional[Any] = None
@@ -69,7 +71,14 @@ class MainWindow(QWidget):
 
         self._stack = QStackedWidget()
         self._stack.setObjectName("root")
-        root.addWidget(self._stack, 1)
+        content = QVBoxLayout()
+        content.setContentsMargins(0, 0, 0, 0)
+        content.setSpacing(0)
+        self._aleca_banner = self._build_aleca_banner()
+        self._aleca_banner.setVisible(False)
+        content.addWidget(self._aleca_banner)
+        content.addWidget(self._stack, 1)
+        root.addLayout(content, 1)
 
         self._inventory_page = InventoryPage(controller)
         self._relics_page = RelicsPage(controller)
@@ -396,9 +405,77 @@ class MainWindow(QWidget):
     def _schedule_refresh(self) -> None:
         QTimer.singleShot(0, self._refresh_status)
 
+    # ------------------------------------------------------------------ 0.6.0 LedgerX banner
+    def _build_aleca_banner(self) -> Any:
+        from PySide6.QtWidgets import QFrame
+
+        b = QFrame()
+        b.setObjectName("alecaBanner")
+        b.setStyleSheet(
+            f"QFrame#alecaBanner {{ background: {theme.BG_ACTIVE}; border: none;"
+            f" border-bottom: 1px solid {theme.BORDER}; }}"
+        )
+        lay = QHBoxLayout(b)
+        lay.setContentsMargins(28, 8, 28, 8)
+        lay.setSpacing(10)
+        self._aleca_banner_label = QLabel("")
+        self._aleca_banner_label.setWordWrap(True)
+        self._aleca_banner_label.setStyleSheet(f"color: {theme.TEXT}; font-size: 12px;")
+        lay.addWidget(self._aleca_banner_label, 1)
+        self._btn_aleca_banner_switch = QPushButton("Перейти на LedgerX")
+        self._btn_aleca_banner_switch.setObjectName("primary")
+        self._btn_aleca_banner_switch.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_aleca_banner_switch.clicked.connect(self._on_aleca_banner_switch)
+        lay.addWidget(self._btn_aleca_banner_switch)
+        self._btn_aleca_banner_later = QPushButton("Позже")
+        self._btn_aleca_banner_later.setObjectName("ghost")
+        self._btn_aleca_banner_later.clicked.connect(self._on_aleca_banner_dismiss)
+        lay.addWidget(self._btn_aleca_banner_later)
+        return b
+
+    def _on_aleca_banner_switch(self) -> None:
+        fn = getattr(self._controller, "set_inventory_mode", None)
+        if callable(fn):
+            try:
+                fn("ledgerx")
+            except Exception:  # noqa: BLE001
+                pass
+        self._aleca_banner_dismissed = True
+        self._aleca_banner.setVisible(False)
+        try:
+            self._schedule_refresh()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_aleca_banner_dismiss(self) -> None:
+        self._aleca_banner_dismissed = True
+        self._aleca_banner.setVisible(False)
+
+    def _sync_aleca_banner(self) -> None:
+        """0.6.0: если AlecaFrame «мертва», предложить перейти на LedgerX."""
+        try:
+            fn = getattr(self._controller, "inventory_health", None)
+            health = dict(fn() or {}) if callable(fn) else {}
+        except Exception:  # noqa: BLE001
+            health = {}
+        fb = bool(health.get("fallback"))
+        if not fb or self._aleca_banner_dismissed:
+            self._aleca_banner.setVisible(False)
+            return
+        msg = str((health.get("alecaframe") or {}).get("message") or "AlecaFrame не отвечает")
+        items = int((health.get("ledger") or {}).get("items") or 0)
+        self._aleca_banner_label.setText(
+            f"AlecaFrame не отвечает ({msg}). LedgerX знает {items} позиций — перейти на собственный учёт инвентаря?"
+        )
+        self._aleca_banner.setVisible(True)
+
     def _refresh_status(self) -> None:
         if time.monotonic() > self._notice_until and self._notice_label.text():
             self._notice_label.setText("")
+        try:
+            self._sync_aleca_banner()
+        except Exception:  # noqa: BLE001
+            pass
         try:
             st = self._controller.status()
         except Exception:

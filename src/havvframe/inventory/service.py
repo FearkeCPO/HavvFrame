@@ -231,6 +231,18 @@ class InventoryService:
             self._aggregate = None
             return snapshot
 
+    def replace_snapshot(self, snapshot: InventorySnapshot) -> None:
+        """0.6.0: подменить снимок в памяти (режим LedgerX), таблицы БД не трогаем."""
+        with self._lock:
+            self._snapshot = snapshot
+            self._aggregate = None
+
+    def replace_snapshot(self, snapshot: InventorySnapshot) -> None:
+        """0.6.0: подменить снимок в памяти (режим LedgerX), таблицы БД не трогаем."""
+        with self._lock:
+            self._snapshot = snapshot
+            self._aggregate = None
+
     def _read_snapshot(self) -> InventorySnapshot:
         meta: dict[str, str] = {}
         for row in self.db.query("SELECT key, value FROM inventory_meta"):
