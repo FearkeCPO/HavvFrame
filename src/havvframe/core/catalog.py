@@ -442,6 +442,22 @@ class Catalog:
                 return self.all_rewards()
             return [dict(p, tags=list(p["tags"])) for p in pool]
 
+    def relics_for_reward(self, game_ref: Any) -> list[str]:
+        """0.7.0: uid реликвий, в дроп-таблице которых есть эта награда."""
+        norm = normalize_game_ref(game_ref)
+        if not norm:
+            return []
+        rows = self._query(
+            "SELECT DISTINCT relic_uid FROM relic_rewards WHERE game_ref = ?", (norm,)
+        )
+        if not rows:
+            base = game_ref_basename(norm)
+            rows = self._query(
+                "SELECT DISTINCT relic_uid FROM relic_rewards WHERE game_ref LIKE ?",
+                (f"%/{base}",),
+            )
+        return [str(r["relic_uid"]) for r in rows if r.get("relic_uid")]
+
     def relic_uids_for_item(self, item: Mapping[str, Any]) -> list[str]:
         """Relic uids belonging to a relic *item* (e.g. ``meso_y2_relic`` -> 4 tiers).
 

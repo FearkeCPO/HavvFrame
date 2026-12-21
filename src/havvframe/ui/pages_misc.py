@@ -775,6 +775,58 @@ class SettingsPage(QWidget):
         self._ledger_events_label.setObjectName("hint")
         l3.addWidget(self._ledger_events_label)
         pl.addWidget(c3)
+
+        # 0.7.0: «Сверка» — необъяснённые расхождения со снимком
+        c4 = _card()
+        l4 = QVBoxLayout(c4)
+        l4.setContentsMargins(16, 12, 16, 12)
+        l4.setSpacing(6)
+        self._reconcile_title = _section_title("СВЕРКА")
+        l4.addWidget(self._reconcile_title)
+        l4.addWidget(
+            self._hint(
+                "Места, где наш учёт разошёлся со снимком инвентаря (награды/открытия реликов "
+                "учтены, а реальность другая — например, крафт, продажа или трейд, которые пока "
+                "не отслеживаются). Выбери причину и нажми «Применить» — расхождение уйдёт из "
+                "списка, а причина останется в журнале."
+            )
+        )
+        self._reconcile_box = QVBoxLayout()
+        self._reconcile_box.setSpacing(6)
+        l4.addLayout(self._reconcile_box)
+        pl.addWidget(c4)
+
+        # 0.7.0: ручная правка количества
+        c5 = _card()
+        l5 = QVBoxLayout(c5)
+        l5.setContentsMargins(16, 12, 16, 12)
+        l5.setSpacing(6)
+        l5.addWidget(_section_title("РУЧНАЯ ПРАВКА"))
+        l5.addWidget(
+            self._hint("Найди предмет и задай фактическое количество — LedgerX запишет это как событие «вручную».")
+        )
+        mrow = QHBoxLayout()
+        mrow.setSpacing(6)
+        self._manual_search = QLineEdit()
+        self._manual_search.setObjectName("field")
+        self._manual_search.setPlaceholderText("Поиск предмета: начни вводить название…")
+        self._manual_search.textChanged.connect(self._on_manual_search_changed)
+        mrow.addWidget(self._manual_search, 1)
+        self._manual_qty = QSpinBox()
+        self._manual_qty.setRange(0, 999999)
+        self._manual_qty.setPrefix("Кол-во: ")
+        mrow.addWidget(self._manual_qty)
+        self._btn_manual_apply = QPushButton("Задать количество")
+        self._btn_manual_apply.setObjectName("ghost")
+        self._btn_manual_apply.clicked.connect(self._on_manual_apply)
+        mrow.addWidget(self._btn_manual_apply)
+        l5.addLayout(mrow)
+        self._manual_results = QComboBox()
+        self._manual_results.setVisible(False)
+        self._manual_results.currentIndexChanged.connect(self._on_manual_pick)
+        l5.addWidget(self._manual_results)
+        pl.addWidget(c5)
+
         pl.addStretch(1)
         self._refresh_ledger_status()
 
@@ -867,7 +919,16 @@ class SettingsPage(QWidget):
             self._ledger_events_label.setText("— пока пусто")
         else:
             lines = []
-            reasons = {"reward": "награда релика", "snapshot": "сверка снимка", "manual": "вручную"}
+            reasons = {
+                "reward": "награда релика",
+                "relic_open": "открытие релика",
+                "snapshot": "сверка снимка",
+                "manual": "вручную",
+                "craft": "крафт",
+                "sale": "продажа",
+                "trade": "трейд",
+                "other": "прочее",
+            }
             for e in recent[:5]:
                 try:
                     ts = float(e.get("ts") or 0)
@@ -881,6 +942,147 @@ class SettingsPage(QWidget):
                 except Exception:  # noqa: BLE001
                     continue
             self._ledger_events_label.setText("\n".join(lines) or "—")
+        try:
+            self._refresh_reconcile()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _refresh_reconcile(self) -> None:
+        rows: list[dict[str, Any]] = []
+        fn = getattr(self._controller, "reconcile_list", None)
+        if callable(fn):
+            try:
+                rows = list(fn(limit=8) or [])
+            except Exception:  # noqa: BLE001
+                rows = []
+        sig = tuple((r.get("id"), r.get("delta"), r.get("reason")) for r in rows)
+        if sig == getattr(self, "_reconcile_sig", None):
+            return
+        self._reconcile_sig = sig
+        try:
+            while self._reconcile_box.count():
+                it = self._reconcile_box.takeAt(0)
+                w = it.widget()
+                if w is not None:
+                    w.deleteLater()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._reconcile_title.setText(f"СВЕРКА ({len(rows)})" if rows else "СВЕРКА")
+        except Exception:  # noqa: BLE001
+            pass
+        if not rows:
+            empty = QLabel("— расхождений нет")
+            empty.setObjectName("hint")
+            self._reconcile_box.addWidget(empty)
+            return
+        neg_opts = [("craft", "крафт"), ("sale", "продажа"), ("trade", "трейд"), ("other", "другое")]
+        pos_opts = [("reward", "награда"), ("trade", "трейд/подарок"), ("other", "другое")]
+        for e in rows:
+            try:
+                d = int(e.get("delta") or 0)
+                ts = float(e.get("ts") or 0)
+                clock = time.strftime("%d.%m %H:%M", time.localtime(ts)) if ts else "?"
+                name = str(e.get("name") or e.get("ref") or "")
+                sign = "+" if d > 0 else "−"
+                rw = QWidget()
+                hl = QHBoxLayout(rw)
+                hl.setContentsMargins(0, 0, 0, 0)
+                hl.setSpacing(6)
+                lab = QLabel(f"{sign}{abs(d)} · {name} · {clock}")
+                lab.setStyleSheet(f"color: {theme.TEXT};")
+                hl.addWidget(lab, 1)
+                cb = QComboBox()
+                for code, label in (pos_opts if d > 0 else neg_opts):
+                    cb.addItem(label, code)
+                hl.addWidget(cb)
+                btn = QPushButton("Применить")
+                btn.setObjectName("ghost")
+                btn.clicked.connect(
+                    lambda _=False, eid=e.get("id"), box=cb: self._on_reconcile_apply(eid, box)
+                )
+                hl.addWidget(btn)
+                self._reconcile_box.addWidget(rw)
+            except Exception:  # noqa: BLE001
+                continue
+
+    def _on_reconcile_apply(self, event_id: Any, box: Any) -> None:
+        try:
+            reason = box.currentData()
+        except Exception:  # noqa: BLE001
+            reason = "other"
+        fn = getattr(self._controller, "resolve_reconcile", None)
+        if callable(fn) and event_id is not None:
+            try:
+                fn(int(event_id), str(reason or "other"))
+            except Exception:  # noqa: BLE001
+                pass
+        self._reconcile_sig = None
+        self._refresh_ledger_status()
+
+    def _on_manual_search_changed(self, text: str) -> None:
+        fn = getattr(self._controller, "ledger_search_items", None)
+        results: list[dict[str, Any]] = []
+        if callable(fn) and len(str(text or "").strip()) >= 2:
+            try:
+                results = list(fn(str(text)) or [])
+            except Exception:  # noqa: BLE001
+                results = []
+        try:
+            self._manual_results.blockSignals(True)
+            self._manual_results.clear()
+            for r in results:
+                self._manual_results.addItem(f"{r.get('name')} — сейчас {r.get('qty', 0)}", r.get("ref"))
+            self._manual_results.blockSignals(False)
+            self._manual_results.setVisible(bool(results))
+            if results:
+                self._manual_pick(0)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _manual_pick(self, index: int) -> None:
+        try:
+            self._on_manual_pick_index(index)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_manual_pick_index(self, index: int) -> None:
+        try:
+            ref = self._manual_results.itemData(index)
+            if not ref:
+                return
+            # текущее количество — из текста «— сейчас N»
+            txt = self._manual_results.itemText(index)
+            cur = 0
+            try:
+                cur = int(txt.rsplit("сейчас ", 1)[1])
+            except Exception:  # noqa: BLE001
+                cur = 0
+            self._manual_qty.blockSignals(True)
+            self._manual_qty.setValue(cur)
+            self._manual_qty.blockSignals(False)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_manual_pick(self, index: int) -> None:
+        self._on_manual_pick_index(index)
+
+    def _on_manual_apply(self) -> None:
+        try:
+            ref = self._manual_results.currentData()
+        except Exception:  # noqa: BLE001
+            ref = None
+        if not ref:
+            return
+        fn = getattr(self._controller, "manual_set_qty", None)
+        if callable(fn):
+            try:
+                fn(str(ref), int(self._manual_qty.value()))
+            except Exception:  # noqa: BLE001
+                pass
+        self._manual_search.setText("")
+        self._manual_results.setVisible(False)
+        self._refresh_ledger_status()
 
     @staticmethod
     def _fmt_ts(ts: Any) -> str:

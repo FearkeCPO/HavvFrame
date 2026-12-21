@@ -62,8 +62,18 @@ class InventoryLedger:
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS ledger_events ("
             "id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, section TEXT, ref TEXT, "
-            "delta INTEGER, reason TEXT, source TEXT, detail TEXT, dedupe TEXT)"
+            "delta INTEGER, reason TEXT, source TEXT, detail TEXT, dedupe TEXT, "
+            "resolved INTEGER NOT NULL DEFAULT 0)"
         )
+        # 0.7.0 миграция: колонка resolved (сверка/ручные правки) для уже созданных таблиц.
+        try:
+            cols = [str(r["name"]) for r in self.db.query("PRAGMA table_info(ledger_events)")]
+            if "resolved" not in cols:
+                self.db.execute(
+                    "ALTER TABLE ledger_events ADD COLUMN resolved INTEGER NOT NULL DEFAULT 0"
+                )
+        except Exception:  # noqa: BLE001
+            pass
         self.db.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS ledger_events_dedupe "
             "ON ledger_events(dedupe) WHERE dedupe IS NOT NULL"
@@ -109,6 +119,7 @@ class InventoryLedger:
         source: str,
         detail: str = "",
         dedupe: Optional[str] = None,
+        resolved: int = 1,
     ) -> bool:
         if dedupe:
             try:
@@ -118,9 +129,9 @@ class InventoryLedger:
                 pass
         try:
             self.db.execute(
-                "INSERT INTO ledger_events (ts, section, ref, delta, reason, source, detail, dedupe) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (float(ts), section, ref, int(delta), reason, source, detail, dedupe),
+                "INSERT INTO ledger_events (ts, section, ref, delta, reason, source, detail, dedupe, resolved) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (float(ts), section, ref, int(delta), reason, source, detail, dedupe, int(resolved)),
             )
         except Exception:  # noqa: BLE001 - unique race / old schema
             return False
@@ -161,7 +172,8 @@ class InventoryLedger:
                     else:
                         removed += -d
                     totals[section] = totals.get(section, 0) + abs(d)
-                    self._emit(when, section, ref, d, "snapshot", source, "сверка снимка")
+                    # 0.7.0: расхождение со снимком — «необъяснённое», попадает в «Сверку».
+                    self._emit(when, section, ref, d, "snapshot", source, "сверка снимка", resolved=0)
         with self.db.transaction():
             self.db.execute("DELETE FROM ledger_state")
             rows = []
@@ -204,6 +216,7 @@ class InventoryLedger:
         detail: str = "",
         dedupe: Optional[str] = None,
         ts: Optional[float] = None,
+        resolved: int = 1,
     ) -> bool:
         """Применить дельту к состоянию (``+1`` награда и т.п.). True — если применили."""
         if not ref or not delta:
@@ -229,7 +242,7 @@ class InventoryLedger:
                     "VALUES (?, ?, ?, ?)",
                     (section, ref, new_qty, when),
                 )
-            self._emit(when, section, ref, delta, reason, source, detail, dedupe)
+            self._emit(when, section, ref, delta, reason, source, detail, dedupe, resolved)
         return True
 
     # ------------------------------------------------------------------ reading
@@ -286,12 +299,19 @@ class InventoryLedger:
             relics = 0
         meta = self._meta()
         ev = self.db.query_one("SELECT COUNT(*) AS n, MAX(ts) AS last_ts FROM ledger_events") or {}
+        try:
+            unresolved = int(
+                (self.db.query_one("SELECT COUNT(*) AS n FROM ledger_events WHERE resolved = 0") or {}).get("n") or 0
+            )
+        except Exception:  # noqa: BLE001
+            unresolved = 0
         return {
             "items": items,
             "total": total,
             "stacks": len(st.get("stack", {})),
             "relics": relics,
             "events": int(ev.get("n") or 0),
+            "unresolved": unresolved,
             "last_event_ts": ev.get("last_ts"),
             "last_snapshot_ts": meta.get("ts"),
             "last_snapshot_source": meta.get("source"),
@@ -309,6 +329,67 @@ class InventoryLedger:
             (limited,),
         )
         return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------ 0.7.0: сверка / ручные правки
+    def unresolved(self, limit: int = 30) -> list[dict[str, Any]]:
+        """Расхождения со снимком, которые пользователь ещё не объяснил."""
+        try:
+            limited = max(1, min(200, int(limit)))
+        except (TypeError, ValueError):
+            limited = 30
+        rows = self.db.query(
+            "SELECT id, ts, section, ref, delta, reason, source, detail "
+            "FROM ledger_events WHERE resolved = 0 ORDER BY ts DESC, id DESC LIMIT ?",
+            (limited,),
+        )
+        return [dict(r) for r in rows]
+
+    def unresolved_count(self) -> int:
+        try:
+            return int(
+                (self.db.query_one("SELECT COUNT(*) AS n FROM ledger_events WHERE resolved = 0") or {}).get("n") or 0
+            )
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def resolve_event(self, event_id: int, reason: str = "", detail: str = "") -> bool:
+        """0.7.0: пользователь объяснил расхождение (крафт/продажа/трейд/…) — снять из «Сверки»."""
+        try:
+            eid = int(event_id)
+        except (TypeError, ValueError):
+            return False
+        row = self.db.query_one("SELECT id, detail FROM ledger_events WHERE id = ?", (eid,))
+        if not row:
+            return False
+        new_reason = str(reason or "").strip() or "other"
+        old_detail = str(row.get("detail") or "")
+        new_detail = (old_detail + " · подтверждено").strip(" ·")
+        if detail:
+            new_detail = detail
+        self.db.execute(
+            "UPDATE ledger_events SET resolved = 1, reason = ?, detail = ? WHERE id = ?",
+            (new_reason, new_detail, eid),
+        )
+        return True
+
+    def set_qty(self, ref: str, qty: int, section: str = "stack", detail: str = "") -> bool:
+        """0.7.0: ручная правка количества (событие manual с дельтой до нужного числа)."""
+        if not ref:
+            return False
+        try:
+            want = max(0, int(qty))
+        except (TypeError, ValueError):
+            return False
+        row = self.db.query_one(
+            "SELECT qty FROM ledger_state WHERE section = ? AND ref = ?", (section, ref)
+        )
+        cur = int(row["qty"]) if row else 0
+        delta = want - cur
+        if delta == 0:
+            return True
+        return self.add_event(
+            section, ref, delta, "manual", "manual", detail or "ручная правка", resolved=1
+        )
 
     def clear(self) -> None:
         for table in ("ledger_state", "ledger_events", "ledger_meta"):

@@ -1102,8 +1102,148 @@ class HavvFrameApp(QObject):
         except Exception:  # noqa: BLE001
             log.warning("ledger reward event failed")
             return
-        if changed and self.inventory_mode() == "ledgerx":
+        # 0.7.0: открытие релика — списать сам релик (−1), если кандидат однозначен.
+        relic_changed = False
+        try:
+            relic_changed = self._ledger_consume_relic(path)
+        except Exception:  # noqa: BLE001
+            log.debug("ledger relic consume failed", exc_info=True)
+        if (changed or relic_changed) and self.inventory_mode() == "ledgerx":
             self._apply_inventory_view()
+
+    def _ledger_consume_relic(self, reward_path: str) -> bool:
+        """0.7.0: −1 реликвия при открытии.
+
+        В EE.log нет id «своего» релика — только пул реликов отряда (`relic_uid`).
+        Берём награду локального игрока (`local_reward`) и ищем в пуле релик(и), в
+        дроп-таблице которых она есть. Если кандидат ровно один — это и есть открытый
+        релик: списываем −1. Если кандидатов 0/несколько — ничего не трогаем (потом
+        разберётся сверка/ручная правка), пишем в лог.
+        """
+        if not bool(getattr(self.config, "ledger_enabled", True)):
+            return False
+        try:
+            uids = [str(u) for u in self.state_machine.relic_uids]
+            if not uids:
+                return False
+            from .core.catalog import normalize_game_ref
+
+            rref = normalize_game_ref(reward_path)
+            if not rref:
+                return False
+            containing = set(self.catalog.relics_for_reward(rref))
+            if not containing:
+                return False
+            cands = [u for u in uids if u in containing]
+            if len(cands) != 1:
+                log.info("relic_open: %d candidate relic(s) for reward %s", len(cands), rref.rsplit("/", 1)[-1])
+                return False
+            uid = cands[0]
+            state = self.ledger.state().get("stack", {})
+            if int(state.get(uid, 0)) <= 0:
+                return False
+            relic = self.catalog.relic_by_uid(uid) or {}
+            name = str(relic.get("name") or uid.rsplit("/", 1)[-1])
+            changed = self.ledger.add_event(
+                "stack", uid, -1, "relic_open", "ee_log", detail=f"открыт релик: {name}"
+            )
+            if changed:
+                log.info("ledger: relic_open -1 %s", name)
+            return bool(changed)
+        except Exception:  # noqa: BLE001
+            log.debug("relic_open inference failed", exc_info=True)
+            return False
+
+    # ------------------------------------------------------------------ 0.7.0: сверка и ручные правки
+    def reconcile_list(self, limit: int = 12) -> list[dict[str, Any]]:
+        """0.7.0: необъяснённые расхождения (снимок − ожидание) для «Сверки»."""
+        try:
+            rows = self.ledger.unresolved(limit=limit)
+        except Exception:  # noqa: BLE001
+            return []
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            ref = str(r.get("ref") or "")
+            name = ""
+            try:
+                item = self.catalog.find_item_by_game_ref(ref)
+                if item:
+                    name = str(item.get("ru_name") or item.get("en_name") or "")
+            except Exception:  # noqa: BLE001
+                pass
+            if not name:
+                try:
+                    from .core.catalog import game_ref_basename
+
+                    name = game_ref_basename(ref) or ref
+                except Exception:  # noqa: BLE001
+                    name = ref
+            row = dict(r)
+            row["name"] = name
+            out.append(row)
+        return out
+
+    def resolve_reconcile(self, event_id: int, reason: str) -> bool:
+        """0.7.0: пользователь объяснил расхождение — убрать из «Сверки»."""
+        try:
+            ok = self.ledger.resolve_event(int(event_id), reason=str(reason or "other"))
+        except Exception:  # noqa: BLE001
+            ok = False
+        if ok:
+            self.notice.emit("Сверка: расхождение отмечено")
+            self.status_changed.emit()
+        return ok
+
+    def ledger_search_items(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
+        """0.7.0: поиск предмета для ручной правки количества."""
+        q = str(query or "").strip().lower()
+        if len(q) < 2:
+            return []
+        try:
+            rows = self.db.query(
+                "SELECT game_ref, ru_name, en_name FROM items "
+                "WHERE game_ref IS NOT NULL AND game_ref != '' AND ("
+                "lower(coalesce(ru_name,'')) LIKE ? OR lower(coalesce(en_name,'')) LIKE ?) "
+                "ORDER BY ru_name LIMIT ?",
+                (f"%{q}%", f"%{q}%", int(limit)),
+            )
+        except Exception:  # noqa: BLE001
+            return []
+        try:
+            state = self.ledger.state().get("stack", {})
+        except Exception:  # noqa: BLE001
+            state = {}
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            ref = str(r.get("game_ref") or "")
+            if not ref:
+                continue
+            out.append(
+                {
+                    "ref": ref,
+                    "name": str(r.get("ru_name") or r.get("en_name") or ref),
+                    "qty": int(state.get(ref, 0) or 0),
+                }
+            )
+        return out
+
+    def manual_set_qty(self, ref: str, qty: int) -> bool:
+        """0.7.0: ручная правка количества (событие manual)."""
+        try:
+            q = max(0, int(qty))
+        except (TypeError, ValueError):
+            return False
+        try:
+            ok = self.ledger.set_qty(str(ref), q, section="stack")
+        except Exception:  # noqa: BLE001
+            ok = False
+        if ok:
+            if self.inventory_mode() == "ledgerx":
+                self._apply_inventory_view()
+            else:
+                self.status_changed.emit()
+            self.notice.emit("Ручная правка: количество обновлено")
+        return ok
 
     def _check_inventory_health(self) -> None:
         """0.6.0: следим за «живостью» AlecaFrame; при отказе — оповещение + баннер."""

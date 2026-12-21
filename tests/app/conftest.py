@@ -202,6 +202,27 @@ class FakeController:
         base.update(st)
         return base
 
+    def reconcile_list(self, limit: int = 12) -> list[dict[str, Any]]:
+        return list(getattr(self, "reconcile_items", None) or [])[:limit]
+
+    def resolve_reconcile(self, event_id: int, reason: str) -> bool:
+        got = int(event_id)
+        self.calls.append(("resolve_reconcile", got, str(reason)))
+        cur = list(getattr(self, "reconcile_items", None) or [])
+        self.reconcile_items = [r for r in cur if r.get("id") != got]
+        return True
+
+    def ledger_search_items(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
+        q = str(query or "").strip().lower()
+        if len(q) < 2:
+            return []
+        rows = list(getattr(self, "ledger_search_results", None) or [])
+        return [r for r in rows if q in str(r.get("name") or "").lower()][:limit]
+
+    def manual_set_qty(self, ref: str, qty: int) -> bool:
+        self.calls.append(("manual_set_qty", str(ref), int(qty)))
+        return True
+
     def inventory_health(self) -> dict[str, Any]:
         base = {
             "mode": self.inventory_mode(),

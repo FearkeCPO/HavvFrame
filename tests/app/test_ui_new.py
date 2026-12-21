@@ -1820,3 +1820,42 @@ def test_aleca_dead_banner_offers_ledgerx(new_window):
     w._aleca_banner_dismissed = False
     w._refresh_status()
     assert w._aleca_banner.isHidden() is True
+
+
+def test_settings_reconcile_and_manual_edit(new_window):
+    """0.7.0: «Сверка» — список расхождений с кнопкой «Применить»; ручная правка количества."""
+    from PySide6.QtWidgets import QLabel, QPushButton
+
+    w = new_window
+    page = w._settings_page
+    ctrl = w._controller
+    page.set_tab("ledger")
+    ctrl.reconcile_items = [
+        {"id": 7, "ts": 1_700_000_000, "delta": -3, "name": "Meso Y2", "ref": "/x", "reason": "snapshot"},
+        {"id": 8, "ts": 1_700_000_100, "delta": 2, "name": "Gyre Prime Система", "ref": "/y", "reason": "snapshot"},
+    ]
+    page._reconcile_sig = None
+    page._refresh_reconcile()
+    assert page._reconcile_title.text() == "СВЕРКА (2)"
+    row = page._reconcile_box.itemAt(0).widget()
+    assert "−3" in [lab.text() for lab in row.findChildren(QLabel)][0]
+    btn = [b for b in row.findChildren(QPushButton) if b.text() == "Применить"][0]
+    btn.click()
+    assert ("resolve_reconcile", 7, "craft") in ctrl.calls
+    assert page._reconcile_title.text() == "СВЕРКА (1)"
+    # empty state
+    ctrl.reconcile_items = []
+    page._reconcile_sig = None
+    page._refresh_reconcile()
+    assert page._reconcile_title.text() == "СВЕРКА"
+    assert "расхождений нет" in page._reconcile_box.itemAt(0).widget().text()
+
+    # manual edit: search -> pick -> set qty
+    ctrl.ledger_search_results = [{"ref": "/Lotus/Types/Items/MiscItems/Kuva", "name": "Кува", "qty": 66}]
+    page._manual_search.setText("кува")
+    assert page._manual_results.count() == 1
+    assert page._manual_qty.value() == 66
+    page._manual_qty.setValue(10)
+    page._btn_manual_apply.click()
+    assert ("manual_set_qty", "/Lotus/Types/Items/MiscItems/Kuva", 10) in ctrl.calls
+    assert page._manual_search.text() == ""

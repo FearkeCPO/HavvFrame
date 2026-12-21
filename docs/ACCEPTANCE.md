@@ -1393,3 +1393,29 @@ WFM); на скриншоте дважды написано количество
   GyrePrimeSystemsBlueprint) → events=1, в ledgerx-режиме сразу в snapshot; затем ledger
   пересобран из сохранённого снимка.
 - **Скриншоты**: ui_settings_ledger.png, ui_aleca_banner.png.
+
+
+## 48. v0.7.0 (2026-12-21): LedgerX — «Сверка», ручные правки, списание открытого релика
+
+Продолжение плана (приоритет 1 — точность учёта), пункты 1 и 2.
+- **ledger.py**: `ledger_events.resolved` (+ALTER TABLE миграция), `_emit(resolved=)`, снапшот-диффы
+  → `resolved=0`; `unresolved(limit)`, `unresolved_count()`, `resolve_event(id, reason)` (UPDATE
+  reason/resolved), `set_qty(ref, qty, section="stack")` (дельта → `manual`), `stats()["unresolved"]`.
+- **catalog.relics_for_reward(game_ref)** — DISTINCT relic_uid из relic_rewards по нормализованному
+  game_ref (fallback по basename). Проверено: GyrePrimeSystemsBlueprint → 20 реликов; StoreItems-путь
+  нормализуется.
+- **app.py**: `_ledger_record_reward` → после `+1` награды вызывает `_ledger_consume_relic(path)`:
+  пул `state_machine.relic_uids` ∩ relics_for_reward(reward) → ровно 1 → `add_event("stack", uid, −1,
+  "relic_open")`; 0/несколько — только log.info. `reconcile_list(limit)` (имя из каталога),
+  `resolve_reconcile(id, reason)`, `ledger_search_items(query)` (по items.ru_name/en_name + qty из
+  ledger_state), `manual_set_qty(ref, qty)` (→ `_apply_inventory_view` в ledgerx).
+- **pages_misc.py**: в «Инвентарь и учёт» — карточка «СВЕРКА (N)» (`_reconcile_title`,
+  `_reconcile_box`, строки с QComboBox причин и кнопкой «Применить»; `_refresh_reconcile` с
+  сигнатурой, чтобы не пересобирать виджеты зря) и «РУЧНАЯ ПРАВКА» (`_manual_search`,
+  `_manual_results`, `_manual_qty`, `_btn_manual_apply`); новые причины в журнале.
+- **Smoke** (temp data dir): релик `…ESilver` ×2 + награда `AkstilettoPrimeBarrel` → после
+  `_ledger_record_reward`: релик 1, награда 1, события `relic_open −1` + `reward +1`; при двух
+  кандидатах в пуле — релик не трогается (`reward +1` only).
+- **Тесты**: +4 → 694 passed, 1 skipped; чистый клон — 684 passed, 11 skipped. FakeController:
+  `reconcile_list/resolve_reconcile/ledger_search_items/manual_set_qty`.
+- **Скриншот**: ui_settings_ledger.png (Сверка + ручная правка).

@@ -103,3 +103,61 @@ def test_ledger_clear_and_event_limit(tmp_path, catalog_path):
         assert r["first"] is True and r["changed"] == 0
     finally:
         db.close()
+
+
+def test_ledger_reconcile_queue_and_resolution(tmp_path, catalog_path):
+    """0.7.0: расхождения со снимком попадают в «Сверку»; причина — снимает их."""
+    db = _make_db(tmp_path, catalog_path)
+    try:
+        led = InventoryLedger(db, clock=lambda: 100.0)
+        led.apply_snapshot(_snap(kuva=5, relic=3), "alecaframe", ts=100.0)
+        # unexplained snapshot diff: relic 3 -> 1, bp +2
+        led.apply_snapshot(_snap(kuva=5, relic=1, bp=2), "alecaframe", ts=200.0)
+        un = led.unresolved()
+        assert len(un) == 2
+        by_ref = {r["ref"]: r for r in un}
+        assert by_ref[RELIC]["delta"] == -2 and by_ref[RELIC]["reason"] == "snapshot"
+        assert by_ref[PRIME_BP]["delta"] == 2
+        assert led.stats()["unresolved"] == 2
+        # reward events are already «explained» and do not clutter the queue
+        led.add_event("stack", KUVA, 1, "reward")
+        assert len(led.unresolved()) == 2
+        # user says: the −2 relic is a craft; +2 bp is a reward
+        assert led.resolve_event(by_ref[RELIC]["id"], "craft") is True
+        assert led.resolve_event(by_ref[PRIME_BP]["id"], "reward") is True
+        assert led.unresolved() == [] and led.stats()["unresolved"] == 0
+        # resolved reason is in the journal now
+        ev = {e["id"]: e for e in led.events(limit=10)}
+        assert ev[by_ref[RELIC]["id"]]["reason"] == "craft"
+        assert led.resolve_event(999999, "x") is False
+    finally:
+        db.close()
+
+
+def test_ledger_manual_set_qty(tmp_path, catalog_path):
+    db = _make_db(tmp_path, catalog_path)
+    try:
+        led = InventoryLedger(db, clock=lambda: 300.0)
+        led.apply_snapshot(_snap(kuva=5, relic=3), "alecaframe", ts=100.0)
+        assert led.set_qty(KUVA, 10) is True
+        assert led.state()["stack"][KUVA] == 10
+        ev = led.events(limit=1)[0]
+        assert ev["reason"] == "manual" and ev["delta"] == 5 and ev["source"] == "manual"
+        # no-op when the quantity is already right
+        assert led.set_qty(KUVA, 10) is True and led.stats()["events"] == 1
+        # set to 0 removes the item
+        assert led.set_qty(KUVA, 0) is True
+        assert KUVA not in led.state()["stack"]
+        assert led.set_qty(KUVA, -5) is True  # clamps to 0
+        assert KUVA not in led.state()["stack"]
+    finally:
+        db.close()
+
+
+def test_catalog_relics_for_reward(catalog, catalog_db):
+    """0.7.0: по награде находим релики, в чьей дроп-таблице она есть."""
+    row = catalog_db.query_one("SELECT relic_uid, game_ref FROM relic_rewards LIMIT 1")
+    assert row is not None
+    found = catalog.relics_for_reward(row["game_ref"])
+    assert row["relic_uid"] in found
+    assert catalog.relics_for_reward("") == []
