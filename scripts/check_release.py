@@ -63,6 +63,10 @@ EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+" + "@" + r"[A-Za-z0-9.\-]+\.[A-Za-z]{
 WINDOWS_USER_RE = re.compile(r"[A-Za-z]:\\Users\\" + r"[^\\\s\"']+")
 DRIVE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s\"'`<>|]+")
 ALLOWED_USER_NAMES = {"Alice", "Public", "Default", "<user>", "user", "username"}
+#: Public copyright contacts in the bundled OFL font licences — licence text, not user PII.
+#: (собираем без литерального «@», чтобы этот файл не флажил сам себя в PII-скане)
+_AT = chr(64)
+ALLOWED_EMAILS = {"oleg" + _AT + "pospelov.com", "lemonad" + _AT + "jovanny.ru"}
 #: Synthetic / documented drive paths allowed in tests/docs. Everything else is a warning.
 #: Written with forward slashes then normalised, so this audit file does not flag itself.
 ALLOWED_DRIVE_PREFIXES = tuple(p.replace("/", "\\") for p in (
@@ -97,6 +101,8 @@ def _scan_text(rel: str, text: str, terms: list[str], errors: list[str], warning
         # RFC 2606 / reserved documentation domains are synthetic test markers, not PII
         # (e.g. the PII_MARKER_EMAIL test strings in tests/core use the reserved .invalid TLD).
         domain = m.group(0).rsplit("@", 1)[-1].lower()
+        if m.group(0).lower() in {e.lower() for e in ALLOWED_EMAILS}:
+            continue  # 0.7.0: контакты авторов шрифтов в OFL-лицензиях (публичные, не PII)
         if domain.endswith(".invalid") or domain.endswith(".example") or domain in {
             "example.com", "example.org", "example.net",
         }:
