@@ -296,6 +296,13 @@ def _tesseract_candidates() -> list[Path]:
     for root in roots:
         out.append(root / "tesseract" / "tesseract.exe")
         out.append(root / "assets" / "tesseract" / "tesseract.exe")
+    # 0.5.0: a Tesseract downloaded back from «Настройки → Система» lives in the user data dir.
+    try:
+        from ..core import paths as _paths
+
+        out.append(_paths.app_data_dir() / "tesseract" / "tesseract.exe")
+    except Exception:  # noqa: BLE001
+        pass
     which = shutil.which("tesseract")
     if which:
         out.append(Path(which))
@@ -359,6 +366,14 @@ class TesseractOcr:
 
     @classmethod
     def is_available(cls) -> bool:
+        # 0.5.0: «Настройки → Система» can switch the Tesseract fallback off.
+        if str(os.environ.get("HAVVFRAME_DISABLE_TESSERACT", "")).strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        ):
+            return False
         exe = cls.find_exe()
         if exe is None:
             return False

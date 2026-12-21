@@ -457,6 +457,14 @@ class MainWindow(QWidget):
         QTimer.singleShot(0, _apply)
 
     def _on_notice(self, text: str) -> None:
+        # 0.5.0: «Настройки → Оповещения» can turn informational notices off.
+        # Errors (_on_error) are always shown.
+        try:
+            cfg = getattr(self._controller, "config", None)
+            if not bool(getattr(cfg, "notifications_enabled", True)):
+                return
+        except Exception:  # noqa: BLE001
+            pass
         self._notice_is_error = False
         self._show_notice(text)
 

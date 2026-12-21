@@ -3,6 +3,53 @@
 Все заметные изменения HavvFrame. Формат — по мотивам [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [0.5.0] — 2026-12-21
+
+Настройки: четыре раздела (Основные / Оверлей / Оповещения / Система), автозапуск Windows,
+переключатель оповещений, управление Tesseract (удалить / скачать обратно) и проверка обновлений.
+
+### Added
+
+- **Настройки разбиты на разделы** — вкладки в стиле остальных страниц (`QPushButton#tab`):
+  **Основные**, **Оверлей**, **Оповещения**, **Система** (`SettingsPage._TABS`, `set_tab`, `_panels`).
+  - **Основные** — «быстрые» переключатели: **автозапуск HavvFrame при входе в Windows**, оверлей,
+    оповещения, crossplay. Дублируют настройки из других разделов и синхронизированы в обе стороны
+    (`_quick_*_cb` ↔ `_overlay_cb` / `_notif_cb` / `_crossplay_cb`, без петель сигналов).
+  - **Оверлей** — включение/выключение оверлея реликвий + сдвиг HUD (X/Y, сброс).
+  - **Оповещения** — общий переключатель «Оповещения HavvFrame» + заготовки «СКОРО» (награды
+    реликвий, продажи/ордера Warframe.Market, новые версии). Выключение скрывает информационные
+    сообщения в сайдбаре; ошибки показываются всегда (`MainWindow._on_notice`).
+  - **Система** — проверка обновлений (та же заглушка, что в «О программе»), **OCR и Tesseract**,
+    папка Warframe + crossplay, сервисные действия (готовность, демо HUD, логи, инвентарь, импорт),
+    админ-панель.
+- **Автозапуск** (`core/autostart.py`): `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+  → `HavvFrame` = путь к exe (в dev — python + скрипт); `is_enabled`, `set_enabled`; контроллер:
+  `autostart_enabled()`, `set_autostart(bool)` (config `autostart` + notice/error); чекбокс в
+  «Основные» читает реальное состояние реестра.
+- **Оповещения**: config `notifications_enabled` (default True); `set_notifications_enabled`.
+- **Tesseract**: config `tesseract_enabled`; `HAVVFRAME_DISABLE_TESSERACT=1` → `TesseractOcr.is_available()`
+  = False (фолбэк выключен); новый кандидат `%LOCALAPPDATA%\HavvFrame\tesseract`.
+  `core/tesseract_setup.py`: `find_install_dir`, `is_installed`, `installed_size_mb`, `remove()` —
+  удаляет вшитый/скачанный Tesseract (~120 МБ); `download_and_install()` — качает установщик
+  UB-Mannheim 5.4.0 (48 МБ) + `rus.traineddata` (tessdata_fast) и ставит тихо в
+  `%LOCALAPPDATA%\HavvFrame\tesseract`. Контроллер: `tesseract_status()`, `set_tesseract_enabled`,
+  `remove_tesseract`, `download_tesseract` (поток) + сигнал `tesseract_done(bool)`.
+  В «Система → OCR и Tesseract»: строки статуса — **Windows OCR (ru-RU): установлен / НЕ УСТАНОВЛЕН**
+  (красным), **Tesseract: установлен (120 МБ), включён / выключен / не установлен**; красное
+  предупреждение, если Windows OCR нет и Tesseract отсутствует/выключен; чекбокс «Использовать
+  Tesseract», кнопки **«Удалить Tesseract (~120 МБ)»** (в два клика) и **«Скачать Tesseract (~48 МБ)»**
+  (появляется, когда не установлен).
+- Тесты: +7 → **684 passed, 1 skipped**; чистый клон — 674 passed, 11 skipped.
+  (`test_settings_tabs_and_quick_toggles`, `test_settings_autostart_and_notifications_gating`,
+  `test_settings_tesseract_block_states`, `tests/core/test_settings_tools.py`: реестр-раундтрип
+  автозапуска, `command_shape`, tesseract_setup find/remove, env-выключатель OCR.)
+- Скриншоты: `ui_settings.png` (Основные), `ui_settings_overlay.png`, `ui_settings_notify.png`,
+  `ui_settings_system.png`.
+
+### Note
+- Живое скачивание Tesseract (тихий установщик UB-Mannheim + rus.traineddata) не проверялось в этой
+  среде — код с понятными ошибками; при сбое приложение покажет сообщение.
+
 ## [0.4.11] — 2026-12-21
 
 Фикс бейджей реликвий: цифра больше не в рамке; значок платины убран из «металлических» бейджей
@@ -1282,3 +1329,4 @@ Tesseract 5 с русской моделью (`rus`), включается ав�
 [0.4.9]: #049--2026-12-21
 [0.4.10]: #0410--2026-12-21
 [0.4.11]: #0411--2026-12-21
+[0.5.0]: #050--2026-12-21

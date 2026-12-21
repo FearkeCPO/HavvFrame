@@ -44,6 +44,12 @@ class AppConfig:
     item_view_size: str = "small"
     #: 0.3.8 «Прайм хлам»: min ducats-per-platinum ratio (1..100; 10 = community benchmark).
     ducat_min_ratio: int = 10
+    #: 0.5.0: launch HavvFrame on Windows sign-in (HKCU Run key).
+    autostart: bool = False
+    #: 0.5.0: informational sidebar notices (errors are always shown).
+    notifications_enabled: bool = True
+    #: 0.5.0: use the bundled Tesseract fallback OCR (when Windows OCR ru-RU is missing).
+    tesseract_enabled: bool = True
 
 
 def _coerce_bool(value: Any, default: bool) -> bool:

@@ -184,6 +184,12 @@ class SettingsPage(QWidget):
         self._controller = controller
         self._window = window
         self._selfcheck_dialog: Optional[Any] = None
+        # 0.5.0: settings tabs + Tesseract management state
+        self._tab = "main"
+        self._tab_buttons: dict[str, QPushButton] = {}
+        self._panels: dict[str, QWidget] = {}
+        self._tess_confirm = False
+        self._tess_downloading = False
         # 0.4.0: the settings page became scrollable (the account card made it taller
         # than the 780 px window).
         outer = QVBoxLayout(self)
@@ -198,64 +204,151 @@ class SettingsPage(QWidget):
         scroll.setWidget(holder)
         outer.addWidget(scroll)
         self._build(holder)
+        try:
+            sig = getattr(controller, "tesseract_done", None)
+            if sig is not None:
+                sig.connect(self._on_tesseract_done)
+        except Exception:
+            pass
         self.sync_from_config()
+
+    #: 0.5.0: settings sections
+    _TABS = [
+        ("main", "Основные"),
+        ("overlay", "Оверлей"),
+        ("notify", "Оповещения"),
+        ("system", "Система"),
+    ]
+
+    @staticmethod
+    def _hint(text: str) -> QLabel:
+        lab = QLabel(text)
+        lab.setObjectName("hint")
+        lab.setWordWrap(True)
+        return lab
 
     def _build(self, host: Optional[QWidget] = None) -> None:
         root = QVBoxLayout(host if host is not None else self)
         root.setContentsMargins(28, 22, 28, 18)
-        root.setSpacing(12)
+        root.setSpacing(10)
 
         title = QLabel("Настройки")
         title.setObjectName("pageTitle")
-        sub = QLabel("Папка игры, оверлей, HUD, сервисные действия")
-        sub.setObjectName("pageSub")
         root.addWidget(title)
-        root.addWidget(sub)
 
-        # --- game / overlay ------------------------------------------------
+        # 0.5.0: «нормальные настройки» — четыре раздела вместо одной простыни.
+        tab_row = QHBoxLayout()
+        tab_row.setSpacing(2)
+        for key, label in self._TABS:
+            b = QPushButton(label)
+            b.setObjectName("tab")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setProperty("active", key == self._tab)
+            b.clicked.connect(lambda _=False, k=key: self.set_tab(k))
+            self._tab_buttons[key] = b
+            tab_row.addWidget(b)
+        tab_row.addStretch(1)
+        root.addLayout(tab_row)
+
+        line = QFrame()
+        line.setFixedHeight(1)
+        line.setStyleSheet(f"background: {theme.BORDER_SOFT}; border: none;")
+        root.addWidget(line)
+
+        body = QWidget()
+        bl = QVBoxLayout(body)
+        bl.setContentsMargins(0, 4, 0, 0)
+        bl.setSpacing(0)
+        for key, _label in self._TABS:
+            panel = QWidget()
+            panel.setObjectName("page")
+            pl = QVBoxLayout(panel)
+            pl.setContentsMargins(0, 6, 0, 0)
+            pl.setSpacing(12)
+            self._panels[key] = panel
+            self._build_panel(key, pl)
+            panel.setVisible(key == self._tab)
+            bl.addWidget(panel)
+        root.addWidget(body)
+
+        root.addStretch(1)
+        safety = QLabel(
+            "Как это работает: EE.log, скриншот/OCR, HUD, публичный API Warframe.Market и локальный "
+            "кэш AlecaFrame. Игра не изменяется — перехвата трафика и чтения памяти нет."
+        )
+        safety.setObjectName("hint")
+        safety.setWordWrap(True)
+        root.addWidget(safety)
+        self._version_label = QLabel(
+            f"v{__version__} · {getattr(controller_cfg(self._controller), 'market_ttl_seconds', 45)} с TTL цен"
+        )
+        self._version_label.setObjectName("muted")
+        root.addWidget(self._version_label)
+
+    def _build_panel(self, key: str, pl: QVBoxLayout) -> None:
+        if key == "main":
+            self._build_main_panel(pl)
+        elif key == "overlay":
+            self._build_overlay_panel(pl)
+        elif key == "notify":
+            self._build_notify_panel(pl)
+        else:
+            self._build_system_panel(pl)
+
+    # ---- Основные -----------------------------------------------------------
+    def _build_main_panel(self, pl: QVBoxLayout) -> None:
+        cfg = controller_cfg(self._controller)
+        c = _card()
+        l = QVBoxLayout(c)
+        l.setContentsMargins(16, 12, 16, 12)
+        l.setSpacing(8)
+        l.addWidget(_section_title("БЫСТРЫЕ НАСТРОЙКИ"))
+        self._autostart_cb = QCheckBox("Автозапуск HavvFrame при входе в Windows")
+        self._autostart_cb.setChecked(bool(getattr(cfg, "autostart", False)))
+        self._autostart_cb.toggled.connect(self._on_autostart_toggled)
+        l.addWidget(self._autostart_cb)
+        self._quick_overlay_cb = QCheckBox("Оверлей реликвий (EE.log + OCR)")
+        self._quick_overlay_cb.setChecked(bool(getattr(cfg, "overlay_enabled", True)))
+        self._quick_overlay_cb.toggled.connect(self._on_overlay_toggled)
+        l.addWidget(self._quick_overlay_cb)
+        self._quick_notif_cb = QCheckBox("Оповещения")
+        self._quick_notif_cb.setChecked(bool(getattr(cfg, "notifications_enabled", True)))
+        self._quick_notif_cb.toggled.connect(self._on_notif_toggled)
+        l.addWidget(self._quick_notif_cb)
+        self._quick_crossplay_cb = QCheckBox("Crossplay (консоли/мобильные — цены Warframe.Market)")
+        self._quick_crossplay_cb.setChecked(bool(getattr(cfg, "crossplay", False)))
+        self._quick_crossplay_cb.toggled.connect(self._on_crossplay_toggled)
+        l.addWidget(self._quick_crossplay_cb)
+        l.addWidget(
+            self._hint(
+                "Быстрые переключатели дублируют настройки из разделов «Оверлей», «Оповещения» и "
+                "«Система» — меняй где удобнее, они синхронизированы. Здесь же будут появляться "
+                "и другие основные настройки."
+            )
+        )
+        pl.addWidget(c)
+        pl.addStretch(1)
+
+    # ---- Оверлей -------------------------------------------------------------
+    def _build_overlay_panel(self, pl: QVBoxLayout) -> None:
+        cfg = controller_cfg(self._controller)
         c1 = _card()
         l1 = QVBoxLayout(c1)
         l1.setContentsMargins(16, 12, 16, 12)
         l1.setSpacing(8)
-        l1.addWidget(_section_title("ИГРА И ОВЕРЛЕЙ"))
-        row_t = QHBoxLayout()
-        self._crossplay_cb = QCheckBox("Crossplay (консоли/мобильные)")
-        self._crossplay_cb.setChecked(bool(controller_cfg(self._controller).crossplay))
-        self._crossplay_cb.toggled.connect(self._controller.set_crossplay)
-        row_t.addWidget(self._crossplay_cb)
+        l1.addWidget(_section_title("ОВЕРЛЕЙ"))
         self._overlay_cb = QCheckBox("Оверлей реликвий (EE.log + OCR)")
-        self._overlay_cb.setChecked(bool(controller_cfg(self._controller).overlay_enabled))
-        self._overlay_cb.toggled.connect(self._controller.set_overlay_enabled)
-        row_t.addWidget(self._overlay_cb)
-        row_t.addStretch(1)
-        l1.addLayout(row_t)
+        self._overlay_cb.setChecked(bool(getattr(cfg, "overlay_enabled", True)))
+        self._overlay_cb.toggled.connect(self._on_overlay_toggled)
+        l1.addWidget(self._overlay_cb)
+        l1.addWidget(
+            self._hint(
+                "Показывает цены наград и дукаты поверх экрана Warframe. Выключишь — HUD скрыт, "
+                "EE.log не читается (остальные разделы работают)."
+            )
+        )
+        pl.addWidget(c1)
 
-        g = QHBoxLayout()
-        g.setSpacing(6)
-        gl = QLabel("Папка Warframe:")
-        gl.setObjectName("field")
-        g.addWidget(gl)
-        self._game_dir_edit = QLineEdit()
-        self._game_dir_edit.setObjectName("field")
-        self._game_dir_edit.setPlaceholderText("автоопределение (пусто = найти автоматически)")
-        self._game_dir_edit.setText(str(getattr(controller_cfg(self._controller), "game_dir", "") or ""))
-        self._game_dir_edit.editingFinished.connect(self._on_game_dir_edited)
-        g.addWidget(self._game_dir_edit, 1)
-        self._btn_game_browse = QPushButton("Обзор…")
-        self._btn_game_browse.setObjectName("ghost")
-        self._btn_game_browse.clicked.connect(self._browse_game_dir)
-        g.addWidget(self._btn_game_browse)
-        self._btn_game_autodetect = QPushButton("Автоопределить")
-        self._btn_game_autodetect.setObjectName("ghost")
-        self._btn_game_autodetect.clicked.connect(self._autodetect_game_dir)
-        g.addWidget(self._btn_game_autodetect)
-        l1.addLayout(g)
-        hint = QLabel("Где лежит Warframe.x64.exe. Применяется к кнопке «Запустить Warframe».")
-        hint.setObjectName("hint")
-        l1.addWidget(hint)
-        root.addWidget(c1)
-
-        # --- HUD ------------------------------------------------------------
         c2 = _card()
         l2 = QVBoxLayout(c2)
         l2.setContentsMargins(16, 12, 16, 12)
@@ -278,7 +371,6 @@ class SettingsPage(QWidget):
         self._hud_y_spin.setSingleStep(5)
         self._hud_y_spin.setSuffix(" px")
         self._hud_y_spin.setPrefix("Y: ")
-        cfg = controller_cfg(self._controller)
         self._hud_x_spin.setValue(int(getattr(cfg, "hud_offset_x", 0) or 0))
         self._hud_y_spin.setValue(int(getattr(cfg, "hud_offset_y", 0) or 0))
         self._hud_x_spin.valueChanged.connect(self._on_hud_offset_changed)
@@ -291,12 +383,169 @@ class SettingsPage(QWidget):
         h.addWidget(self._btn_hud_reset)
         h.addStretch(1)
         l2.addLayout(h)
-        hh = QLabel("Эталонные px 2560×1440; на твоём разрешении масштабируется автоматически.")
-        hh.setObjectName("hint")
-        l2.addWidget(hh)
-        root.addWidget(c2)
+        l2.addWidget(
+            self._hint("Эталонные px 2560×1440; на твоём разрешении масштабируется автоматически.")
+        )
+        pl.addWidget(c2)
+        pl.addStretch(1)
 
-        # --- service actions -------------------------------------------------
+    # ---- Оповещения ----------------------------------------------------------
+    def _build_notify_panel(self, pl: QVBoxLayout) -> None:
+        cfg = controller_cfg(self._controller)
+        c = _card()
+        l = QVBoxLayout(c)
+        l.setContentsMargins(16, 12, 16, 12)
+        l.setSpacing(8)
+        l.addWidget(_section_title("ОПОВЕЩЕНИЯ"))
+        self._notif_cb = QCheckBox("Оповещения HavvFrame")
+        self._notif_cb.setChecked(bool(getattr(cfg, "notifications_enabled", True)))
+        self._notif_cb.toggled.connect(self._on_notif_toggled)
+        l.addWidget(self._notif_cb)
+        l.addWidget(
+            self._hint(
+                "Информационные сообщения в сайдбаре (например, «Инвентарь обновлён», «Warframe.Market: "
+                "ордер выставлен»). Ошибки показываются всегда, даже когда оповещения выключены."
+            )
+        )
+        pl.addWidget(c)
+
+        c2 = _card()
+        l2 = QVBoxLayout(c2)
+        l2.setContentsMargins(16, 12, 16, 12)
+        l2.setSpacing(6)
+        l2.addWidget(_section_title("СКОРО"))
+        for label in (
+            "Награды реликвий (новый ролик / кадр HUD)",
+            "Warframe.Market: продажи и новые ордера",
+            "Новые версии HavvFrame",
+        ):
+            cb = QCheckBox(label)
+            cb.setEnabled(False)
+            cb.setToolTip("Появится в будущих обновлениях")
+            l2.addWidget(cb)
+        l2.addWidget(
+            self._hint("Тонкие настройки по типам оповещений появятся в будущих версиях.")
+        )
+        pl.addWidget(c2)
+        pl.addStretch(1)
+
+    # ---- Система -------------------------------------------------------------
+    def _build_system_panel(self, pl: QVBoxLayout) -> None:
+        cfg = controller_cfg(self._controller)
+
+        # updates
+        cu = _card()
+        lu = QVBoxLayout(cu)
+        lu.setContentsMargins(16, 12, 16, 12)
+        lu.setSpacing(8)
+        lu.addWidget(_section_title("ОБНОВЛЕНИЯ"))
+        ur = QHBoxLayout()
+        ur.setSpacing(6)
+        self._btn_updates = QPushButton("Проверить обновления")
+        self._btn_updates.setObjectName("ghost")
+        self._btn_updates.clicked.connect(self._check_updates)
+        ur.addWidget(self._btn_updates)
+        ur.addStretch(1)
+        lu.addLayout(ur)
+        self._updates_label = QLabel(
+            "Проверка обновлений — заглушка: в будущем будем смотреть GitHub Releases."
+        )
+        self._updates_label.setObjectName("hint")
+        self._updates_label.setWordWrap(True)
+        lu.addWidget(self._updates_label)
+        pl.addWidget(cu)
+
+        # OCR / Tesseract
+        co = _card()
+        lo = QVBoxLayout(co)
+        lo.setContentsMargins(16, 12, 16, 12)
+        lo.setSpacing(8)
+        lo.addWidget(_section_title("OCR И TESSERACT"))
+        self._winocr_label = QLabel("")
+        self._winocr_label.setWordWrap(True)
+        lo.addWidget(self._winocr_label)
+        self._tess_label = QLabel("")
+        self._tess_label.setWordWrap(True)
+        lo.addWidget(self._tess_label)
+        self._ocr_warn = QLabel("")
+        self._ocr_warn.setWordWrap(True)
+        self._ocr_warn.setStyleSheet(f"color: {theme.RED}; font-size: 12px; font-weight: 700;")
+        self._ocr_warn.setVisible(False)
+        lo.addWidget(self._ocr_warn)
+        self._tess_cb = QCheckBox("Использовать Tesseract (запасной OCR)")
+        self._tess_cb.setChecked(bool(getattr(cfg, "tesseract_enabled", True)))
+        self._tess_cb.toggled.connect(self._on_tess_toggled)
+        lo.addWidget(self._tess_cb)
+        tr = QHBoxLayout()
+        tr.setSpacing(6)
+        self._btn_tess_download = QPushButton("Скачать Tesseract (~48 МБ)")
+        self._btn_tess_download.setObjectName("ghost")
+        self._btn_tess_download.setToolTip(
+            "Скачает установщик Tesseract 5.4.0 (UB-Mannheim) и русскую модель (tessdata_fast)"
+        )
+        self._btn_tess_download.clicked.connect(self._tess_download_clicked)
+        tr.addWidget(self._btn_tess_download)
+        self._btn_tess_remove = QPushButton("Удалить Tesseract (~120 МБ)")
+        self._btn_tess_remove.setObjectName("ghost")
+        self._btn_tess_remove.setToolTip("Освободит ≈120 МБ; скачать обратно можно этой же кнопкой")
+        self._btn_tess_remove.clicked.connect(self._tess_remove_clicked)
+        tr.addWidget(self._btn_tess_remove)
+        tr.addStretch(1)
+        lo.addLayout(tr)
+        self._tess_note = QLabel("")
+        self._tess_note.setObjectName("hint")
+        self._tess_note.setWordWrap(True)
+        lo.addWidget(self._tess_note)
+        lo.addWidget(
+            self._hint(
+                "Tesseract — запасной OCR, если в Windows нет русского языка OCR (ru-RU). Он вшит в "
+                "сборку (~120 МБ). Можно удалить (место освободится) и скачать обратно: установщик "
+                "UB-Mannheim 5.4.0 + rus.traineddata ставятся в папку данных HavvFrame. Выключатель "
+                "Tesseract имеет смысл, только если Windows OCR найден."
+            )
+        )
+        pl.addWidget(co)
+
+        # game / crossplay
+        cg = _card()
+        lg = QVBoxLayout(cg)
+        lg.setContentsMargins(16, 12, 16, 12)
+        lg.setSpacing(8)
+        lg.addWidget(_section_title("ИГРА"))
+        g = QHBoxLayout()
+        g.setSpacing(6)
+        gl = QLabel("Папка Warframe:")
+        gl.setObjectName("field")
+        g.addWidget(gl)
+        self._game_dir_edit = QLineEdit()
+        self._game_dir_edit.setObjectName("field")
+        self._game_dir_edit.setPlaceholderText("автоопределение (пусто = найти автоматически)")
+        self._game_dir_edit.setText(str(getattr(cfg, "game_dir", "") or ""))
+        self._game_dir_edit.editingFinished.connect(self._on_game_dir_edited)
+        g.addWidget(self._game_dir_edit, 1)
+        self._btn_game_browse = QPushButton("Обзор…")
+        self._btn_game_browse.setObjectName("ghost")
+        self._btn_game_browse.clicked.connect(self._browse_game_dir)
+        g.addWidget(self._btn_game_browse)
+        self._btn_game_autodetect = QPushButton("Автоопределить")
+        self._btn_game_autodetect.setObjectName("ghost")
+        self._btn_game_autodetect.clicked.connect(self._autodetect_game_dir)
+        g.addWidget(self._btn_game_autodetect)
+        lg.addLayout(g)
+        lg.addWidget(
+            self._hint("Где лежит Warframe.x64.exe. Применяется к кнопке «Запустить Warframe».")
+        )
+        cr = QHBoxLayout()
+        cr.setSpacing(6)
+        self._crossplay_cb = QCheckBox("Crossplay (консоли/мобильные — цены Warframe.Market)")
+        self._crossplay_cb.setChecked(bool(getattr(cfg, "crossplay", False)))
+        self._crossplay_cb.toggled.connect(self._on_crossplay_toggled)
+        cr.addWidget(self._crossplay_cb)
+        cr.addStretch(1)
+        lg.addLayout(cr)
+        pl.addWidget(cg)
+
+        # service actions
         c3 = _card()
         l3 = QVBoxLayout(c3)
         l3.setContentsMargins(16, 12, 16, 12)
@@ -330,9 +579,9 @@ class SettingsPage(QWidget):
         a2.addWidget(self._btn_import)
         a2.addStretch(1)
         l3.addLayout(a2)
-        root.addWidget(c3)
+        pl.addWidget(c3)
 
-        # --- dev -------------------------------------------------------------
+        # dev
         c4 = _card()
         l4 = QVBoxLayout(c4)
         l4.setContentsMargins(16, 12, 16, 12)
@@ -346,22 +595,233 @@ class SettingsPage(QWidget):
         dev_row.addWidget(self._btn_admin)
         dev_row.addStretch(1)
         l4.addLayout(dev_row)
-        dev_hint = QLabel("Админ-панель открывается также по Ctrl+Shift+A из любого места окна.")
-        dev_hint.setObjectName("hint")
-        l4.addWidget(dev_hint)
-        root.addWidget(c4)
-
-        root.addStretch(1)
-        safety = QLabel(
-            "Как это работает: EE.log, скриншот/OCR, HUD, публичный API Warframe.Market и локальный "
-            "кэш AlecaFrame. Игра не изменяется — перехвата трафика и чтения памяти нет."
+        l4.addWidget(
+            self._hint("Админ-панель открывается также по Ctrl+Shift+A из любого места окна.")
         )
-        safety.setObjectName("hint")
-        safety.setWordWrap(True)
-        root.addWidget(safety)
-        self._version_label = QLabel(f"v{__version__} · {self._controller.config.market_ttl_seconds} с TTL цен")
-        self._version_label.setObjectName("muted")
-        root.addWidget(self._version_label)
+        pl.addWidget(c4)
+
+        pl.addStretch(1)
+        self.refresh_system_status()
+
+    # ------------------------------------------------------------------ 0.5.0 handlers
+    def set_tab(self, key: str) -> None:
+        if key not in self._panels:
+            return
+        self._tab = key
+        for k, panel in self._panels.items():
+            panel.setVisible(k == key)
+        for k, b in self._tab_buttons.items():
+            b.setProperty("active", k == key)
+            b.style().unpolish(b)
+            b.style().polish(b)
+
+    @staticmethod
+    def _set_cb(cb: Any, value: bool) -> None:
+        try:
+            if cb.isChecked() != bool(value):
+                cb.blockSignals(True)
+                cb.setChecked(bool(value))
+                cb.blockSignals(False)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _refresh_toggles_from_config(self) -> None:
+        cfg = controller_cfg(self._controller)
+        fn = getattr(self._controller, "autostart_enabled", None)
+        try:
+            auto = bool(fn()) if callable(fn) else bool(getattr(cfg, "autostart", False))
+        except Exception:  # noqa: BLE001
+            auto = bool(getattr(cfg, "autostart", False))
+        self._set_cb(self._autostart_cb, auto)
+        ov = bool(getattr(cfg, "overlay_enabled", True))
+        self._set_cb(self._overlay_cb, ov)
+        self._set_cb(self._quick_overlay_cb, ov)
+        nt = bool(getattr(cfg, "notifications_enabled", True))
+        self._set_cb(self._notif_cb, nt)
+        self._set_cb(self._quick_notif_cb, nt)
+        cp = bool(getattr(cfg, "crossplay", False))
+        self._set_cb(self._crossplay_cb, cp)
+        self._set_cb(self._quick_crossplay_cb, cp)
+
+    def _on_autostart_toggled(self, checked: bool) -> None:
+        fn = getattr(self._controller, "set_autostart", None)
+        if callable(fn):
+            try:
+                fn(bool(checked))
+            except Exception:  # noqa: BLE001
+                pass
+        self._refresh_toggles_from_config()
+
+    def _on_overlay_toggled(self, checked: bool) -> None:
+        cfg = controller_cfg(self._controller)
+        if bool(getattr(cfg, "overlay_enabled", True)) != bool(checked):
+            fn = getattr(self._controller, "set_overlay_enabled", None)
+            if callable(fn):
+                try:
+                    fn(bool(checked))
+                except Exception:  # noqa: BLE001
+                    pass
+        self._refresh_toggles_from_config()
+
+    def _on_crossplay_toggled(self, checked: bool) -> None:
+        cfg = controller_cfg(self._controller)
+        if bool(getattr(cfg, "crossplay", False)) != bool(checked):
+            fn = getattr(self._controller, "set_crossplay", None)
+            if callable(fn):
+                try:
+                    fn(bool(checked))
+                except Exception:  # noqa: BLE001
+                    pass
+        self._refresh_toggles_from_config()
+
+    def _on_notif_toggled(self, checked: bool) -> None:
+        cfg = controller_cfg(self._controller)
+        if bool(getattr(cfg, "notifications_enabled", True)) != bool(checked):
+            fn = getattr(self._controller, "set_notifications_enabled", None)
+            if callable(fn):
+                try:
+                    fn(bool(checked))
+                except Exception:  # noqa: BLE001
+                    pass
+        self._refresh_toggles_from_config()
+
+    def _on_tess_toggled(self, checked: bool) -> None:
+        fn = getattr(self._controller, "set_tesseract_enabled", None)
+        if callable(fn):
+            try:
+                fn(bool(checked))
+            except Exception:  # noqa: BLE001
+                pass
+        self.refresh_system_status()
+
+    # ---- OCR / Tesseract status ------------------------------------------------
+    def refresh_system_status(self) -> None:
+        st: dict[str, Any] = {}
+        fn = getattr(self._controller, "tesseract_status", None)
+        if callable(fn):
+            try:
+                st = dict(fn() or {})
+            except Exception:  # noqa: BLE001
+                st = {}
+        win_ocr = bool(st.get("windows_ocr"))
+        installed = bool(st.get("installed"))
+        enabled = bool(st.get("enabled", True))
+        try:
+            size = float(st.get("size_mb") or 0.0)
+        except (TypeError, ValueError):
+            size = 0.0
+        if win_ocr:
+            self._winocr_label.setText("Windows OCR (ru-RU): установлен")
+            self._winocr_label.setStyleSheet(f"color: {theme.GREEN}; font-weight: 600;")
+        else:
+            self._winocr_label.setText(
+                "Windows OCR (ru-RU): НЕ УСТАНОВЛЕН — русского языка OCR в Windows нет"
+            )
+            self._winocr_label.setStyleSheet(f"color: {theme.RED}; font-weight: 700;")
+        size_txt = f"{size:.0f} МБ" if size >= 1 else "≈120 МБ"
+        if not installed:
+            self._tess_label.setText("Tesseract: не установлен")
+            self._tess_label.setStyleSheet(
+                f"color: {theme.RED if not win_ocr else theme.TEXT_DIM}; font-weight: 600;"
+            )
+        elif not enabled:
+            self._tess_label.setText(f"Tesseract: установлен ({size_txt}), выключен")
+            self._tess_label.setStyleSheet(f"color: {theme.TEXT_DIM}; font-weight: 600;")
+        else:
+            self._tess_label.setText(f"Tesseract: установлен ({size_txt}), включён")
+            self._tess_label.setStyleSheet(f"color: {theme.GREEN}; font-weight: 600;")
+        self._set_cb(self._tess_cb, bool(enabled and installed))
+        self._tess_cb.setEnabled(bool(installed))
+        self._btn_tess_download.setVisible(not installed)
+        self._btn_tess_remove.setVisible(installed)
+        if not self._tess_downloading:
+            self._btn_tess_download.setEnabled(True)
+            self._btn_tess_download.setText("Скачать Tesseract (~48 МБ)")
+        # красное предупреждение, если OCR недоступен вовсе
+        if not (win_ocr or (installed and enabled)):
+            if not win_ocr and not installed:
+                warn = (
+                    "Распознавание наград недоступно: Windows OCR (ru-RU) не найден, Tesseract не "
+                    "установлен. Скачай Tesseract кнопкой ниже или добавь русский язык OCR в Windows."
+                )
+            else:
+                warn = (
+                    "Распознавание наград недоступно: Windows OCR (ru-RU) не найден, а Tesseract "
+                    "выключен. Включи Tesseract или установи русский язык OCR в Windows."
+                )
+            self._ocr_warn.setText(warn)
+            self._ocr_warn.setVisible(True)
+        else:
+            self._ocr_warn.setVisible(False)
+
+    def _tess_remove_clicked(self) -> None:
+        if not getattr(self, "_tess_confirm", False):
+            self._tess_confirm = True
+            try:
+                self._btn_tess_remove.setText("Точно удалить Tesseract?")
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        self._tess_confirm = False
+        fn = getattr(self._controller, "remove_tesseract", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self._btn_tess_remove.setText("Удалить Tesseract (~120 МБ)")
+        except Exception:  # noqa: BLE001
+            pass
+        self.refresh_system_status()
+
+    def _tess_download_clicked(self) -> None:
+        if getattr(self, "_tess_downloading", False):
+            return
+        fn = getattr(self._controller, "download_tesseract", None)
+        if not callable(fn):
+            return
+        self._tess_downloading = True
+        self._btn_tess_download.setEnabled(False)
+        self._btn_tess_download.setText("Скачиваю Tesseract… (~48 МБ)")
+        try:
+            self._tess_note.setText("Скачиваю и устанавливаю Tesseract — это может занять пару минут…")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001
+            self._tess_downloading = False
+            self._btn_tess_download.setEnabled(True)
+            self._btn_tess_download.setText("Скачать Tesseract (~48 МБ)")
+            self._tess_note.setText(f"Не удалось запустить загрузку: {exc}")
+            return
+
+    def _on_tesseract_done(self, ok: bool) -> None:
+        self._tess_downloading = False
+        try:
+            self._btn_tess_download.setEnabled(True)
+            self._btn_tess_download.setText("Скачать Tesseract (~48 МБ)")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._tess_note.setText(
+                "Tesseract установлен — скачивание завершено." if ok else
+                "Скачать Tesseract не удалось — подробности в сообщении об ошибке."
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        self.refresh_system_status()
+
+    def _check_updates(self) -> None:
+        self._updates_label.setText("Проверяю…")
+        QTimer.singleShot(450, self._updates_done)
+
+    def _updates_done(self) -> None:
+        self._updates_label.setText(
+            f"Установлена версия {__version__}. Автопроверка обновлений появится в одном из следующих "
+            "обновлений (GitHub Releases)."
+        )
 
     # ------------------------------------------------------------------ actions
     def open_selfcheck_dialog(self) -> Any:
@@ -455,6 +915,9 @@ class SettingsPage(QWidget):
                         spin.setValue(want)
                     finally:
                         spin.blockSignals(False)
+            # 0.5.0: mirrors in «Основные» + OCR/Tesseract state
+            self._refresh_toggles_from_config()
+            self.refresh_system_status()
         except Exception:
             pass
 

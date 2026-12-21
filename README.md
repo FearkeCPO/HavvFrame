@@ -63,6 +63,14 @@
 |---|---|
 | ![Прайм хлам: выбор в списке](docs/screenshots/ui_inventory_selection_list.png) | |
 
+| Настройки — Основные | Настройки — Оверлей |
+|---|---|
+| ![Настройки: Основные](docs/screenshots/ui_settings.png) | ![Настройки: Оверлей](docs/screenshots/ui_settings_overlay.png) |
+
+| Настройки — Оповещения | Настройки — Система |
+|---|---|
+| ![Настройки: Оповещения](docs/screenshots/ui_settings_notify.png) | ![Настройки: Система](docs/screenshots/ui_settings_system.png) |
+
 | Warframe.Market — «Мои ордера» (только чтение) | |
 |---|---|
 | ![Warframe.Market: мои ордера](docs/screenshots/ui_market_orders.png) | |
@@ -71,9 +79,9 @@
 
 Скачайте последний релиз из **GitHub → Releases**:
 
-- **`HavvFrame-0.4.11-setup.exe`** — установщик (per-user, без прав администратора): ярлыки в
+- **`HavvFrame-0.5.0-setup.exe`** — установщик (per-user, без прав администратора): ярлыки в
   «Пуск» и на рабочем столе, деинсталляция, опция «Запустить HavvFrame».
-- **`HavvFrame-0.4.11-portable.zip`** — портативная сборка: распаковать в любую папку и запустить
+- **`HavvFrame-0.5.0-portable.zip`** — портативная сборка: распаковать в любую папку и запустить
   `HavvFrame.exe` из корня архива (рядом лежат `_internal/`, `docs/`, README).
 - `SHA256SUMS.txt` — контрольные суммы (`Get-FileHash <файл> -Algorithm SHA256`).
 
@@ -117,8 +125,11 @@ Python и права администратора **не нужны** — всё
 > overlay». Инвентарь (файл `lastData.dat`) при этом продолжит обновляться. Если что-то всё же
 > перекрывается — сдвиньте HUD в настройках HavvFrame.
 
-## Возможности (0.4.11)
+## Возможности (0.5.0)
 
+- **Нормальные настройки (0.5.0)** — разделы «Основные / Оверлей / Оповещения / Система»;
+  автозапуск Windows, общий выключатель оповещений, проверка обновлений, управление Tesseract
+  (удалить ~120 МБ / скачать обратно, красное предупреждение, если OCR недоступен вовсе).
 - **Реликвии — точности (0.4.10)**: иконка = реальный уровень улучшения (Intact / Exceptional /
   Flawless / Radiant из арта WFCD), цены — со значком платины и ровными нарисованными ●◆▲,
   «Вид:» прижат вправо, как в «Инвентаре».
@@ -325,7 +336,7 @@ C:\Python311\python.exe -m venv .venv
 Inno Setup установщик, `dist\SHA256SUMS.txt`):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.4.11
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.5.0
 # опционально только проверки: -ChecksOnly
 ```
 

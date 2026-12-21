@@ -1306,3 +1306,50 @@ WFM); на скриншоте дважды написано количество
   металлических, `QFrame#priceBadge` в stylesheet и нет голого `QFrame {`, платина — последний
   элемент легенды). Итог: 677 passed, 1 skipped; чистый клон — 667 passed, 11 skipped.
 - Скриншоты: ui_relics_large.png, ui_relics.png, ui_relics_list.png — обновлены.
+
+
+## 46. v0.5.0 (2026-12-21): «нормальные настройки» — 4 раздела, автозапуск, оповещения, Tesseract, обновления
+
+Запрос: «Пора бы создать нормальные настройки. Разбей настройки на несколько пунктов: Основные
+(быстрые ОСНОВНЫЕ настройки со всех других пунктов: автозапуск из системы, отключение оповещений и
+оверлея…), Оверлей (вкл/выкл), Оповещения (на будущее), Система (проверка обновлений, включение и
+отключение тесеракта с возможностью удалить/скачать обратно + если не видит встроенный Windows OCR,
+показывать красным, если нет Tesseract)».
+- **SettingsPage** переписана на вкладки `_TABS = main/overlay/notify/system`, `set_tab(key)`,
+  `_panels`, `_tab_buttons` (`QPushButton#tab`). Пять методов `_build_main_panel` и т.д.
+  - Основные: `_autostart_cb`, `_quick_overlay_cb`, `_quick_notif_cb`, `_quick_crossplay_cb` +
+    хинт. Обработчики `_on_*_toggled` вызывают контроллер и синхронизируют зеркала через
+    `_refresh_toggles_from_config` (`_set_cb` с blockSignals).
+  - Оверлей: `_overlay_cb`, `_hud_x_spin/_hud_y_spin/_btn_hud_reset` (как раньше).
+  - Оповещения: `_notif_cb` + 3 disabled чекбокса «СКОРО».
+  - Система: `_btn_updates/_updates_label` (заглушка, как в About), OCR-блок (`_winocr_label`,
+    `_tess_label`, `_ocr_warn`, `_tess_cb`, `_btn_tess_download`, `_btn_tess_remove`, `_tess_note`),
+    игра (`_game_dir_edit`, `_btn_game_browse`, `_btn_game_autodetect`, `_crossplay_cb`), сервис
+    (`_btn_selfcheck/_btn_demo/_btn_logs/_btn_refresh/_btn_import`), dev (`_btn_admin`).
+  - `sync_from_config` теперь ещё `_refresh_toggles_from_config()` + `refresh_system_status()`.
+  - `refresh_system_status`: статусы зелёным/красным; `_ocr_warn` красный, если `not win_ocr and not
+    (installed and enabled)`; кнопки удалить/скачать по `installed`; `_tess_cb` enabled=installed.
+  - `_tess_remove_clicked` — два клика; `_tess_download_clicked` → `download_tesseract()` + подписка
+    на `tesseract_done` → `_on_tesseract_done`.
+- **core/autostart.py**: `RUN_KEY`, `VALUE_NAME`, `launch_command`, `is_enabled`, `set_enabled`
+  (winreg HKCU, CreateKey/SetValueEx/DeleteValue, FileNotFoundError→ok).
+- **config**: `autostart: bool=False`, `notifications_enabled: bool=True`, `tesseract_enabled: bool=True`.
+- **app.py**: `autostart_enabled`, `set_autostart`, `set_notifications_enabled`, `tesseract_status`,
+  `_apply_tesseract_env`, `set_tesseract_enabled`, `remove_tesseract`, `download_tesseract` (поток),
+  сигнал `tesseract_done(bool)`; `start()` вызывает `_apply_tesseract_env()`.
+- **vision/ocr.py**: кандидат `app_data_dir()/tesseract/tesseract.exe`; `TesseractOcr.is_available()`
+  → False при `HAVVFRAME_DISABLE_TESSERACT=1`.
+- **core/tesseract_setup.py**: `INSTALLER_URL` (UB-Mannheim 5.4.0.20240606), `RUS_URL` (tessdata_fast),
+  `_candidate_dirs`, `find_install_dir`, `is_installed`, `install_target` (существующий или
+  `app_data_dir()/tesseract`), `installed_size_mb`, `remove`, `download_and_install` (requests stream →
+  silent installer `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=…` → rus.traineddata).
+- **MainWindow._on_notice**: при `notifications_enabled=False` информационные notice не показываются
+  (ошибки — всегда).
+- **Тесты**: +7 → 684 passed, 1 skipped; чистый клон — 674 passed, 11 skipped. FakeController получил
+  `set_autostart/autostart_enabled/set_notifications_enabled/tesseract_status/set_tesseract_enabled/
+  remove_tesseract/download_tesseract/tesseract_done`. Обновлён `test_page_subtitles_removed`
+  (подзаголовка нет и у «Настроек»; остался у «О программе»).
+- **Скриншоты**: ui_settings.png, ui_settings_overlay.png, ui_settings_notify.png,
+  ui_settings_system.png.
+- **Не проверено вживую**: скачивание/тихая установка Tesseract (сеть/установщик) — только
+  unit-тесты обвязки (find/remove/кандидаты/env).

@@ -1512,11 +1512,11 @@ def test_page_subtitles_removed(new_window):
     from PySide6.QtWidgets import QLabel
 
     w = new_window
-    for page in (w._inventory_page, w._relics_page, w._market_page):
+    for page in (w._inventory_page, w._relics_page, w._market_page, w._settings_page):
         assert [lab.text() for lab in page.findChildren(QLabel) if lab.objectName() == "pageSub"] == []
-    # …while the settings/about pages keep their subtitles (they list what is inside)
+    # …only the About page keeps its one-line description
     assert any(
-        lab.objectName() == "pageSub" for lab in w._settings_page.findChildren(QLabel)
+        lab.objectName() == "pageSub" for lab in w._about_page.findChildren(QLabel)
     )
 
 
@@ -1609,3 +1609,112 @@ def test_relics_view_selector_is_right_aligned(new_window):
     assert idx >= 2
     assert sort_row.itemAt(idx - 1).widget() is not None  # caption «Вид:»
     assert sort_row.itemAt(idx - 2).spacerItem() is not None  # stretch → pushed to the right
+
+
+# --------------------------------------------------------------------------- 0.5.0: normal settings
+def test_settings_tabs_and_quick_toggles(new_window):
+    w = new_window
+    page = w._settings_page
+    ctrl = w._controller
+    assert [b.text() for b in page._tab_buttons.values()] == ["Основные", "Оверлей", "Оповещения", "Система"]
+    assert set(page._tab_buttons) == {"main", "overlay", "notify", "system"}
+    assert page._tab == "main" and page._panels["main"].isHidden() is False
+    assert page._panels["overlay"].isHidden() is True
+    page.set_tab("overlay")
+    assert page._panels["overlay"].isHidden() is False and page._panels["main"].isHidden() is True
+    page.set_tab("main")
+
+    # «Основные» mirrors the source checkboxes (two-way, without signal loops)
+    page._quick_overlay_cb.setChecked(False)
+    assert ("set_overlay_enabled", False) in ctrl.calls
+    assert page._overlay_cb.isChecked() is False
+    page._quick_notif_cb.setChecked(False)
+    assert ("set_notifications_enabled", False) in ctrl.calls
+    assert page._notif_cb.isChecked() is False
+    page._quick_crossplay_cb.setChecked(True)
+    assert ("set_crossplay", True) in ctrl.calls and page._crossplay_cb.isChecked() is True
+    page._quick_overlay_cb.setChecked(True)
+    assert ("set_overlay_enabled", True) in ctrl.calls and page._overlay_cb.isChecked() is True
+    # …and the other way round: the source checkbox updates the mirror
+    page.set_tab("overlay")
+    page._overlay_cb.setChecked(False)
+    assert page._quick_overlay_cb.isChecked() is False
+
+
+def test_settings_autostart_and_notifications_gating(new_window):
+    w = new_window
+    page = w._settings_page
+    ctrl = w._controller
+    assert page._autostart_cb.isChecked() is False
+    page._autostart_cb.setChecked(True)
+    assert ("set_autostart", True) in ctrl.calls
+    assert page._autostart_cb.isChecked() is True
+    page._autostart_cb.setChecked(False)
+    assert ("set_autostart", False) in ctrl.calls
+
+    # notifications off → informational notices are hidden, errors are always shown
+    ctrl.set_notifications_enabled(False)
+    w._notice_label.setText("")
+    w._on_notice("Инвентарь обновлён")
+    assert w._notice_label.text() == ""
+    w._on_error("Ошибка!")
+    assert "Ошибка!" in w._notice_label.text()
+    ctrl.set_notifications_enabled(True)
+    w._on_notice("Инвентарь обновлён")
+    assert "Инвентарь обновлён" in w._notice_label.text()
+
+
+def test_settings_tesseract_block_states(new_window):
+    w = new_window
+    page = w._settings_page
+    ctrl = w._controller
+    page.set_tab("system")
+
+    # Windows OCR missing + Tesseract missing → red warning, «Скачать» is offered
+    ctrl.tesseract_state = {"installed": False, "enabled": True, "size_mb": 0.0, "windows_ocr": False}
+    page.refresh_system_status()
+    assert "НЕ УСТАНОВЛЕН" in page._winocr_label.text()
+    assert "не установлен" in page._tess_label.text()
+    assert page._ocr_warn.isHidden() is False
+    assert "Windows OCR" in page._ocr_warn.text()
+    assert page._btn_tess_download.isHidden() is False and page._btn_tess_remove.isHidden() is True
+    assert page._tess_cb.isEnabled() is False
+
+    # installed → remove button, toggle enabled; no warning while it is ON
+    ctrl.tesseract_state = {"installed": True, "enabled": True, "size_mb": 120.0, "windows_ocr": False}
+    page.refresh_system_status()
+    assert page._btn_tess_remove.isHidden() is False and page._btn_tess_download.isHidden() is True
+    assert page._ocr_warn.isHidden() is True
+    assert page._tess_cb.isEnabled() is True and page._tess_cb.isChecked() is True
+    page._tess_cb.setChecked(False)
+    assert ("set_tesseract_enabled", False) in ctrl.calls
+    assert page._ocr_warn.isHidden() is False  # Windows OCR absent + Tesseract OFF → warning
+
+    # Windows OCR present → no warning even without Tesseract
+    ctrl.tesseract_state = {"installed": False, "enabled": True, "size_mb": 0.0, "windows_ocr": True}
+    page.refresh_system_status()
+    assert page._ocr_warn.isHidden() is True
+    assert page._winocr_label.text().startswith("Windows OCR (ru-RU): установлен")
+
+    # remove: two clicks (the first only arms the confirmation)
+    ctrl.tesseract_state = {"installed": True, "enabled": True, "size_mb": 120.0, "windows_ocr": False}
+    page.refresh_system_status()
+    page._btn_tess_remove.click()
+    assert ("remove_tesseract",) not in ctrl.calls
+    assert "Точно удалить" in page._btn_tess_remove.text()
+    page._btn_tess_remove.click()
+    assert ("remove_tesseract",) in ctrl.calls
+    assert page._btn_tess_download.isHidden() is False  # now offered to download back
+
+    # download: button calls the controller, tesseract_done → state refreshed
+    page._btn_tess_download.click()
+    assert ("download_tesseract",) in ctrl.calls
+    assert page._tess_downloading is False
+    assert page._btn_tess_remove.isHidden() is False
+
+    # update check lives in «Система» now
+    page._btn_updates.click()
+    from PySide6.QtTest import QTest
+
+    QTest.qWait(600)
+    assert "Установлена версия" in page._updates_label.text()

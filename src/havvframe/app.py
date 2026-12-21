@@ -130,6 +130,8 @@ class HavvFrameApp(QObject):
     #: 0.4.6: bulk sell progress (done, total, name) / final results (list of dicts).
     batch_progress = Signal(int, int, str)
     batch_sell_done = Signal(object)
+    #: 0.5.0: Tesseract download/install finished (ok).
+    tesseract_done = Signal(bool)
     #: Emitted on the Qt main thread when a background readiness check finishes.
     selfcheck_done = Signal(object)
 
@@ -294,6 +296,7 @@ class HavvFrameApp(QObject):
     def start(self) -> None:
         """Start watchers and timers (call after the QApplication exists)."""
         self._tick_timer.start()
+        self._apply_tesseract_env()
         if self.config.overlay_enabled:
             self._start_ee_watcher()
         if self.config.inventory_source in ("auto", "alecaframe"):
@@ -1656,6 +1659,124 @@ class HavvFrameApp(QObject):
                 self._overlay.clear()
         self.notice.emit("Оверлей реликвий: " + ("вкл" if enabled else "выкл"))
         self.status_changed.emit()
+
+    # ---- 0.5.0: settings tabs — autostart, notifications, Tesseract ------------
+    def autostart_enabled(self) -> bool:
+        """Real state of the HKCU Run value (falls back to the config flag)."""
+        try:
+            from .core import autostart
+
+            return bool(autostart.is_enabled())
+        except Exception:  # noqa: BLE001
+            return bool(getattr(self.config, "autostart", False))
+
+    def set_autostart(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        try:
+            from .core import autostart
+
+            ok, message = autostart.set_enabled(enabled)
+        except Exception as exc:  # noqa: BLE001
+            ok, message = False, f"Автозапуск недоступен: {type(exc).__name__}"
+        if ok:
+            self.config.autostart = enabled
+            self._persist_config()
+            self.notice.emit(message)
+        else:
+            self.error.emit(message)
+        self.status_changed.emit()
+
+    def set_notifications_enabled(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if bool(getattr(self.config, "notifications_enabled", True)) == enabled:
+            return
+        self.config.notifications_enabled = enabled
+        self._persist_config()
+        self.notice.emit("Оповещения: " + ("вкл" if enabled else "выкл"))
+        self.status_changed.emit()
+
+    def tesseract_status(self) -> dict[str, Any]:
+        """0.5.0: what «Настройки → Система» needs for the OCR block."""
+        try:
+            from .vision.ocr import WindowsOcr
+
+            win_ocr = bool(WindowsOcr.is_available())
+        except Exception:  # noqa: BLE001
+            win_ocr = False
+        try:
+            from .core import tesseract_setup
+
+            installed = bool(tesseract_setup.is_installed())
+            size_mb = tesseract_setup.installed_size_mb() if installed else 0.0
+        except Exception:  # noqa: BLE001
+            installed, size_mb = False, 0.0
+        enabled = bool(getattr(self.config, "tesseract_enabled", True))
+        return {
+            "installed": installed,
+            "enabled": enabled,
+            "size_mb": size_mb,
+            "windows_ocr": win_ocr,
+            "usable": enabled and installed,
+            "any_ocr": win_ocr or (enabled and installed),
+        }
+
+    def _apply_tesseract_env(self) -> None:
+        try:
+            if bool(getattr(self.config, "tesseract_enabled", True)):
+                os.environ.pop("HAVVFRAME_DISABLE_TESSERACT", None)
+            else:
+                os.environ["HAVVFRAME_DISABLE_TESSERACT"] = "1"
+        except Exception:  # noqa: BLE001
+            pass
+
+    def set_tesseract_enabled(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if bool(getattr(self.config, "tesseract_enabled", True)) == enabled:
+            return
+        self.config.tesseract_enabled = enabled
+        self._apply_tesseract_env()
+        self._persist_config()
+        self.notice.emit("Tesseract (запасной OCR): " + ("вкл" if enabled else "выкл"))
+        self.status_changed.emit()
+
+    def remove_tesseract(self) -> bool:
+        """0.5.0: delete the bundled/downloaded Tesseract folder (~120 MB)."""
+        try:
+            from .core import tesseract_setup
+
+            ok, message = tesseract_setup.remove()
+        except Exception as exc:  # noqa: BLE001
+            ok, message = False, f"Не удалось удалить Tesseract: {type(exc).__name__}"
+        if ok:
+            self.notice.emit(message)
+        else:
+            self.error.emit(message)
+        self.status_changed.emit()
+        return ok
+
+    def download_tesseract(self) -> None:
+        """0.5.0: download Tesseract back (UB-Mannheim installer + rus model), async."""
+        def work() -> None:
+            ok = False
+            message = ""
+            try:
+                from .core import tesseract_setup
+
+                ok, message = tesseract_setup.download_and_install()
+            except Exception as exc:  # noqa: BLE001
+                ok, message = False, f"Не удалось скачать Tesseract: {type(exc).__name__}"
+            if ok:
+                self.notice.emit(message)
+            else:
+                self.error.emit(message)
+            try:
+                self.tesseract_done.emit(bool(ok))
+            except Exception:  # noqa: BLE001
+                pass
+
+        threading.Thread(
+            target=work, name="havvframe-tesseract-download", daemon=True
+        ).start()
 
     def _persist_config(self) -> None:
         try:

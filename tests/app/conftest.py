@@ -73,6 +73,7 @@ class FakeController:
             notice = Signal(str)
             error = Signal(str)
             selfcheck_done = Signal(object)
+            tesseract_done = Signal(bool)
 
         self._qobject = _Signals()
         self._signals = self._qobject
@@ -99,6 +100,10 @@ class FakeController:
     def selfcheck_done(self):
         return self._signals.selfcheck_done
 
+    @property
+    def tesseract_done(self):
+        return self._signals.tesseract_done
+
     # -- controller API used by MainWindow -----------------------------------
     def status(self) -> dict[str, Any]:
         return {
@@ -120,6 +125,57 @@ class FakeController:
     def set_overlay_enabled(self, enabled: bool) -> None:
         self.config.overlay_enabled = bool(enabled)
         self.calls.append(("set_overlay_enabled", bool(enabled)))
+
+    # -- 0.5.0: settings tabs (autostart / notifications / tesseract) ---------
+    def autostart_enabled(self) -> bool:
+        return bool(getattr(self.config, "autostart", False))
+
+    def set_autostart(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        self.config.autostart = enabled
+        self.calls.append(("set_autostart", enabled))
+
+    def set_notifications_enabled(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        self.config.notifications_enabled = enabled
+        self.calls.append(("set_notifications_enabled", enabled))
+
+    def tesseract_status(self) -> dict[str, Any]:
+        state = dict(getattr(self, "tesseract_state", None) or {})
+        base = {
+            "installed": False,
+            "enabled": bool(getattr(self.config, "tesseract_enabled", True)),
+            "size_mb": 0.0,
+            "windows_ocr": True,
+        }
+        base.update(state)
+        base["usable"] = bool(base["installed"] and base["enabled"])
+        base["any_ocr"] = bool(base["windows_ocr"] or base["usable"])
+        return base
+
+    def set_tesseract_enabled(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        self.config.tesseract_enabled = enabled
+        st = getattr(self, "tesseract_state", None)
+        if isinstance(st, dict):
+            st["enabled"] = enabled
+        self.calls.append(("set_tesseract_enabled", enabled))
+
+    def remove_tesseract(self) -> bool:
+        self.calls.append(("remove_tesseract",))
+        st = getattr(self, "tesseract_state", None)
+        if isinstance(st, dict):
+            st["installed"] = False
+            st["size_mb"] = 0.0
+        return True
+
+    def download_tesseract(self) -> None:
+        self.calls.append(("download_tesseract",))
+        st = getattr(self, "tesseract_state", None)
+        if isinstance(st, dict):
+            st["installed"] = True
+            st["size_mb"] = 120.0
+        self.tesseract_done.emit(True)
 
     def set_game_dir(self, path: str) -> None:
         self.config.game_dir = str(path or "").strip()
