@@ -127,6 +127,9 @@ class HavvFrameApp(QObject):
     order_action_done = Signal(str, bool, str)
     #: 0.4.4: a single item's quote was force-refreshed (item_id, PriceQuote|None).
     item_price_updated = Signal(str, object)
+    #: 0.4.6: bulk sell progress (done, total, name) / final results (list of dicts).
+    batch_progress = Signal(int, int, str)
+    batch_sell_done = Signal(object)
     #: Emitted on the Qt main thread when a background readiness check finishes.
     selfcheck_done = Signal(object)
 
@@ -1340,6 +1343,71 @@ class HavvFrameApp(QObject):
         """0.4.3: remove one order — ``DELETE /v2/order/{id}``."""
         self._market_order_work("delete", lambda acc: acc.delete_order(order_id))
 
+    def market_batch_sell(self, items: list[dict[str, Any]]) -> None:
+        """0.4.6: create one visible sell order per selected item (worker thread).
+
+        ``items``: ``[{"item_id", "name", "platinum", "quantity", "visible"}]``.
+        Orders are created one by one with a small pause (WFM allows ~3 writes/s);
+        every result is collected — a failure on one item does not stop the rest.
+        """
+        clean: list[dict[str, Any]] = []
+        for it in items or []:
+            if not isinstance(it, dict):
+                continue
+            iid = str(it.get("item_id") or "")
+            if not iid:
+                continue
+            try:
+                clean.append(
+                    {
+                        "item_id": iid,
+                        "name": str(it.get("name") or iid),
+                        "platinum": int(it.get("platinum") or 0),
+                        "quantity": int(it.get("quantity") or 1),
+                        "visible": bool(it.get("visible", True)),
+                    }
+                )
+            except (TypeError, ValueError):
+                continue
+        if not clean:
+            return
+        acc = self.account
+        if acc is None:
+            self.error.emit("Warframe.Market: аккаунт недоступен")
+            self.batch_sell_done.emit([])
+            return
+
+        def work() -> None:
+            results: list[dict[str, Any]] = []
+            total = len(clean)
+            for i, it in enumerate(clean):
+                try:
+                    self.batch_progress.emit(i, total, str(it["name"]))
+                except Exception:  # noqa: BLE001
+                    pass
+                if i:
+                    time.sleep(0.35)  # stay below the WFM write rate limit (~3 req/s)
+                try:
+                    order = acc.create_sell_order(
+                        it["item_id"], it["platinum"], it["quantity"], visible=it["visible"]
+                    )
+                    results.append(
+                        {"item_id": it["item_id"], "name": it["name"], "ok": True, "message": "", "order": order}
+                    )
+                except Exception as exc:  # noqa: BLE001 - user-facing message
+                    results.append(
+                        {
+                            "item_id": it["item_id"],
+                            "name": it["name"],
+                            "ok": False,
+                            "message": str(exc) or type(exc).__name__,
+                            "order": None,
+                        }
+                    )
+            self._account_result.emit("batch_sell", {"results": results})
+
+        threading.Thread(target=work, name="havvframe-batch-sell", daemon=True).start()
+
     def market_refresh_item_price(self, item_id: str) -> None:
         """0.4.4: force-refresh one item's quote — «Обновить цену» in the sell dialog.
 
@@ -1393,6 +1461,26 @@ class HavvFrameApp(QObject):
             log.info("market account: order action failed (%s)", action)
             self.error.emit(f"Warframe.Market: {message}")
             self._emit_order_action(action, False, message)
+        elif kind == "batch_sell":
+            payload = data if isinstance(data, dict) else {}
+            results = payload.get("results") if isinstance(payload.get("results"), list) else []
+            ok_n = sum(1 for r in results if isinstance(r, dict) and r.get("ok"))
+            bad = [r for r in results if isinstance(r, dict) and not r.get("ok")]
+            log.info("market account: batch sell — %d of %d ok", ok_n, len(results))
+            if bad:
+                names = ", ".join(str(r.get("name") or r.get("item_id") or "?") for r in bad[:3])
+                self.error.emit(
+                    f"Warframe.Market: выставлено {ok_n} из {len(results)}; не получилось: {names}"
+                )
+            else:
+                self.notice.emit(f"Warframe.Market: выставлено ордеров: {ok_n}")
+            try:
+                self.batch_sell_done.emit(results)
+            except Exception:  # noqa: BLE001
+                pass
+            if ok_n:
+                self.refresh_my_orders()
+            return
         elif kind == "price":
             payload = data if isinstance(data, dict) else {}
             self.item_price_updated.emit(str(payload.get("item_id") or ""), payload.get("quote"))

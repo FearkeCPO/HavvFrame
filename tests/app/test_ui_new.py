@@ -961,46 +961,154 @@ def test_sell_dialog_delete_needs_second_click(new_window):
         dlg.close()
 
 
-def test_inventory_sell_button_opens_dialog_or_login_page(new_window):
+# --------------------------------------------------------------------------- 0.4.6: selection + bulk sell
+def test_inventory_selection_bar_and_sell(new_window):
+    from PySide6.QtWidgets import QPushButton
+
     w = new_window
     page = w._inventory_page
     ctrl = w._controller
-    from PySide6.QtWidgets import QPushButton
-
-    ctrl.market = _M({"p1": _Q(8)})
+    ctrl.market = _M({"p1": _Q(4), "p2": _Q(9)})
     ctrl.my_sell_orders_for = lambda item_id: []
     ctrl.market_account_status = lambda: {"available": True, "logged_in": False, "orders": 0}
-    page._all_rows = [{"id": "p1", "ru_name": "Бёрстон Прайм: Приёмник", "count": 3, "ducats": 15}]
+    page._all_rows = [
+        {"id": "p1", "ru_name": "Бёрстон Прайм: Приёмник", "count": 2, "ducats": 15},
+        {"id": "p2", "ru_name": "Брэйтон Прайм (Чертеж)", "count": 1, "ducats": 25},
+    ]
     page._rebuild()
-    btns = [b for b in page._scroll.widget().findChildren(QPushButton) if b.objectName() == "sellBtn"]
-    assert len(btns) == 1 and btns[0].text() == "Продать"
-    btns[0].click()
-    assert w._current == "market"  # not logged in -> the Market page (login)
+    # 0.4.6: no per-item «Продать» buttons any more — click selects
+    assert [b for b in page._scroll.widget().findChildren(QPushButton) if b.objectName() == "sellBtn"] == []
+    assert page._sel_bar.isHidden() is True
+    assert page._size_sel.isHidden() is False
 
-    # logged in: the button opens the sell dialog at our realistic price
+    row1 = page._item_widgets["p1"][0]
+    row1.clicked.emit()
+    assert row1.property("selected") is True
+    assert page._selected == {"p1"}
+    assert page._sel_bar.isHidden() is False
+    assert page._size_sel.isHidden() is True  # «Вид:» replaced by the selection bar
+    assert page._size_caption.isHidden() is True
+    assert page._sel_label.text() == "Выбрано: 1 предмет"
+    assert page._sel_total.text() == "≈ 8 пл."  # 4 пл. × 2 шт.
+    assert page._btn_sell_selected.text() == "Продать (1)"
+
+    row2 = page._item_widgets["p2"][0]
+    row2.clicked.emit()
+    assert page._sel_label.text() == "Выбрано: 2 предмета"
+    assert page._sel_total.text() == "≈ 17 пл."  # 4×2 + 9×1
+    assert page._btn_sell_selected.text() == "Продать (2)"
+
+    # not logged in -> the Market page (login)
+    page._btn_sell_selected.click()
+    assert w._current == "market"
     w.show_page("inventory")
+
+    # logged in, 2+ selected -> BatchSellDialog (same total)
     ctrl.market_account_status = lambda: {
         "available": True, "logged_in": True, "name": "Tenno", "verified": True, "orders": 0,
     }
     page.sync_account()
-    btns = [b for b in page._scroll.widget().findChildren(QPushButton) if b.objectName() == "sellBtn"]
-    btns[0].click()
-    dlg = page._sell_dialog
-    assert dlg is not None and dlg._item_id == "p1"
-    assert dlg._price_spin.value() == 8
+    page._btn_sell_selected.click()
+    dlg = page._batch_dialog
+    assert dlg is not None and [it["item_id"] for it in dlg._items] == ["p1", "p2"]
+    assert "17" in dlg._total.text()
     dlg.close()
+    page._batch_dialog = None
 
-    # cards get the button too (medium grid)
+    # single selection -> the usual SellDialog at our realistic price
+    page._item_widgets["p2"][0].clicked.emit()  # deselect p2 -> only p1
+    assert page._selected == {"p1"}
+    page._btn_sell_selected.click()
+    sd = page._sell_dialog
+    assert sd is not None and sd._item_id == "p1" and sd._price_spin.value() == 4
+    sd.close()
+    page._sell_dialog = None
+
+    # «Снять выделение» -> the «Вид:» switcher comes back
+    page._btn_clear_sel.click()
+    assert page._selected == set()
+    assert page._sel_bar.isHidden() is True
+    assert page._size_sel.isHidden() is False
+
+    # grid (cards): clicking a card selects it too
     page._size_sel.set_value("medium", emit=True)
-    btns = [b for b in page._scroll.widget().findChildren(QPushButton) if b.objectName() == "sellBtn"]
-    assert len(btns) >= 1
-    page._size_sel.set_value("small", emit=True)
+    card = page._item_widgets["p2"][0]
+    card.clicked.emit()
+    assert page._selected == {"p2"} and card.property("selected") is True
+    assert page._sel_bar.isHidden() is False
+    assert page._sel_label.text() == "Выбрано: 1 предмет"
 
-    # «Прайм хлам»-only for now: no sell button in «Моды»
+    # switching tab clears the selection
     page.set_tab("mods")
-    page._all_rows = [{"id": "p1", "ru_name": "Бёрстон Прайм: Приёмник", "count": 3}]
-    page._rebuild()
-    assert page._make_sell_button({"id": "p1"}) is None
+    assert page._selected == set()
+    assert page._sel_bar.isHidden() is True
+
+
+def test_batch_sell_dialog_builds_orders_and_reports(new_window):
+    from havvframe.ui.batch_sell_dialog import BatchSellDialog
+
+    w = new_window
+    ctrl = w._controller
+    ctrl.my_sell_orders_for = lambda item_id: []
+    calls = []
+    ctrl.market_batch_sell = lambda items: calls.append(items)
+    items = [
+        {"item_id": "p1", "name": "Бёрстон Прайм: Приёмник", "count": 2, "price": 4},
+        {"item_id": "p2", "name": "Брэйтон Прайм (Чертеж)", "count": 1, "price": 9},
+    ]
+    dlg = BatchSellDialog(ctrl, items, parent=w)
+    try:
+        assert dlg._btn_sell.text() == "Выставить 2 ордера"
+        assert "17" in dlg._total.text()
+        assert [s.value() for _it, s, _l in dlg._spins] == [4, 9]
+        dlg._spins[0][1].setValue(5)
+        assert "19" in dlg._total.text()  # 5×2 + 9×1
+        dlg._btn_sell.click()
+        assert calls == [[
+            {"item_id": "p1", "name": "Бёрстон Прайм: Приёмник", "platinum": 5, "quantity": 2, "visible": True},
+            {"item_id": "p2", "name": "Брэйтон Прайм (Чертеж)", "platinum": 9, "quantity": 1, "visible": True},
+        ]]
+        assert dlg._busy is True and dlg._btn_sell.isEnabled() is False
+        dlg._on_progress(0, 2, "Бёрстон Прайм: Приёмник")
+        assert "1 из 2" in dlg._status.text()
+        dlg._on_done([
+            {"item_id": "p1", "name": "Бёрстон Прайм: Приёмник", "ok": True, "message": ""},
+            {"item_id": "p2", "name": "Брэйтон Прайм (Чертеж)", "ok": False, "message": "Достигнут лимит ордеров"},
+        ])
+        assert dlg._done is True
+        assert dlg._btn_sell.text() == "Закрыть"
+        assert "1 из 2" in dlg._status.text() and "лимит ордеров" in dlg._status.text()
+    finally:
+        dlg.close()
+
+
+def test_batch_sell_dialog_skips_items_already_on_sale(new_window):
+    from havvframe.ui.batch_sell_dialog import BatchSellDialog
+
+    w = new_window
+    ctrl = w._controller
+    existing = [
+        {"id": "o1", "itemId": "p1", "type": "sell", "platinum": 4, "quantity": 1, "visible": True}
+    ]
+    ctrl.my_sell_orders_for = lambda item_id: existing if item_id == "p1" else []
+    calls = []
+    ctrl.market_batch_sell = lambda items: calls.append(items)
+    dlg = BatchSellDialog(
+        ctrl,
+        [
+            {"item_id": "p1", "name": "Бёрстон Прайм: Приёмник", "count": 2, "price": 4},
+            {"item_id": "p2", "name": "Брэйтон Прайм (Чертеж)", "count": 1, "price": 9},
+        ],
+        parent=w,
+    )
+    try:
+        assert dlg._listed == {"p1"}
+        assert len(dlg._spins) == 1  # only p2 gets a price spin
+        assert dlg._btn_sell.text() == "Выставить 1 ордер"
+        dlg._btn_sell.click()
+        assert [it["item_id"] for it in calls[0]] == ["p2"]
+    finally:
+        dlg.close()
 
 
 # --------------------------------------------------------------------------- 0.4.4: «Мои ордера» rows

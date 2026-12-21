@@ -366,3 +366,28 @@ def price_legend() -> QLabel:
     lab.setObjectName("muted")
     lab.setStyleSheet("font-size: 11.5px;")
     return lab
+
+
+class SelectableFrame(QFrame):
+    """0.4.6: a clickable inventory row/card (click toggles the sell selection)."""
+
+    clicked = Signal()
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+
+    def mouseReleaseEvent(self, ev: Any) -> None:  # noqa: N802
+        try:
+            from PySide6.QtCore import QPointF
+
+            pos = ev.position() if hasattr(ev, "position") else QPointF(ev.pos())
+            if ev.button() == Qt.MouseButton.LeftButton and self.rect().contains(pos.toPoint()):
+                self.clicked.emit()
+        except Exception:
+            pass
+        try:
+            super().mouseReleaseEvent(ev)
+        except Exception:
+            pass

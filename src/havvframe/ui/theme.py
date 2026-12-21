@@ -134,6 +134,11 @@ QFrame#row {{ background: transparent; border: none; border-bottom: 1px solid {B
 QFrame#row:hover {{ background: {BG_CARD_HOVER}; }}
 QFrame#row[listed="true"] {{ background: #12262c; border-left: 2px solid #399fb9; }}
 QFrame#row[listed="true"]:hover {{ background: #16313a; }}
+QFrame#row[selected="true"] {{ background: {BG_ACTIVE}; border-left: 2px solid {GOLD_BRIGHT}; }}
+QFrame#row[selected="true"]:hover {{ background: #263348; }}
+QFrame#row[listed="true"][selected="true"] {{ background: {BG_ACTIVE}; border-left: 2px solid {GOLD_BRIGHT}; }}
+QFrame#card[selected="true"] {{ background: {BG_ACTIVE}; border: 1px solid {GOLD_BRIGHT}; }}
+QFrame#card[listed="true"][selected="true"] {{ background: {BG_ACTIVE}; border: 1px solid {GOLD_BRIGHT}; }}
 QLabel#pageTitle {{ color: {TEXT}; font-size: 25px; font-weight: 700; }}
 QLabel#pageSub {{ color: {TEXT_DIM}; font-size: 12px; }}
 QLabel#field {{ color: {TEXT_DIM}; font-size: 12px; }}

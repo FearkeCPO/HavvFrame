@@ -296,3 +296,73 @@ def test_market_refresh_item_price_emits(wait_until, temp_data_dir, qapp):
         assert app._my_orders == []  # a price refresh does not touch the orders
     finally:
         app.shutdown()
+
+
+# --------------------------------------------------------------------------- 0.4.6: batch sell
+ORDER_B = {"id": "ord1", "itemId": "i1", "type": "sell", "platinum": 8, "quantity": 2, "visible": True}
+
+
+def test_market_batch_sell_creates_orders_and_reports(wait_until, temp_data_dir, qapp):
+    second = {**ORDER_B, "id": "ord2", "itemId": "i2", "platinum": 5, "quantity": 1}
+    session = _Session(
+        [
+            _Resp(201, {"data": ORDER_B}),
+            _Resp(201, {"data": second}),
+            _Resp(200, {"data": [ORDER_B, second]}),
+        ]
+    )
+    app = _account_app(temp_data_dir, session)
+    try:
+        progress: list[tuple] = []
+        done: list = []
+        notices: list[str] = []
+        app.batch_progress.connect(lambda i, t, n: progress.append((i, t, n)))
+        app.batch_sell_done.connect(done.append)
+        app.notice.connect(notices.append)
+        app.market_batch_sell(
+            [
+                {"item_id": "i1", "name": "A", "platinum": 8, "quantity": 2},
+                {"item_id": "i2", "name": "B", "platinum": 5, "quantity": 1},
+            ]
+        )
+        assert wait_until(lambda: bool(done) and app._orders_fetched_at is not None, timeout=8.0)
+        assert [r["ok"] for r in done[0]] == [True, True]
+        assert progress == [(0, 2, "A"), (1, 2, "B")]
+        posts = [c for c in session.calls if c["method"] == "POST"]
+        assert [
+            (p["json"]["itemId"], p["json"]["platinum"], p["json"]["quantity"], p["json"]["visible"])
+            for p in posts
+        ] == [("i1", 8, 2, True), ("i2", 5, 1, True)]
+        assert any("выставлено ордеров: 2" in n for n in notices)
+        assert [o["id"] for o in app.my_sell_orders_for("i1")] == ["ord1"]
+    finally:
+        app.shutdown()
+
+
+def test_market_batch_sell_partial_failure(wait_until, temp_data_dir, qapp):
+    session = _Session(
+        [
+            _Resp(201, {"data": ORDER_B}),
+            _Resp(400, {"error": {"request": ["app.order.error.exceededOrderLimit"]}}),
+            _Resp(200, {"data": [ORDER_B]}),
+        ]
+    )
+    app = _account_app(temp_data_dir, session)
+    try:
+        done: list = []
+        errors: list[str] = []
+        app.batch_sell_done.connect(done.append)
+        app.error.connect(errors.append)
+        app.market_batch_sell(
+            [
+                {"item_id": "i1", "name": "A", "platinum": 8, "quantity": 2},
+                {"item_id": "i2", "name": "B", "platinum": 5, "quantity": 1},
+            ]
+        )
+        assert wait_until(lambda: bool(done), timeout=8.0)
+        res = done[0]
+        assert res[0]["ok"] is True and res[1]["ok"] is False
+        assert "лимит ордеров" in res[1]["message"]
+        assert any("выставлено 1 из 2" in e for e in errors)
+    finally:
+        app.shutdown()

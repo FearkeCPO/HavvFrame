@@ -1102,3 +1102,56 @@ docs/dev/reward_hud_incident_2325.md, docs/dev/ocr_timing_forensics.md.
   Чистый клон — 654 passed, 11 skipped.
 - **Скриншоты**: ui_inventory_subicons.png (72 предмета: у частей — значки частей, у чертежей —
   Blueprint, «?» нет), ui_inventory_large_grid.png, ui_market_orders.png (обновлены).
+
+
+## 40. v0.4.6 (2026-12-21): выбор предметов кликом, панель «Выбрано: N · ≈ X пл. · Продать (N)», массовая продажа
+
+Фидбек 0.4.5: «мне не нравится кнопка продать, я бы хотел по-другому: пользователь может нажать на
+карточку с предметом, она выделится. Когда есть хотя бы 1 выделенный предмет, менюшка „вид“ заменяется
+на меню: выбрано предметов: x, „Продать“ (кнопка), и примерная стоимость в платине (если учитывать
+число предметов, например выделен Брэйтон Прайм Чертеж — он стоит 1 платину, но их два, значит в
+подсчёт пойдёт сразу две штуки)».
+- **Кнопки «Продать» у строк/карточек удалены** (`_make_sell_button`/`_on_sell_clicked` → удалены);
+  `widgets.SelectableFrame` (QFrame + `clicked` по левому клику, cursor pointing-hand, WA_Hover) —
+  строки и карточки теперь `SelectableFrame`; `_on_item_clicked(row)` — toggle id в `self._selected`,
+  обновляет `selected`-property у виджетов (`_item_widgets: id → [widgets]`) и панель; tooltip
+  «… · клик — выбрать для продажи».
+- **Панель выбора**: в `bottom_row` рядом с `SizeSelector` — `_sel_bar` (скрыт): `_sel_label` «Выбрано:
+  N предмет(а/ов)» (склонение `_plural`), `_sel_total` «≈ X пл.» (+ «(без цены: k)» если у части
+  выбранных нет котировки; «≈ —» если всех нет), `_btn_sell_selected` «Продать (N)» (`primary`),
+  `_btn_clear_sel` «Снять выделение» (`ghost`). При непустом выделении `_sel_bar.show()`,
+  `_size_caption`/`_size_sel.hide()`; при пустом — наоборот. Сумма = Σ `_unit_price(id)` × count по
+  `_all_rows` (все копии: 1 пл. × 2 шт. = 2 пл.).
+- `_rebuild`: `_item_widgets = {}` + `_update_selection_bar()` в конце; при сборке widget ставится
+  `selected` если id в `_selected` (выделение переживает сортировку/поиск/смену вида). `reload()` →
+  `_selected.clear()` (смена вкладки/перезагрузка инвентаря). `_on_batch_done(results)` — успешно
+  выставленные (`ok`) id убираются из выделения; к `controller.batch_sell_done` подключено в `__init__`.
+- **`_on_sell_selected`**: не вошёл → `my_orders_requested` (Market page); 1 selected → прежний
+  `SellDialog` (`_unit_price` → цена по умолчанию), 2+ → `BatchSellDialog`.
+- **`ui/batch_sell_dialog.py::BatchSellDialog(controller, items, parent)`** (`items`: item_id, name,
+  count, price): заголовок «Продать выбранное», подпись «Выбрано предметов: N · будет выставлено
+  ордеров: M · уже на продаже (пропуск): k»; scroll-список строк `QFrame#orderRow`: имя, «×N шт. ·
+  наша цена: P пл.» / «уже выставлен — пропустить», QSpinBox 1..900000 (default — наша цена),
+  «= P×N пл.»; «Итого ≈ X пл. · по нашей цене; количество = сколько у тебя есть»; кнопки «Выставить N
+  ордер(а/ов)» / «Отмена». Уже выставленные (`controller.my_sell_orders_for` → непусто) — без спинбокса,
+  бейдж «на продаже», пропускаются. Клик → `market_batch_sell([{item_id,name,platinum,quantity,visible}] )`,
+  кнопки/spin'ы блокируются, `batch_progress` → «Выставляю ордера: 2 из 3 — имя…», `batch_sell_done` →
+  «Готово: выставлено ордеров: K из N.» + «• имя: ошибка» по неудачным; кнопка → «Закрыть», `_done`.
+- **`app.py`**: сигналы `batch_progress(int,int,str)`, `batch_sell_done(object)`; `market_batch_sell(items)`
+  — поток: на каждый item `batch_progress(i,total,name)`, `time.sleep(0.35)` перед следующими,
+  `acc.create_sell_order(item_id, platinum, quantity, visible)`; ошибка по одному не останавливает
+  остальные; `_account_result("batch_sell", {"results": [...]})`; `_handle_account_result` kind
+  `batch_sell`: notice «выставлено ордеров: K» (все ок) / error «выставлено K из N; не получилось: …»,
+  `batch_sell_done.emit(results)`, `refresh_my_orders()` если K>0.
+- **QSS**: `QFrame#row[selected="true"]` (BG_ACTIVE, border-left 2px GOLD_BRIGHT), `:hover`, в т.ч.
+  `[listed="true"][selected="true"]`; `QFrame#card[selected="true"]` (BG_ACTIVE, border 1px GOLD_BRIGHT),
+  `[listed="true"][selected="true"]`.
+- **Тесты**: −старый `test_inventory_sell_button_opens_dialog_or_login_page`, +5 →
+  `test_inventory_selection_bar_and_sell` (нет sellBtn; клик → selected/панель; счёт и сумма «≈ 8 пл.» →
+  «≈ 17 пл.»; не вошёл → Market; 2+ → BatchSellDialog; 1 → SellDialog; «Снять выделение»; карточки;
+  смена вкладки), `test_batch_sell_dialog_builds_orders_and_reports`, `test_batch_sell_dialog_skips_items_
+  already_on_sale`, app: `test_market_batch_sell_creates_orders_and_reports`,
+  `test_market_batch_sell_partial_failure`. Итог: 668 passed, 1 skipped; чистый клон — 658 passed,
+  11 skipped.
+- **Скриншоты**: ui_inventory_selection.png (карточки: 3 выбрано, ≈ 27 пл., «Продать (3)»),
+  ui_batch_sell_dialog.png, ui_inventory_selection_list.png (список).
