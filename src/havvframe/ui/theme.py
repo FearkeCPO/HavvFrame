@@ -161,6 +161,8 @@ QSpinBox {{
     padding: 5px 7px; min-width: 96px;
 }}
 QSpinBox:focus {{ border-color: {GOLD_DIM}; }}
+QSpinBox::up-button, QSpinBox::down-button {{ width: 0px; height: 0px; border: none; background: transparent; }}
+QSpinBox::up-arrow, QSpinBox::down-arrow {{ width: 0px; height: 0px; image: none; }}
 QScrollArea {{ border: none; background: transparent; }}
 QScrollArea > QWidget > QWidget {{ background: transparent; }}
 QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}

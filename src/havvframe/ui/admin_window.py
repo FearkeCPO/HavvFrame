@@ -51,6 +51,8 @@ QLineEdit { background: #0f141d; color: #e8e2d2; border: 1px solid #3a465a; bord
 QLineEdit:focus { border-color: #c8aa69; }
 QSpinBox { background: #0f141d; color: #e8e2d2; border: 1px solid #3a465a; border-radius: 6px; padding: 4px 6px; min-width: 96px; }
 QSpinBox:focus { border-color: #c8aa69; }
+QSpinBox::up-button, QSpinBox::down-button { width: 0px; height: 0px; border: none; background: transparent; }
+QSpinBox::up-arrow, QSpinBox::down-arrow { width: 0px; height: 0px; image: none; }
 QScrollArea { border: none; background: transparent; }
 QScrollArea > QWidget > QWidget { background: #0e121a; }
 """

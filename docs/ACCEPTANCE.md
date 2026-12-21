@@ -1518,3 +1518,16 @@ WFM); на скриншоте дважды написано количество
   период, meta goal_notify); `_maybe_daily_report_notice` в `_on_tick` → «Отчёт за вчера: …».
 - Тесты: +4 → 715 passed, 1 skipped; чистый клон — 705 passed, 11 skipped.
 - Скриншот ui_report.png обновлён.
+
+
+## 55. v0.6.8 (2026-12-21): QSpinBox без кнопок-«квадратиков» во всех стилях
+
+Запрос: «у текстового поля два квадратика — кнопки, некрасивые и бесполезные, убери их».
+- `theme.QSS` (+ `admin_window._STYLE`, `dialogs._DIALOG_STYLE`): `QSpinBox::up-button, ::down-button`
+  `width:0; height:0; border:none; background:transparent;` и `::up-arrow, ::down-arrow`
+  `width:0; height:0; image:none;`. До этого правило было только в `_DIALOG_STYLE`, поэтому в
+  «Настройках» (сдвиг HUD), «Инвентаре» (порог), «Отчётности» (цели, ручная сумма) и админке
+  рисовались квадратные кнопки шага.
+- Тест `test_spinbox_step_buttons_hidden_in_all_stylesheets` (все три стиля содержат правило);
+  итог 716 passed, 1 skipped; чистый клон — 706 passed, 11 skipped.
+- Скриншот ui_report.png обновлён.

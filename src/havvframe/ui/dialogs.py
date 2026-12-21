@@ -62,7 +62,8 @@ QPushButton#primary:hover { background: #4a3b1c; }
 QPushButton:disabled { color: #6b7382; background: #161c27; border-color: #242d3b; }
 QSpinBox { background: #0e141e; color: #e8e2d2; border: 1px solid #3a465a; border-radius: 7px; padding: 4px 6px; min-width: 90px; }
 QSpinBox:focus { border-color: #c8aa69; }
-QSpinBox::up-button, QSpinBox::down-button { width: 0px; border: none; }
+QSpinBox::up-button, QSpinBox::down-button { width: 0px; height: 0px; border: none; background: transparent; }
+QSpinBox::up-arrow, QSpinBox::down-arrow { width: 0px; height: 0px; image: none; }
 QCheckBox { color: #e8e2d2; spacing: 8px; }
 """
 

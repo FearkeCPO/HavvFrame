@@ -1970,3 +1970,15 @@ def test_report_goals_and_manual_ops(new_window):
     page._btn_manual_pl.click()
     assert manual and manual[0] == (-25, "purchase", "Слоты", "")
     assert page._manual_pl_item.text() == ""
+
+
+# --------------------------------------------------------------------------- 0.6.8: без «квадратиков» у spinbox
+def test_spinbox_step_buttons_hidden_in_all_stylesheets(qapp):
+    """0.6.8: up/down-кнопки QSpinBox скрыты во всех стилях (тема, админка, диалоги)."""
+    from havvframe.ui import admin_window, dialogs
+    from havvframe.ui.theme import QSS
+
+    for sheet in (QSS, admin_window._STYLE, dialogs._DIALOG_STYLE):
+        assert "QSpinBox::up-button" in sheet and "QSpinBox::down-button" in sheet
+        assert "QSpinBox::up-arrow" in sheet and "QSpinBox::down-arrow" in sheet
+        assert "width: 0px" in sheet
