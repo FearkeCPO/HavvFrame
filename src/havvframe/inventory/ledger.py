@@ -81,6 +81,12 @@ class InventoryLedger:
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS ledger_meta (key TEXT PRIMARY KEY, value TEXT)"
         )
+        # 0.6.4: платиновые операции (продажи WFM; позже — покупки/трейды) для дневного отчёта.
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS ledger_plat ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, delta INTEGER, category TEXT, "
+            "item TEXT, qty INTEGER, unit_price INTEGER, source TEXT, note TEXT)"
+        )
 
     # ------------------------------------------------------------------ helpers
     def _meta(self) -> dict[str, Any]:
@@ -176,7 +182,7 @@ class InventoryLedger:
             new_pending = new.get("pending") or {}
             started = [r for r in new_pending if r not in old_pending]
             claimed = [r for r in old_pending if r not in new_pending]
-            if recipes and (started or claimed):
+            if recipes:
                 from ..core.catalog import normalize_game_ref
 
                 def _norm(value: Any) -> str:
@@ -216,6 +222,42 @@ class InventoryLedger:
                             num = int(info.get("num") or 1)
                             craft[i] = ("craft_claim", f"крафт готов: {res_ref.rsplit('/', 1)[-1]} ×{num}")
                             break
+
+                # 0.6.4: крафт без pending — по диффам одного снимка: чертёж и все ингредиенты
+                # ушли в минус, а результат пришёл в плюс (успел начать и забрать между снимками).
+                negative: dict[str, list[int]] = {}
+                positive: dict[str, list[int]] = {}
+                for i, (sec, rf, d) in enumerate(diffs):
+                    if i in taken:
+                        continue
+                    (negative if d < 0 else positive).setdefault(_norm(rf), []).append(i)
+                for bp, info in recipes.items():
+                    if not isinstance(info, Mapping):
+                        continue
+                    nbp = _norm(bp)
+                    if nbp not in negative:
+                        continue
+                    res_ref = _norm(info.get("result") or "")
+                    if not res_ref or res_ref not in positive:
+                        continue
+                    ing = [
+                        _norm(x[0] if isinstance(x, (list, tuple)) else x)
+                        for x in (info.get("ingredients") or [])
+                    ]
+                    if not ing or not all(r in negative for r in ing):
+                        continue
+                    idxs = [negative[nbp][0]] + [negative[r][0] for r in ing] + [positive[res_ref][0]]
+                    if any(i in taken for i in idxs):
+                        continue
+                    label = res_ref.rsplit("/", 1)[-1]
+                    for i in idxs[:-1]:
+                        taken.add(i)
+                        craft[i] = ("craft_start", f"крафт: {label}")
+                    taken.add(idxs[-1])
+                    craft[idxs[-1]] = (
+                        "craft_claim",
+                        f"крафт готов: {label} ×{int(info.get('num') or 1)}",
+                    )
 
             for i, (section, ref, d) in enumerate(diffs):
                 changed += 1
@@ -377,6 +419,52 @@ class InventoryLedger:
             "last_snapshot_source": meta.get("source"),
             "has_state": bool(items),
         }
+
+    def add_plat(
+        self,
+        delta: int,
+        category: str = "trade",
+        item: str = "",
+        qty: int = 0,
+        unit_price: int = 0,
+        source: str = "wfmarket",
+        note: str = "",
+        ts: Optional[float] = None,
+    ) -> int:
+        """0.6.4: записать платиновую операцию (доход/расход) для будущего дневного отчёта."""
+        when = float(self._clock() if ts is None else ts)
+        try:
+            d = int(delta)
+        except (TypeError, ValueError):
+            return 0
+        if d == 0:
+            return 0
+        with self.db.transaction():
+            self.db.execute(
+                "INSERT INTO ledger_plat (ts, delta, category, item, qty, unit_price, source, note) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (when, d, str(category or "other"), str(item or ""), int(qty or 0),
+                 int(unit_price or 0), str(source or ""), str(note or "")),
+            )
+        try:
+            return int((self.db.query_one("SELECT last_insert_rowid() AS id") or {}).get("id") or 0)
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def plat_tx(self, limit: int = 100) -> list[dict[str, Any]]:
+        try:
+            lim = max(1, min(1000, int(limit)))
+        except (TypeError, ValueError):
+            lim = 100
+        try:
+            rows = self.db.query(
+                "SELECT id, ts, delta, category, item, qty, unit_price, source, note "
+                "FROM ledger_plat ORDER BY ts DESC, id DESC LIMIT ?",
+                (lim,),
+            )
+            return [dict(r) for r in rows]
+        except Exception:  # noqa: BLE001
+            return []
 
     def events(self, limit: int = 20) -> list[dict[str, Any]]:
         try:

@@ -1451,3 +1451,21 @@ WFM); на скриншоте дважды написано количество
 - **Тесты**: +3 → 698 passed, 1 skipped; чистый клон — 688 passed, 11 skipped.
 - **Smoke**: реальные pending (10 рецептов, включая EmberPrimeBlueprint, BronzeSpectreBlueprint)
   найдены в recipes; BronzeSpectreBlueprint → BronzeSpectre ×10, Salvage 7500 + Ferrite 5000.
+
+
+## 51. v0.6.4 (2026-12-21): LedgerX — продажи WFM, крафт без pending, relic_open по наличию
+
+Продолжение плана «приоритет 1 — точность учёта».
+- **Продажи WFM**: `_ledger_wf_orders_changed(new_orders)` (сравнение с прошлым списком sell-ордеров:
+  исчез → sold=qty; qty уменьшилась → продано old−new) → `_ledger_wf_sale(order, sold)`: −sold
+  предмета; если в «Сверке» есть недостача ровно −sold → `resolve_event(..., "sale")` (без двойного
+  списания), иначе `add_event("sale", "wfmarket")`; `ledger.add_plat` → `ledger_plat` (delta=price×sold,
+  category prime_junk|trade); notice; view refresh в ledgerx. Свои снятия: `_wf_delete_pending` →
+  `_wf_order_removed` (order_ok/order_err). `_maybe_poll_orders` в `_on_tick` (раз в 120 c, quiet).
+- **Крафт без pending**: в `apply_snapshot`, если у рецепта чертёж+все ингредиенты в минусе и результат
+  в плюсе → `craft_start`/`craft_claim`; без результата — не крафт (в «Сверке»).
+- **relic_open**: при нескольких кандидатах — фильтр по owned (`state` > 0); ровно один → списываем.
+- **ledger_plat**: `add_plat`, `plat_tx`; таблица `ledger_plat(ts, delta, category, item, qty,
+  unit_price, source, note)` под будущий дневной отчёт. UI журнал: `sale` → «продажа WFM».
+- **Тесты**: +8 → 706 passed, 1 skipped; чистый клон — 696 passed, 11 skipped
+  (core: craft inferred w/o pending, needs result, plat_tx; app `test_ledger_sales_app.py`: 5 тестов).

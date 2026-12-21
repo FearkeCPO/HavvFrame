@@ -926,6 +926,7 @@ class SettingsPage(QWidget):
                 "relic_open": "открытие релика",
                 "craft_start": "крафт (старт)",
                 "craft_claim": "крафт (готово)",
+                "sale": "продажа WFM",
                 "snapshot": "сверка снимка",
                 "manual": "вручную",
                 "craft": "крафт",

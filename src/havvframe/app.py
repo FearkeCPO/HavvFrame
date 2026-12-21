@@ -216,6 +216,10 @@ class HavvFrameApp(QObject):
         self._my_orders: list[dict[str, Any]] = []
         self._orders_fetched_at: Optional[int] = None
         self._orders_quiet = False
+        # 0.6.4: продажи WFM → LedgerX; какие ордера сняли мы сами (не продажа)
+        self._wf_order_removed: set[str] = set()
+        self._wf_delete_pending: Optional[str] = None
+        self._last_orders_poll = 0.0
         try:
             self.account = MarketAccount(
                 limiter=getattr(self.market, "limiter", None),
@@ -964,6 +968,26 @@ class HavvFrameApp(QObject):
             self._check_inventory_health()
         except Exception:  # noqa: BLE001
             log.debug("inventory health check failed", exc_info=True)
+        try:
+            self._maybe_poll_orders()
+        except Exception:  # noqa: BLE001
+            log.debug("orders poll failed", exc_info=True)
+
+    def _maybe_poll_orders(self) -> None:
+        """0.6.4: раз в ~2 мин обновлять свои ордера, чтобы замечать продажи."""
+        if self._shutdown or not self._account_user:
+            return
+        acc = self.account
+        if acc is None or not acc.is_logged_in:
+            return
+        now = time.monotonic()
+        if now - self._last_orders_poll < 120.0:
+            return
+        fetched = self._orders_fetched_at
+        if fetched is not None and time.time() - int(fetched) < 120:
+            return
+        self._last_orders_poll = now
+        self.refresh_my_orders(quiet=True)
 
     # ------------------------------------------------------------------ 0.6.0 LedgerX
     def inventory_mode(self) -> str:
@@ -1149,11 +1173,16 @@ class HavvFrameApp(QObject):
             if not containing:
                 return False
             cands = [u for u in uids if u in containing]
+            state = self.ledger.state().get("stack", {})
+            if len(cands) > 1:
+                # 0.6.4: сузить по фактическому наличию — если из пула в наличии только один.
+                owned = [u for u in cands if int(state.get(u, 0)) > 0]
+                if len(owned) == 1:
+                    cands = owned
             if len(cands) != 1:
                 log.info("relic_open: %d candidate relic(s) for reward %s", len(cands), rref.rsplit("/", 1)[-1])
                 return False
             uid = cands[0]
-            state = self.ledger.state().get("stack", {})
             if int(state.get(uid, 0)) <= 0:
                 return False
             relic = self.catalog.relic_by_uid(uid) or {}
@@ -1258,6 +1287,138 @@ class HavvFrameApp(QObject):
                 self.status_changed.emit()
             self.notice.emit("Ручная правка: количество обновлено")
         return ok
+
+    # ------------------------------------------------------------------ 0.6.4: продажи WFM
+    def _ledger_wf_orders_changed(self, new_orders: list[dict[str, Any]]) -> None:
+        """0.6.4: сравнить новые ордера с прошлыми: исчез/уменьшился sell-ордер = продажа."""
+        if not bool(getattr(self.config, "ledger_enabled", True)):
+            return
+        if self._orders_fetched_at is None or not self._my_orders:
+            return  # первый список — не с чем сравнивать
+        old = {
+            str(o.get("id")): o
+            for o in self._my_orders
+            if isinstance(o, dict) and o.get("id")
+        }
+        cur = {
+            str(o.get("id")): o
+            for o in new_orders
+            if isinstance(o, dict) and o.get("id")
+        }
+        for oid, order in old.items():
+            if str(order.get("type") or "") != "sell":
+                continue
+            if oid in self._wf_order_removed:
+                try:
+                    self._wf_order_removed.discard(oid)
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
+            try:
+                old_qty = int(order.get("quantity") or 0)
+            except (TypeError, ValueError):
+                old_qty = 0
+            now_order = cur.get(oid)
+            if now_order is None:
+                sold = old_qty
+            else:
+                try:
+                    new_qty = int(now_order.get("quantity") or 0)
+                except (TypeError, ValueError):
+                    new_qty = old_qty
+                sold = max(0, old_qty - new_qty)
+            if sold > 0:
+                try:
+                    self._ledger_wf_sale(order, sold)
+                except Exception:  # noqa: BLE001
+                    log.debug("ledger wf sale failed", exc_info=True)
+
+    @staticmethod
+    def _wf_sale_category(item: Any) -> str:
+        try:
+            if isinstance(item, dict):
+                cat = str(item.get("category") or "")
+                if cat.startswith("prime") or int(item.get("is_prime") or 0):
+                    return "prime_junk"
+        except Exception:  # noqa: BLE001
+            pass
+        return "trade"
+
+    def _ledger_wf_sale(self, order: dict[str, Any], sold: int) -> None:
+        """0.6.4: продажа через WFM — −sold предмета, +платина (ledger_plat), журнал sale."""
+        try:
+            unit_price = int(order.get("platinum") or 0)
+        except (TypeError, ValueError):
+            unit_price = 0
+        total = int(unit_price) * int(sold)
+        iid = str(order.get("itemId") or order.get("item_id") or "")
+        item: Any = None
+        try:
+            item = self.catalog.get_item(iid) if iid else None
+        except Exception:  # noqa: BLE001
+            item = None
+        name = ""
+        ref = ""
+        if isinstance(item, dict):
+            name = str(item.get("ru_name") or item.get("en_name") or "")
+            try:
+                from .core.catalog import normalize_game_ref
+
+                ref = normalize_game_ref(item.get("game_ref") or "")
+            except Exception:  # noqa: BLE001
+                ref = ""
+        if not name:
+            name = iid or "?"
+        detail = f"продажа WFM: {name} ×{int(sold)} за {total} пл."
+        section = ""
+        if ref:
+            try:
+                st = self.ledger.state()
+                for sec in ("stack", "upgrade", "equip"):
+                    if ref in st.get(sec, {}):
+                        section = sec
+                        break
+            except Exception:  # noqa: BLE001
+                section = ""
+        applied = False
+        if ref and section:
+            try:
+                matched = None
+                for ev in self.ledger.unresolved(limit=100):
+                    if str(ev.get("ref")) == ref and int(ev.get("delta") or 0) < 0:
+                        if abs(int(ev.get("delta") or 0)) == int(sold):
+                            matched = ev
+                            break
+                if matched is not None:
+                    # снимок уже списал предмет — не списываем второй раз, а объясняем недостачу.
+                    self.ledger.resolve_event(int(matched["id"]), "sale", detail=detail)
+                    applied = True
+                else:
+                    applied = bool(
+                        self.ledger.add_event(section, ref, -int(sold), "sale", "wfmarket", detail=detail)
+                    )
+            except Exception:  # noqa: BLE001
+                log.debug("wf sale ledger update failed", exc_info=True)
+        try:
+            self.ledger.add_plat(
+                delta=total,
+                category=self._wf_sale_category(item),
+                item=name,
+                qty=int(sold),
+                unit_price=unit_price,
+                source="wfmarket",
+                note=detail,
+                ts=time.time(),
+            )
+        except Exception:  # noqa: BLE001
+            log.debug("wf sale plat record failed", exc_info=True)
+        if applied and self.inventory_mode() == "ledgerx":
+            self._apply_inventory_view()
+        self.notice.emit(
+            f"Warframe.Market: похоже, продано — {name} ×{int(sold)} за {total} пл."
+            + ("" if applied else " (инвентарь не изменён)")
+        )
+        self.status_changed.emit()
 
     def _check_inventory_health(self) -> None:
         """0.6.0: следим за «живостью» AlecaFrame; при отказе — оповещение + баннер."""
@@ -1720,6 +1881,8 @@ class HavvFrameApp(QObject):
 
     def market_delete_order(self, order_id: str) -> None:
         """0.4.3: remove one order — ``DELETE /v2/order/{id}``."""
+        # 0.6.4: запомнить — этот ордер сняли мы сами, а не продали (не считать продажей).
+        self._wf_delete_pending = str(order_id)
         self._market_order_work("delete", lambda acc: acc.delete_order(order_id))
 
     def market_batch_sell(self, items: list[dict[str, Any]]) -> None:
@@ -1859,6 +2022,9 @@ class HavvFrameApp(QObject):
             payload = data if isinstance(data, dict) else {}
             action = str(payload.get("action") or "")
             log.info("market account: order action ok (%s)", action)
+            if action == "delete" and self._wf_delete_pending:
+                self._wf_order_removed.add(str(self._wf_delete_pending))
+                self._wf_delete_pending = None
             self._emit_order_action(action, True, "")
             self.notice.emit(self._order_action_text(action))
             self.refresh_my_orders()
@@ -1867,6 +2033,8 @@ class HavvFrameApp(QObject):
             action = str(payload.get("action") or "")
             message = str(payload.get("message") or "не удалось выполнить действие")
             log.info("market account: order action failed (%s)", action)
+            if action == "delete":
+                self._wf_delete_pending = None
             self.error.emit(f"Warframe.Market: {message}")
             self._emit_order_action(action, False, message)
         elif kind == "batch_sell":
@@ -1899,7 +2067,13 @@ class HavvFrameApp(QObject):
             self._orders_fetched_at = None
             self.notice.emit("Warframe.Market: выход выполнен")
         elif kind == "orders":
-            self._my_orders = [o for o in data if isinstance(o, dict)] if isinstance(data, list) else []
+            new_orders = [o for o in data if isinstance(o, dict)] if isinstance(data, list) else []
+            # 0.6.4: сравнить с прошлым списком — исчез/уменьшился sell-ордер = продажа.
+            try:
+                self._ledger_wf_orders_changed(new_orders)
+            except Exception:  # noqa: BLE001
+                log.debug("wf orders change handling failed", exc_info=True)
+            self._my_orders = new_orders
             self._orders_fetched_at = int(time.time())
             log.info("market account: %d own orders", len(self._my_orders))
         elif kind == "orders_err":

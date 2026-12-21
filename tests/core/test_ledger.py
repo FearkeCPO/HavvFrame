@@ -248,3 +248,54 @@ def test_recipes_asset_loaded():
     assert info is not None and info["num"] == 10
     assert info["result"] == RESULT
     assert [ING1, 7500] in info["ingredients"]
+
+
+def test_ledger_craft_inferred_without_pending(tmp_path, catalog_path):
+    """0.6.4: крафт целиком между снимками (pending не виден) — выводим по диффам."""
+    db = _make_db(tmp_path, catalog_path)
+    try:
+        led = InventoryLedger(db, clock=lambda: 100.0)
+        s0 = InventorySnapshot()
+        s0.stacks = {RECIPE: 1, ING1: 10000, ING2: 6000}
+        led.apply_snapshot(s0, "alecaframe", ts=100.0, recipes=CRAFT_RECIPES)
+        # ни одного pending-снимка: сразу результат — все расходники ушли, результат пришёл
+        s1 = InventorySnapshot()
+        s1.stacks = {ING1: 2500, ING2: 1000, RESULT: 10}
+        led.apply_snapshot(s1, "alecaframe", ts=200.0, recipes=CRAFT_RECIPES)
+        assert led.unresolved() == []
+        ev = {e["ref"]: e for e in led.events(limit=10)}
+        assert ev[RECIPE]["reason"] == "craft_start" and ev[RECIPE]["delta"] == -1
+        assert ev[ING1]["reason"] == "craft_start" and ev[ING1]["delta"] == -7500
+        assert ev[ING2]["reason"] == "craft_start" and ev[ING2]["delta"] == -5000
+        assert ev[RESULT]["reason"] == "craft_claim" and ev[RESULT]["delta"] == 10
+    finally:
+        db.close()
+
+
+def test_ledger_craft_inference_needs_result(tmp_path, catalog_path):
+    """Без прихода результата это не крафт: недостача остаётся в «Сверке»."""
+    db = _make_db(tmp_path, catalog_path)
+    try:
+        led = InventoryLedger(db, clock=lambda: 100.0)
+        s0 = InventorySnapshot()
+        s0.stacks = {RECIPE: 1, ING1: 10000, ING2: 6000}
+        led.apply_snapshot(s0, "alecaframe", ts=100.0, recipes=CRAFT_RECIPES)
+        s1 = InventorySnapshot()
+        s1.stacks = {ING1: 2500, ING2: 1000}  # без RESULT
+        led.apply_snapshot(s1, "alecaframe", ts=200.0, recipes=CRAFT_RECIPES)
+        assert len(led.unresolved()) == 3
+    finally:
+        db.close()
+
+
+def test_ledger_plat_tx(tmp_path, catalog_path):
+    db = _make_db(tmp_path, catalog_path)
+    try:
+        led = InventoryLedger(db, clock=lambda: 100.0)
+        assert led.add_plat(delta=14, category="prime_junk", item="X", qty=2, unit_price=7, note="t", ts=100.0) > 0
+        assert led.add_plat(delta=0) == 0
+        tx = led.plat_tx()
+        assert len(tx) == 1 and tx[0]["delta"] == 14 and tx[0]["category"] == "prime_junk"
+        assert tx[0]["qty"] == 2 and tx[0]["unit_price"] == 7
+    finally:
+        db.close()
