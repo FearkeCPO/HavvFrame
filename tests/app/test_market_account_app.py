@@ -366,3 +366,26 @@ def test_market_batch_sell_partial_failure(wait_until, temp_data_dir, qapp):
         assert any("выставлено 1 из 2" in e for e in errors)
     finally:
         app.shutdown()
+
+
+def test_market_refresh_prices_refreshes_only_given_items(wait_until, temp_data_dir, qapp):
+    from types import SimpleNamespace
+
+    app = _app(temp_data_dir)
+    try:
+        calls = []
+
+        class _Market:
+            def get_quote(self, item, force=False):
+                calls.append((item, force))
+                return SimpleNamespace(unit_price=12.0, platinum=12, per_trade=1)
+
+        app.market = _Market()
+        got = []
+        app.item_price_updated.connect(lambda iid, q: got.append((iid, q)))
+        app.market_refresh_prices(["i1", "i2", "i1"])
+        assert wait_until(lambda: len(got) >= 2, timeout=5.0)
+        assert [g[0] for g in got] == ["i1", "i2"]
+        assert calls == [({"id": "i1"}, True), ({"id": "i2"}, True)]
+    finally:
+        app.shutdown()

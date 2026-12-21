@@ -1,13 +1,12 @@
-"""0.4.6: «Продать выбранное» — several items at once.
+"""0.4.6/0.4.8: «Продать выбранное» — several selected items at once.
 
-Selection in «Прайм хлам» (click cards/rows) → «Продать (N)» in the selection bar:
-  * 1 selected item  → the usual :class:`~havvframe.ui.sell_dialog.SellDialog`;
-  * 2+ selected items → this dialog: one visible sell order per item, quantity =
-    how many copies you own, price editable (default = our realistic price, 0.3.15).
+Selection in «Прайм хлам» (click cards/rows) → «Продать» in the selection bar.
+0.4.7: already-listed items cannot be selected; «Продать» always opens this dialog.
+0.4.8: an interface instead of a sentence — three stat tiles (copies → new lots →
+total lots), item pictures, «↻ Проверить цены» (refresh only the items being sold)
+and the platinum icon instead of the «пл.» text.
 
-Items that already have a sell order (visible or hidden, any price) are skipped:
-they stay in «Мои ордера», where they can be changed / hidden / removed.  Nothing is
-sent until «Выставить N ордеров» is pressed; the result comes back through
+Nothing is sent until «Продать» is pressed; the result comes back through
 ``controller.batch_progress`` / ``controller.batch_sell_done``.
 """
 from __future__ import annotations
@@ -29,6 +28,8 @@ from PySide6.QtWidgets import (
 
 from . import theme
 from .dialogs import _DIALOG_STYLE
+from .icons import currency_pixmap
+from .item_icons import key_for as icon_key_for
 
 __all__ = ["BatchSellDialog"]
 
@@ -40,6 +41,24 @@ def _plural(n: int, one: str, few: str, many: str) -> str:
     if 2 <= n % 10 <= 4 and not (12 <= n % 100 <= 14):
         return few
     return many
+
+
+def _quote_unit(quote: Any) -> Optional[float]:
+    """Platinum per single item from a PriceQuote (unit_price or platinum / per_trade)."""
+    try:
+        if quote is None:
+            return None
+        unit = getattr(quote, "unit_price", None)
+        if unit is None:
+            plat = getattr(quote, "platinum", None)
+            per = int(getattr(quote, "per_trade", 0) or 0) or 1
+            if plat is not None:
+                unit = float(plat) / per
+        if unit is None:
+            return None
+        return float(unit)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 class BatchSellDialog(QDialog):
@@ -69,26 +88,50 @@ class BatchSellDialog(QDialog):
             except (TypeError, ValueError):
                 price = None
             self._items.append(
-                {"item_id": iid, "name": str(it.get("name") or iid), "count": cnt, "price": price}
+                {
+                    "item_id": iid,
+                    "name": str(it.get("name") or iid),
+                    "count": cnt,
+                    "price": price,
+                    "icon": str(it.get("icon") or ""),
+                }
             )
         self._listed: set[str] = self._fetch_listed()
         self._existing_orders: int = self._fetch_existing_count()
         self._spins: list[tuple[dict[str, Any], QSpinBox, QLabel]] = []
+        self._icon_labels: dict[str, list[Any]] = {}
         self._busy = False
         self._done = False
+        self._price_busy = False
+        self._price_wait: set[str] = set()
+        self._price_ok = 0
+        self._price_fail = 0
         self._results: list[dict[str, Any]] = []
         self._rows: list[QFrame] = []
 
         self.setWindowTitle("Продать выбранное")
         self.setModal(False)
-        self.resize(620, 520)
+        self.resize(640, 560)
         self.setStyleSheet(_DIALOG_STYLE)
         self._build()
         try:
             controller.batch_progress.connect(self._on_progress)
-            controller.batch_sell_done.connect(self._on_done)
         except Exception:  # noqa: BLE001 - fake controllers in tests may lack the signals
             pass
+        try:
+            controller.batch_sell_done.connect(self._on_done)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            controller.item_price_updated.connect(self._on_price_updated)
+        except Exception:  # noqa: BLE001
+            pass
+        icons = getattr(controller, "icons", None)
+        if icons is not None:
+            try:
+                icons.icon_ready.connect(self._on_icon_ready)
+            except Exception:  # noqa: BLE001
+                pass
 
     # ------------------------------------------------------------------ data
     def _fetch_listed(self) -> set[str]:
@@ -107,7 +150,7 @@ class BatchSellDialog(QDialog):
         return out
 
     def _fetch_existing_count(self) -> int:
-        """How many sell orders are already on the market (for «Всего будет Z лотов»)."""
+        """How many sell orders are already on the market (for the «всего лотов» tile)."""
         fn = getattr(self._controller, "my_sell_orders", None)
         if callable(fn):
             try:
@@ -135,9 +178,29 @@ class BatchSellDialog(QDialog):
         title.setObjectName("dialogTitle")
         root.addWidget(title)
 
+        # --- 0.4.8: stat tiles instead of a sentence: copies → new lots → total lots
+        tiles = QHBoxLayout()
+        tiles.setSpacing(8)
+        self._stat_copies, self._stat_copies_cap, self._stat_copies_tile = self._make_stat_tile(
+            "0", "предметов к продаже"
+        )
+        self._stat_new, self._stat_new_cap, self._stat_new_tile = self._make_stat_tile(
+            "0", "новых лотов"
+        )
+        self._stat_total, self._stat_total_cap, self._stat_total_tile = self._make_stat_tile(
+            "0", "лотов всего"
+        )
+        tiles.addWidget(self._stat_copies_tile)
+        tiles.addWidget(self._arrow_label())
+        tiles.addWidget(self._stat_new_tile)
+        tiles.addWidget(self._arrow_label())
+        tiles.addWidget(self._stat_total_tile)
+        root.addLayout(tiles)
+
         self._sub = QLabel("")
         self._sub.setObjectName("subtitle")
         self._sub.setWordWrap(True)
+        self._sub.setVisible(False)
         root.addWidget(self._sub)
 
         self._scroll = QScrollArea()
@@ -157,10 +220,17 @@ class BatchSellDialog(QDialog):
         self._scroll.setWidget(body)
         root.addWidget(self._scroll, 1)
 
-        self._total = QLabel("")
+        # total: «Итого ≈ 32 [platinum icon]» — no «пл.» text
+        tot_row = QHBoxLayout()
+        tot_row.setSpacing(6)
+        self._total = QLabel("Итого ≈ 0")
         self._total.setObjectName("summary")
-        self._total.setWordWrap(True)
-        root.addWidget(self._total)
+        self._total.setToolTip("Наша реалистичная цена × количество всех копий")
+        tot_row.addWidget(self._total)
+        self._total_icon = self._plat_icon(16)
+        tot_row.addWidget(self._total_icon)
+        tot_row.addStretch(1)
+        root.addLayout(tot_row)
 
         self._status = QLabel("")
         self._status.setWordWrap(True)
@@ -176,17 +246,108 @@ class BatchSellDialog(QDialog):
 
         buttons = QHBoxLayout()
         buttons.setSpacing(8)
-        self._btn_sell = QPushButton("Продать")
-        self._btn_sell.setObjectName("primary")
-        self._btn_sell.clicked.connect(self._primary_clicked)
-        buttons.addWidget(self._btn_sell)
+        self._btn_refresh = QPushButton("↻ Проверить цены")
+        self._btn_refresh.setToolTip("Запросить актуальные цены только у выбранных предметов")
+        self._btn_refresh.clicked.connect(self._refresh_prices)
+        buttons.addWidget(self._btn_refresh)
         buttons.addStretch(1)
         self._btn_cancel = QPushButton("Отмена")
         self._btn_cancel.clicked.connect(self.reject)
         buttons.addWidget(self._btn_cancel)
+        self._btn_sell = QPushButton("Продать")
+        self._btn_sell.setObjectName("primary")
+        self._btn_sell.clicked.connect(self._primary_clicked)
+        buttons.addWidget(self._btn_sell)
         root.addLayout(buttons)
 
         self._refresh_summary()
+
+    def _arrow_label(self) -> QLabel:
+        lab = QLabel("→")
+        lab.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-size: 16px; background: transparent;")
+        lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        return lab
+
+    def _make_stat_tile(self, number: str, caption: str) -> tuple[QLabel, QLabel, QFrame]:
+        frame = QFrame()
+        frame.setObjectName("statTile")
+        frame.setStyleSheet(
+            "QFrame#statTile { background: #141b28; border: 1px solid #232d3d; border-radius: 10px; }"
+        )
+        lay = QVBoxLayout(frame)
+        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setSpacing(0)
+        num = QLabel(number)
+        num.setStyleSheet(
+            f"color: {theme.GOLD_BRIGHT}; font-size: 22px; font-weight: 700; background: transparent;"
+        )
+        cap = QLabel(caption)
+        cap.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11px; background: transparent;")
+        lay.addWidget(num)
+        lay.addWidget(cap)
+        return num, cap, frame
+
+    def _plat_icon(self, px: int = 14) -> QLabel:
+        lab = QLabel()
+        try:
+            pm = currency_pixmap("platinum", px)
+            if pm is not None and not pm.isNull():
+                lab.setPixmap(pm)
+        except Exception:  # noqa: BLE001
+            pass
+        lab.setToolTip("Платина")
+        lab.setStyleSheet("background: transparent; border: none;")
+        return lab
+
+    def _paint_icon(self, lab: QLabel, pm: Any) -> None:
+        try:
+            lab.setPixmap(
+                pm.scaled(
+                    30,
+                    30,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+            lab.setStyleSheet("background: transparent; border: none;")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _make_icon(self, path: str) -> QLabel:
+        lab = QLabel("◇")
+        lab.setFixedSize(36, 36)
+        lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lab.setStyleSheet(
+            f"color: {theme.TEXT_MUTED}; background: {theme.BG_PANEL}; border-radius: 8px; border: none;"
+        )
+        icons = getattr(self._controller, "icons", None)
+        if icons is not None and path:
+            try:
+                key = icon_key_for(path)
+                pm = icons.request(path)
+                if pm is not None and not pm.isNull():
+                    self._paint_icon(lab, pm)
+                if key:
+                    self._icon_labels.setdefault(key, []).append(lab)
+            except Exception:  # noqa: BLE001
+                pass
+        return lab
+
+    def _on_icon_ready(self, key: str) -> None:
+        icons = getattr(self._controller, "icons", None)
+        if icons is None:
+            return
+        try:
+            pm = icons.pixmap(key)
+        except Exception:  # noqa: BLE001
+            pm = None
+        if pm is None or pm.isNull():
+            return
+        for lab in self._icon_labels.get(key, []):
+            try:
+                self._paint_icon(lab, pm)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _make_row(self, it: dict[str, Any]) -> QFrame:
         listed = it["item_id"] in self._listed
@@ -196,6 +357,7 @@ class BatchSellDialog(QDialog):
         lay = QHBoxLayout(row)
         lay.setContentsMargins(10, 7, 10, 7)
         lay.setSpacing(8)
+        lay.addWidget(self._make_icon(str(it.get("icon") or "")))
 
         texts = QVBoxLayout()
         texts.setSpacing(1)
@@ -210,10 +372,6 @@ class BatchSellDialog(QDialog):
         sub_bits = [f"×{cnt} {_plural(cnt, 'шт.', 'шт.', 'шт.')}"]
         if listed:
             sub_bits.append("уже выставлен — пропустить")
-        elif it["price"] is not None:
-            sub_bits.append(f"наша цена: {int(it['price'])} пл.")
-        else:
-            sub_bits.append("цены нет — введи вручную")
         sub = QLabel(" · ".join(sub_bits))
         sub.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11px; background: transparent;")
         texts.addWidget(sub)
@@ -229,16 +387,18 @@ class BatchSellDialog(QDialog):
             spin = QSpinBox()
             spin.setRange(1, 900000)
             spin.setValue(max(1, int(it["price"] if it["price"] is not None else 1)))
-            spin.setFixedWidth(96)
-            spin.setSuffix(" пл.")
+            spin.setFixedWidth(78)
+            spin.setToolTip("Цена за одну штуку (наша реалистичная цена по умолчанию)")
             lay.addWidget(spin)
+            lay.addWidget(self._plat_icon(14))
             sum_lbl = QLabel("")
-            sum_lbl.setFixedWidth(74)
+            sum_lbl.setFixedWidth(56)
             sum_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             sum_lbl.setStyleSheet(
                 f"color: {theme.GOLD_BRIGHT}; font-size: 12px; font-weight: 700; background: transparent;"
             )
             lay.addWidget(sum_lbl)
+            lay.addWidget(self._plat_icon(14))
             spin.valueChanged.connect(self._refresh_summary)
             self._spins.append((it, spin, sum_lbl))
         return row
@@ -246,6 +406,32 @@ class BatchSellDialog(QDialog):
     # ------------------------------------------------------------------ summary
     def _refresh_summary(self, *_args: Any) -> None:
         pending = self._pending()
+        copies = sum(int(it["count"]) for it in pending)
+        x_new = len(pending)
+        z_total = self._existing_orders + x_new
+
+        # 0.4.8: tiles — «4 предмета к продаже → 2 новых лота → 9 лотов всего»
+        self._stat_copies.setText(str(copies))
+        self._stat_copies_cap.setText(
+            f"{_plural(copies, 'предмет', 'предмета', 'предметов')} к продаже"
+        )
+        self._stat_new.setText(str(x_new))
+        self._stat_new_cap.setText(_plural(x_new, "новый лот", "новых лота", "новых лотов"))
+        self._stat_total.setText(str(z_total))
+        self._stat_total_cap.setText(f"{_plural(z_total, 'лот', 'лота', 'лотов')} всего")
+        self._stat_total_tile.setToolTip(
+            f"Всего {z_total} {_plural(z_total, 'лот', 'лота', 'лотов')}: "
+            f"{x_new} новых + {self._existing_orders} уже на продаже"
+        )
+        if self._listed:
+            n_skip = len(self._listed)
+            self._sub.setText(
+                f"Уже на продаже — пропуск: {n_skip} {_plural(n_skip, 'предмет', 'предмета', 'предметов')}"
+            )
+            self._sub.setVisible(True)
+        else:
+            self._sub.setVisible(False)
+
         total = 0
         for it, spin, lbl in self._spins:
             try:
@@ -254,33 +440,97 @@ class BatchSellDialog(QDialog):
                 v = 0
             total += v
             try:
-                lbl.setText(f"= {v} пл.")
+                lbl.setText(f"= {v}")
             except Exception:  # noqa: BLE001
                 pass
-        # 0.4.7: confirmation wording — N items → X new lots → Z lots in total
-        n_items = len(self._items)
-        x_new = len(pending)
-        z_total = self._existing_orders + x_new
-        self._sub.setText(
-            f"Вы хотите продать {n_items} {_plural(n_items, 'предмет', 'предмета', 'предметов')}. "
-            f"Это создаст {x_new} {_plural(x_new, 'лот', 'лота', 'лотов')}. "
-            f"Всего будет {z_total} {_plural(z_total, 'лот', 'лота', 'лотов')} "
-            "(то есть с теми, что уже есть)."
-        )
-        self._total.setText(
-            f"Итого ≈ {total} пл. · "
-            + (f"по нашей цене; количество = сколько у тебя есть" if pending else "выставлять нечего")
-        )
+        self._total.setText(f"Итого ≈ {total}")
+        try:
+            self._total_icon.setVisible(True)
+        except Exception:  # noqa: BLE001
+            pass
         if not self._busy and not self._done:
-            self._btn_sell.setEnabled(x_new > 0)
+            self._btn_sell.setEnabled(x_new > 0 and not self._price_busy)
             self._btn_sell.setText("Продать" if x_new else "Выставлять нечего")
+            if not self._price_busy:
+                self._btn_refresh.setEnabled(x_new > 0)
+
+    # ------------------------------------------------------------------ price refresh (0.4.8)
+    def _refresh_prices(self) -> None:
+        """«↻ Проверить цены» — refresh quotes only for the items being sold."""
+        if self._busy or self._done or self._price_busy:
+            return
+        ids = [it["item_id"] for it in self._pending()]
+        if not ids:
+            return
+        fn = getattr(self._controller, "market_refresh_prices", None)
+        if not callable(fn):
+            self._show_error("Проверка цен недоступна в этой сборке.")
+            return
+        self._price_busy = True
+        self._price_wait = set(ids)
+        self._price_ok = 0
+        self._price_fail = 0
+        self._error.setVisible(False)
+        self._status.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 12px;")
+        self._status.setText("Проверяю цены выбранных предметов…")
+        self._status.setVisible(True)
+        self._btn_refresh.setEnabled(False)
+        self._btn_refresh.setText("Проверяю цены…")
+        self._btn_sell.setEnabled(False)
+        try:
+            fn(ids)
+        except Exception as exc:  # noqa: BLE001
+            self._price_busy = False
+            self._price_wait = set()
+            self._btn_refresh.setEnabled(True)
+            self._btn_refresh.setText("↻ Проверить цены")
+            self._show_error(str(exc) or type(exc).__name__)
+
+    def _on_price_updated(self, item_id: str, quote: Any) -> None:
+        """``controller.item_price_updated`` → put the fresh price into that row's spin box."""
+        if not self._price_busy:
+            return
+        iid = str(item_id or "")
+        if iid not in self._price_wait:
+            return
+        self._price_wait.discard(iid)
+        unit = _quote_unit(quote)
+        updated = False
+        if unit is not None and unit > 0:
+            new_price = max(1, int(round(unit)))
+            for it, spin, _lbl in self._spins:
+                if it["item_id"] == iid:
+                    try:
+                        spin.setValue(new_price)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    updated = True
+                    break
+        if updated:
+            self._price_ok += 1
+        else:
+            self._price_fail += 1
+        if self._price_wait:
+            return
+        self._price_busy = False
+        self._btn_refresh.setEnabled(True)
+        self._btn_refresh.setText("↻ Проверить цены")
+        parts: list[str] = []
+        if self._price_ok:
+            parts.append(f"цены обновлены: {self._price_ok}")
+        if self._price_fail:
+            parts.append(f"не удалось получить цену: {self._price_fail}")
+        self._status.setText("Проверка цен — " + ", ".join(parts) + ".")
+        self._status.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 12px;")
+        self._status.setVisible(True)
+        self._refresh_summary()
 
     # ------------------------------------------------------------------ actions
     def _primary_clicked(self) -> None:
         if self._done:
             self.accept()
             return
-        if self._busy:
+        if self._busy or self._price_busy:
             return
         fn = getattr(self._controller, "market_batch_sell", None)
         if not callable(fn):
@@ -306,6 +556,7 @@ class BatchSellDialog(QDialog):
         self._busy = True
         self._btn_sell.setEnabled(False)
         self._btn_cancel.setEnabled(False)
+        self._btn_refresh.setEnabled(False)
         for _it, spin, _lbl in self._spins:
             spin.setEnabled(False)
         try:

@@ -1190,3 +1190,40 @@ WFM); на скриншоте дважды написано количество
 - **Скриншоты**: ui_inventory_selection.png (3 listed бирюзовые + 3 выбранных золотых; «≈ 32 [платина]
   Продать»), ui_batch_sell_dialog.png («Вы хотите продать 3 предмета. Это создаст 3 лота. Всего будет
   6 лотов…»), ui_inventory_selection_list.png.
+
+
+## 42. v0.4.8 (2026-12-21): «Выбрано 2 (4 всего)»; окно продажи — плитки + картинки + «Проверить цены» + значок платины
+
+Фидбек 0.4.7: «выбрал 2 предмета, но они парные (их по две штуки), а программа пишет "выбрано 2
+предмета"… пусть будет "Выбрано 2 (4 всего)"; на втором скрине "вы хотите продать 2 предмета", но я хочу
+продать 4 предмета, а это создаст 2 лота; в описании не нравится текст, в скобочках совсем уж для
+тупых… лучше не текст а интерфейс сделать, без дополнительного текста; хотел бы видеть картинки
+предметов; хочу кнопку "проверить цены"/"обновить цены", чтобы цены проверились только у предметов,
+которые я собираюсь продать; вместо текста "пл." всегда должен быть значок».
+- **Панель**: `_update_selection_bar` → `f"Выбрано {n} ({copies} всего)"`, copies = Σ count.
+- **`BatchSellDialog` (переписан, 0.4.8)**:
+  - `_make_stat_tile` → три `QFrame#statTile` (фон #141b28, border #232d3d, radius 10): `_stat_copies`
+    («4», cap «предмета к продаже»), `_stat_new` («2», «новых лота»), `_stat_total` («9», «лотов всего»;
+    tooltip «2 новых + 7 уже на продаже»); между ними «→». Фразы-предложения `_sub` больше нет — она
+    показывается только при пропуске listed: «Уже на продаже — пропуск: k».
+  - **Иконки**: `items[*]["icon"]` (из `preferred_icon_path(row)` в `_on_sell_selected`); `_make_icon`
+    36×36 (placeholder «◇», `ItemIconCache.request`, `icon_ready` → `_on_icon_ready` → `_paint_icon`
+    30×30).
+  - **«↻ Проверить цены»** (`_btn_refresh`, слева внизу): `_refresh_prices` → `market_refresh_prices`
+    только по `_pending()` id; `_price_busy/_price_wait`; `_on_price_updated(item_id, quote)` →
+    `_quote_unit` → `spin.setValue` нужной строки → `_refresh_summary` (суммы/итог/плитки); статус
+    «Проверка цен — цены обновлены: k[, не удалось получить цену: f].»; на время — `_btn_sell`/спинбоксы
+    недоступны; чужие id игнорируются.
+  - **Платина значком**: `_plat_icon(px)` (`currency_pixmap("platinum", …)`): рядом со спинбоксом
+    (suffix « пл.» убран), после суммы строки («= 10 [plat]»), у «Итого ≈ 16 [plat]»; `_total` без
+    «пл.». `_btn_sell` = «Продать» / «Выставлять нечего», `_btn_refresh` = «↻ Проверить цены».
+- **`app.market_refresh_prices(item_ids)`**: дедуп ids, поток: для каждого `market.get_quote({"id": iid},
+  force=True)` → `_account_result("price", …)` → `item_price_updated`.
+- **Тесты**: +3 → `test_batch_sell_dialog_refresh_prices`, `test_batch_sell_dialog_shows_item_icons`,
+  app: `test_market_refresh_prices_refreshes_only_given_items`; обновлены `test_inventory_selection_bar_
+  and_sell` («Выбрано 1 (2 всего)»/«Выбрано 2 (3 всего)», плитки), `test_batch_sell_dialog_builds_orders_
+  and_reports` (плитки 3→2→2, нет «пл.» в итоге, `_sub` скрыт), `test_batch_sell_dialog_counts_existing_
+  lots` (4→3→10), `test_batch_sell_dialog_skips_items_already_on_sale` (1→1→2 + «пропуск»). Итог:
+  673 passed, 1 skipped; чистый клон — 663 passed, 11 skipped.
+- **Скриншоты**: ui_inventory_selection.png, ui_batch_sell_dialog.png (плитки 4→2→9, иконки, кнопка
+  «↻ Проверить цены», значок платины), ui_inventory_selection_list.png.

@@ -488,9 +488,9 @@ class InventoryPage(QWidget):
                 continue
             total += float(unit) * cnt
         n = len(rows)
-        self._sel_label.setText(
-            f"Выбрано: {n} {self._plural(n, 'предмет', 'предмета', 'предметов')}"
-        )
+        copies = sum(max(1, int(r.get("count") or 1)) for r in rows)
+        # 0.4.8: «Выбрано 2 (4 всего)» — 2 выбранных стека, а всего к продаже 4 штуки
+        self._sel_label.setText(f"Выбрано {n} ({copies} всего)")
         if total > 0:
             txt = f"≈ {int(round(total))}"
             if unknown:
@@ -553,6 +553,7 @@ class InventoryPage(QWidget):
                         "name": str(r.get("ru_name") or ""),
                         "count": max(1, int(r.get("count") or 1)),
                         "price": int(round(unit)) if unit else None,
+                        "icon": preferred_icon_path(r),
                     }
                 )
             dlg = BatchSellDialog(self._controller, items, parent=self.window())

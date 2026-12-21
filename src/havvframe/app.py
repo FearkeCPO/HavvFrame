@@ -1408,6 +1408,35 @@ class HavvFrameApp(QObject):
 
         threading.Thread(target=work, name="havvframe-batch-sell", daemon=True).start()
 
+    def market_refresh_prices(self, item_ids: list[str]) -> None:
+        """0.4.8: force-refresh quotes for several items (the «Проверить цены» button).
+
+        Only the given item ids are refreshed, one after another in a worker thread;
+        each result comes back as ``item_price_updated(item_id, quote)``.
+        """
+        ids: list[str] = []
+        for raw in item_ids or []:
+            iid = str(raw or "")
+            if iid and iid not in ids:
+                ids.append(iid)
+        if not ids:
+            return
+        market = getattr(self, "market", None)
+
+        def work() -> None:
+            for iid in ids:
+                quote = None
+                if market is not None:
+                    try:
+                        quote = market.get_quote({"id": iid}, force=True)
+                    except Exception:  # noqa: BLE001 - reported as «no price» in the dialog
+                        log.info("market price refresh failed: %s", type(quote).__name__)
+                self._account_result.emit("price", {"item_id": iid, "quote": quote})
+
+        threading.Thread(
+            target=work, name="havvframe-price-refresh-many", daemon=True
+        ).start()
+
     def market_refresh_item_price(self, item_id: str) -> None:
         """0.4.4: force-refresh one item's quote — «Обновить цену» in the sell dialog.
 

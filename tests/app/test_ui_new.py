@@ -989,14 +989,14 @@ def test_inventory_selection_bar_and_sell(new_window):
     assert page._sel_bar.isHidden() is False
     assert page._size_sel.isHidden() is True  # «Вид:» replaced by the selection bar
     assert page._size_caption.isHidden() is True
-    assert page._sel_label.text() == "Выбрано: 1 предмет"
+    assert page._sel_label.text() == "Выбрано 1 (2 всего)"  # 1 стек, а к продаже 2 шт.
     assert page._sel_total.text() == "≈ 8"  # 4 пл. × 2 шт. — 0.4.7: number + platinum icon
     assert page._sel_icon.isHidden() is False
     assert page._btn_sell_selected.text() == "Продать"  # 0.4.7: no item count on the button
 
     row2 = page._item_widgets["p2"][0]
     row2.clicked.emit()
-    assert page._sel_label.text() == "Выбрано: 2 предмета"
+    assert page._sel_label.text() == "Выбрано 2 (3 всего)"
     assert page._sel_total.text() == "≈ 17"  # 4×2 + 9×1
     assert page._btn_sell_selected.text() == "Продать"
 
@@ -1014,7 +1014,9 @@ def test_inventory_selection_bar_and_sell(new_window):
     dlg = page._batch_dialog
     assert dlg is not None and [it["item_id"] for it in dlg._items] == ["p1", "p2"]
     assert "17" in dlg._total.text()
-    assert "Вы хотите продать 2 предмета." in dlg._sub.text()
+    assert dlg._stat_copies.text() == "3"  # 2 + 1 копий
+    assert dlg._stat_new.text() == "2"
+    assert dlg._stat_total.text() == "2"
     dlg.close()
     page._batch_dialog = None
 
@@ -1025,7 +1027,8 @@ def test_inventory_selection_bar_and_sell(new_window):
     sd = page._batch_dialog
     assert sd is not None and [it["item_id"] for it in sd._items] == ["p1"]
     assert sd._spins[0][1].value() == 4
-    assert "Вы хотите продать 1 предмет." in sd._sub.text()
+    assert sd._stat_copies.text() == "2"  # p1: ×2 шт.
+    assert sd._stat_new.text() == "1"
     sd.close()
     page._batch_dialog = None
 
@@ -1041,7 +1044,7 @@ def test_inventory_selection_bar_and_sell(new_window):
     card.clicked.emit()
     assert page._selected == {"p2"} and card.property("selected") is True
     assert page._sel_bar.isHidden() is False
-    assert page._sel_label.text() == "Выбрано: 1 предмет"
+    assert page._sel_label.text() == "Выбрано 1 (1 всего)"  # card p2: ×1 шт.
 
     # switching tab clears the selection
     page.set_tab("mods")
@@ -1098,11 +1101,15 @@ def test_batch_sell_dialog_builds_orders_and_reports(new_window):
     ]
     dlg = BatchSellDialog(ctrl, items, parent=w)
     try:
-        # 0.4.7: confirmation wording — N items → X lots → Z lots in total
-        assert "Вы хотите продать 2 предмета. Это создаст 2 лота. Всего будет 2 лота" in dlg._sub.text()
-        assert "(то есть с теми, что уже есть)." in dlg._sub.text()
+        # 0.4.8: stat tiles instead of the sentence — copies → new lots → total lots
+        assert dlg._stat_copies.text() == "3"  # 2 + 1 копий к продаже
+        assert "предмета к продаже" in dlg._stat_copies_cap.text()
+        assert dlg._stat_new.text() == "2" and "новых лота" in dlg._stat_new_cap.text()
+        assert dlg._stat_total.text() == "2" and "лота всего" in dlg._stat_total_cap.text()
+        assert dlg._sub.isHidden() is True  # no extra sentence
         assert dlg._btn_sell.text() == "Продать"
         assert "17" in dlg._total.text()
+        assert "пл." not in dlg._total.text()  # 0.4.8: platinum icon instead of «пл.»
         assert [s.value() for _it, s, _l in dlg._spins] == [4, 9]
         dlg._spins[0][1].setValue(5)
         assert "19" in dlg._total.text()  # 5×2 + 9×1
@@ -1143,10 +1150,11 @@ def test_batch_sell_dialog_counts_existing_lots(new_window):
         parent=w,
     )
     try:
-        text = dlg._sub.text()
-        assert "Вы хотите продать 3 предмета." in text
-        assert "Это создаст 3 лота." in text
-        assert "Всего будет 10 лотов (то есть с теми, что уже есть)." in text
+        assert dlg._stat_copies.text() == "4"  # 2+1+1 копий
+        assert "предмета к продаже" in dlg._stat_copies_cap.text()  # 4 предмета
+        assert dlg._stat_new.text() == "3" and "новых лота" in dlg._stat_new_cap.text()
+        assert dlg._stat_total.text() == "10" and "лотов всего" in dlg._stat_total_cap.text()
+        assert "7" in dlg._stat_total_tile.toolTip()
     finally:
         dlg.close()
 
@@ -1175,10 +1183,11 @@ def test_batch_sell_dialog_skips_items_already_on_sale(new_window):
         assert dlg._listed == {"p1"}
         assert len(dlg._spins) == 1  # only p2 gets a price spin
         assert dlg._btn_sell.text() == "Продать"
-        # N=2 selected, X=1 new lot, Z=1 existing + 1 new = 2 lots
-        assert "Вы хотите продать 2 предмета." in dlg._sub.text()
-        assert "Это создаст 1 лот." in dlg._sub.text()
-        assert "Всего будет 2 лота" in dlg._sub.text()
+        # 0.4.8: X=1 new lot, Z=1 existing + 1 new = 2 lots, copies = only p2 (1 шт.)
+        assert dlg._stat_copies.text() == "1"
+        assert dlg._stat_new.text() == "1"
+        assert dlg._stat_total.text() == "2"
+        assert dlg._sub.isHidden() is False and "пропуск" in dlg._sub.text()
         dlg._btn_sell.click()
         assert [it["item_id"] for it in calls[0]] == ["p2"]
     finally:
@@ -1413,3 +1422,82 @@ def test_inventory_and_order_icons_prefer_component_sub_icon(new_window):
 
     w._controller.db = _Db()
     assert w._market_page._item_thumb("p1") == "sub_icons/weapon/prime_carapace_128x128.png"
+
+
+def test_batch_sell_dialog_refresh_prices(new_window):
+    """0.4.8: «↻ Проверить цены» refreshes only the items being sold."""
+    from types import SimpleNamespace
+
+    from havvframe.ui.batch_sell_dialog import BatchSellDialog
+
+    w = new_window
+    ctrl = w._controller
+    ctrl.my_sell_orders_for = lambda item_id: []
+    ctrl.my_sell_orders = lambda: []
+    calls = []
+    ctrl.market_refresh_prices = lambda ids: calls.append(list(ids))
+    items = [
+        {"item_id": "p1", "name": "A", "count": 2, "price": 4, "icon": ""},
+        {"item_id": "p2", "name": "B", "count": 1, "price": 9, "icon": ""},
+    ]
+    dlg = BatchSellDialog(ctrl, items, parent=w)
+    try:
+        assert dlg._btn_refresh.text() == "↻ Проверить цены"
+        assert dlg._btn_refresh.isEnabled() is True
+        dlg._btn_refresh.click()
+        assert calls == [["p1", "p2"]]
+        assert dlg._price_busy is True
+        assert dlg._btn_refresh.isEnabled() is False
+        assert dlg._btn_sell.isEnabled() is False
+        dlg._on_price_updated("p1", SimpleNamespace(unit_price=6.0, platinum=6, per_trade=1))
+        assert dlg._spins[0][1].value() == 6
+        assert "21" in dlg._total.text()  # 6×2 + 9
+        dlg._on_price_updated(
+            "p2", SimpleNamespace(unit_price=None, platinum=None, per_trade=1, error="нет сети")
+        )
+        assert dlg._price_busy is False
+        assert dlg._btn_refresh.isEnabled() is True
+        assert "Проверить цены" in dlg._btn_refresh.text()
+        assert dlg._btn_sell.isEnabled() is True
+        assert "не удалось" in dlg._status.text() and "1" in dlg._status.text()
+        # an unknown item id is ignored
+        dlg._on_price_updated("zzz", SimpleNamespace(unit_price=99.0, platinum=99, per_trade=1))
+        assert dlg._spins[0][1].value() == 6
+    finally:
+        dlg.close()
+
+
+def test_batch_sell_dialog_shows_item_icons(new_window):
+    """0.4.8: the dialog shows the picture of every item being sold."""
+    from havvframe.ui.batch_sell_dialog import BatchSellDialog
+    from havvframe.ui.item_icons import key_for
+
+    w = new_window
+    ctrl = w._controller
+    ctrl.my_sell_orders_for = lambda item_id: []
+    ctrl.my_sell_orders = lambda: []
+
+    class _Icons:
+        def __init__(self):
+            self.req = []
+
+        def request(self, path):
+            self.req.append(path)
+            return None
+
+        def pixmap(self, key):
+            return None
+
+    icons = _Icons()
+    ctrl.icons = icons
+    path = "sub_icons/warframe/prime_helmet_128x128.png"
+    dlg = BatchSellDialog(
+        ctrl,
+        [{"item_id": "p1", "name": "A", "count": 1, "price": 4, "icon": path}],
+        parent=w,
+    )
+    try:
+        assert icons.req == [path]
+        assert key_for(path) in dlg._icon_labels
+    finally:
+        dlg.close()
