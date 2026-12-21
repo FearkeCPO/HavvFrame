@@ -235,6 +235,12 @@ def audit_stage(stage: Path, errors: list[str], warnings: list[str]) -> None:
     embedded["_internal/assets/ui/wfm_logo.png"] = "assets/ui/wfm_logo.png"
     # 0.6.3: рецепты крафта для LedgerX (craft inference).
     embedded["_internal/assets/recipes.json"] = "assets/recipes.json"
+    # 0.7.0: шрифты OFL (Oranienbaum / Cormorant SC / Golos Text) + иконки темы.
+    for _extra in ("check.png", "chevron.png"):
+        embedded[f"_internal/assets/ui/{_extra}"] = f"assets/ui/{_extra}"
+    for _fp in sorted((ROOT / "assets" / "fonts").glob("*")):
+        if _fp.is_file():
+            embedded[f"_internal/assets/fonts/{_fp.name}"] = f"assets/fonts/{_fp.name}"
     # 0.4.10: WFCD relic tier art (Intact / Exceptional / Flawless / Radiant per era).
     for _era in ("Axi", "Lith", "Meso", "Neo", "Immortal"):
         for _letter in ("A", "B", "C", "D"):
