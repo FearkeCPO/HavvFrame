@@ -23,6 +23,11 @@ if _ui_assets.is_dir():
     datas.append((str(_ui_assets), "assets/ui"))
 # Optional fallback OCR (Tesseract 5 + rus model, ~120 MB, git-ignored): used when
 # the Windows ru-RU OCR language pack is not installed (modified Windows builds).
+# 0.7.0: шрифты OFL (Oranienbaum / Cormorant SC / Golos Text + лицензии).
+_fonts = ROOT / "assets" / "fonts"
+if _fonts.is_dir():
+    datas.append((str(_fonts), "assets/fonts"))
+
 _tess = ROOT / "assets" / "tesseract"
 if _tess.is_dir():
     datas.append((str(_tess), "tesseract"))
