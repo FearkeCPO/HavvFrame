@@ -120,6 +120,14 @@ Warframe.Market; they are **not** shipped in this repository or in the release b
 covered by the MIT license. Not affiliated with Digital Extremes or Warframe.Market.
 
 
+### Relic refinement art (WFCD/warframe-items)
+
+`assets/ui/relics/Relic{Axi,Lith,Meso,Neo,Immortal}{A,B,C,D}.png` — the in-game relic icons for the
+four refinement tiers (A = Exceptional, B = Flawless, C = Radiant, D = Intact; Requiem relics use
+the "Immortal" art, Vanguard relics use the Axi art). Source: https://github.com/WFCD/warframe-items
+(`data/img/Relic*.png`, MIT license), downscaled from 512×512 to 128×128. The artwork itself is
+game art © Digital Extremes and is not covered by the MIT license.
+
 ### Currency icons & player glyph avatars
 
 Four small currency icons in the profile (`assets/ui/currency/*.png`: Platinum, Credits, Ducats, Endo)

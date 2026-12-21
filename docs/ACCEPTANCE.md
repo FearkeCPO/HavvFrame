@@ -1250,3 +1250,40 @@ WFM); на скриншоте дважды написано количество
   _pc_fill`. Итог: 674 passed, 1 skipped; чистый клон — 664 passed, 11 skipped.
 - **Скриншоты**: ui_profile.png (без полосы), ui_inventory.png, ui_inventory_subicons.png,
   ui_relics.png, ui_market_login.png — обновлены.
+
+
+## 44. v0.4.10 (2026-12-21): реликвии — реальный уровень на иконке, бейджи со значком платины и ровными глифами, «Вид:» справа
+
+Фидбек 0.4.9 (вкладка «Реликвии»): (1) у цен нет обозначения платины; (2) значки ●/◆/▲ не по
+центру и разного размера (в бейджах и легенде); (3) все реликвии горят максимально улучшенными,
+хотя по факту не такие; (4) кнопки «Вид» прижаты влево, а на других вкладках — справа.
+- **Точные иконки**: WFM-картинка реликвии — всегда Radiant-вид. В `assets/ui/relics/` скачаны
+  20 PNG из WFCD/warframe-items (`data/img/Relic{Axi,Lith,Meso,Neo,Immortal}{A,B,C,D}.png`,
+  512→128, ~19 КБ каждый): A=Exceptional, B=Flawless, C=Radiant, D=Intact. `pages_relics`:
+  `_RELIC_ERA_ART` (Requiem→Immortal, Vanguard→Axi), `_RELIC_TIER_LETTER`, `_RELIC_TIER_RANK`;
+  `_relic_tier(r)` = доминирующий (по числу) уровень среди `tiers` (ничья → более улучшенный), иначе
+  Intact; `_relic_icon_file` → путь к арту; `_relic_pixmap` (кэш `_RELIC_PIXMAPS`); `_make_icon` —
+  сначала bundled-арт → `_paint_icon`, при отсутствии эры — старый WFM-thumb fallback. Тултип
+  начинается с «Твои: Intact ×15 · Radiant ×4» (по `tiers`). У пользователя 868 Intact + 18 Radiant
+  → почти все иконки теперь Intact-вид (раньше — Radiant).
+- **Глифы**: `widgets.rarity_glyph_pixmap(kind, 10)` — QPainter: круг (gold), ромб (silver),
+  треугольник (bronze) на 10×10 прозрачном pixmap, цвет `_COLORS[kind]["fg"]`, кэш `_GLYPH_CACHE`.
+  `_PriceBadge(QFrame)`: [глиф 12×12] [число] [значок платины 13×13]; `_plat_label` —
+  `currency_pixmap("platinum", …)`; фон/рамка/цвет через `setStyleSheet` (как раньше `_label_style`);
+  пустое значение → «—» без иконок. Ширины `_FULL_WIDTHS` = 68/68/68/76, `_COMPACT_WIDTHS` =
+  60/60/60/68. `PriceBadges` — набор `_PriceBadge`; `texts()` → только числа («10», «≈ 4,2», «—»).
+  `price_headers` использует те же ширины. `PriceLegend(QWidget)` — «Цены наград:», значок
+  платины, → глиф+слово (золото/серебро/бронза), «— макс. по редкости · ≈ среднее»; `price_legend()`
+  возвращает его.
+- **«Вид:» справа**: `pages_relics` — после `_dir_btn` добавлен `sort_row.addStretch(1)`, затем
+  «Вид:» и `SizeSelector` (раньше stretch был после них).
+- **check_release**: 20 файлов `_internal/assets/ui/relics/Relic*.png` → `assets/ui/relics/...` в
+  `embedded` (иначе audit: unexpected image). THIRD_PARTY: раздел «Relic refinement art
+  (WFCD/warframe-items)» (MIT; арт © DE).
+- **Тесты**: +3 → `test_rarity_glyphs_same_size_and_platinum_marker` (10×10 глифы, платина в каждом
+  бейдже и легенде, пустые — «—»), `test_relic_icons_reflect_actual_tier` (доминирующий уровень,
+  Radiant/Intact, Requiem→Immortal, Vanguard→Axi, файл существует, fallback, тултип),
+  `test_relics_view_selector_is_right_aligned` (stretch перед «Вид:»); обновлён
+  `test_size_selector_and_price_badges_units` (`texts()` = числа). Итог: 677 passed, 1 skipped;
+  чистый клон — 667 passed, 11 skipped.
+- **Скриншоты**: ui_relics_large.png / ui_relics.png, ui_relics_list.png (новый).

@@ -227,6 +227,11 @@ def audit_stage(stage: Path, errors: list[str], warnings: list[str]) -> None:
         embedded[f"_internal/assets/ui/currency/{_cur}.png"] = f"assets/ui/currency/{_cur}.png"
     # 0.4.1: Warframe.Market logo mark (inventory highlight / sidebar / Market page).
     embedded["_internal/assets/ui/wfm_logo.png"] = "assets/ui/wfm_logo.png"
+    # 0.4.10: WFCD relic tier art (Intact / Exceptional / Flawless / Radiant per era).
+    for _era in ("Axi", "Lith", "Meso", "Neo", "Immortal"):
+        for _letter in ("A", "B", "C", "D"):
+            _name = f"Relic{_era}{_letter}.png"
+            embedded[f"_internal/assets/ui/relics/{_name}"] = f"assets/ui/relics/{_name}"
     for rel, repo_rel in embedded.items():
         staged = stage / rel
         repo_file = ROOT / repo_rel

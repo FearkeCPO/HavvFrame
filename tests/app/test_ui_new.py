@@ -184,7 +184,8 @@ def test_size_selector_and_price_badges_units(qapp):
     assert got == ["large"]  # no duplicate signal
     badges = PriceBadges()
     badges.set_prices({"gold": 10, "silver": 5, "bronze": 2, "avg": 4.2, "have": 3})
-    assert badges.texts() == {"gold": "● 10", "silver": "◆ 5", "bronze": "▲ 2", "avg": "≈ 4,2"}
+    # 0.4.10: the rarity glyph is a drawn pixmap now — texts() returns just the numbers
+    assert badges.texts() == {"gold": "10", "silver": "5", "bronze": "2", "avg": "≈ 4,2"}
     badges.set_prices({"gold": None, "silver": None, "bronze": None, "avg": None, "have": 0})
     assert badges.texts() == {"gold": "—", "silver": "—", "bronze": "—", "avg": "—"}
     assert price_headers() is not None and price_legend() is not None
@@ -1517,3 +1518,87 @@ def test_page_subtitles_removed(new_window):
     assert any(
         lab.objectName() == "pageSub" for lab in w._settings_page.findChildren(QLabel)
     )
+
+
+# --------------------------------------------------------------------------- 0.4.10: relics polish
+def test_rarity_glyphs_same_size_and_platinum_marker(qapp):
+    """0.4.10: drawn glyphs (same 10×10 box) + platinum icon on every price badge / legend."""
+    from PySide6.QtWidgets import QLabel
+
+    from havvframe.ui.widgets import PriceBadges, PriceLegend, rarity_glyph_pixmap
+
+    glyphs = [rarity_glyph_pixmap(k, 10) for k in ("gold", "silver", "bronze")]
+    for pm in glyphs:
+        assert pm is not None and not pm.isNull()
+        assert pm.size().width() == 10 and pm.size().height() == 10  # same size for all three
+
+    badges = PriceBadges()
+    badges.set_prices({"gold": 10, "silver": 5, "bronze": 2, "avg": 4.2})
+    for key in ("gold", "silver", "bronze"):
+        b = badges._badges[key]
+        assert b._glyph is not None and not b._glyph.pixmap().isNull()
+        assert b._glyph.pixmap().size().width() == 10
+        assert not b._plat.pixmap().isNull()  # platinum marker inside each badge
+    avg = badges._badges["avg"]
+    assert avg._glyph is None and not avg._plat.pixmap().isNull()
+    badges.set_prices({"gold": None, "silver": None, "bronze": None, "avg": None})
+    assert badges.texts() == {"gold": "—", "silver": "—", "bronze": "—", "avg": "—"}
+    assert badges._badges["gold"]._glyph.isHidden() is True  # empty badge: only the dash
+
+    legend = PriceLegend()
+    texts = [lab.text() for lab in legend.findChildren(QLabel)]
+    assert "золото" in texts and "серебро" in texts and "бронза" in texts
+    icons = [lab for lab in legend.findChildren(QLabel) if not lab.pixmap().isNull()]
+    assert len(icons) >= 4  # 3 rarity glyphs + platinum icon
+
+
+def test_relic_icons_reflect_actual_tier(new_window):
+    """0.4.10: a relic's icon shows its real refinement (not always the Radiant picture)."""
+    import pathlib as _pathlib
+
+    w = new_window
+    page = w._relics_page
+
+    def norm(p):
+        return str(p).replace("\\", "/")
+
+    # mostly Intact owned → Intact art
+    r = {"era": "Meso", "tiers": {"Intact": 15, "Radiant": 4}}
+    assert page._relic_tier(r) == "Intact"
+    p = page._relic_icon_file(r)
+    assert norm(p).endswith("ui/relics/RelicMesoD.png") and _pathlib.Path(p).is_file()
+    # only Radiant owned → Radiant art
+    r2 = {"era": "Requiem", "tiers": {"Radiant": 2}}
+    assert page._relic_tier(r2) == "Radiant"
+    assert norm(page._relic_icon_file(r2)).endswith("ui/relics/RelicImmortalC.png")
+    # not owned → the base/intact look
+    r3 = {"era": "Neo", "tiers": {}}
+    assert page._relic_icon_file(r3).replace("\\", "/").endswith("ui/relics/RelicNeoD.png")
+    # Vanguard relics use the Axi art (as in WFCD), unknown era → no bundled art
+    assert norm(page._relic_icon_file({"era": "Vanguard", "tiers": {}})).endswith("ui/relics/RelicAxiD.png")
+    assert page._relic_icon_file({"era": "???", "tiers": {}}) == ""
+    # the widget shows the bundled tier art (WFM cache is not involved)
+    page._icons = None
+    icon = page._make_icon(r)
+    assert not icon.pixmap().isNull()
+    # tooltip lists the owned tiers
+    tip = page._tooltip({"tiers": {"Intact": 15, "Radiant": 4}, "rewards": []})
+    assert "Твои:" in tip and "Intact ×15" in tip and "Radiant ×4" in tip
+
+
+def test_relics_view_selector_is_right_aligned(new_window):
+    """0.4.10: «Вид:» sits at the right edge of the sort row, like on the inventory page."""
+    w = new_window
+    page = w._relics_page
+    root = page.layout()
+    sort_row = None
+    for i in range(root.count()):
+        it = root.itemAt(i)
+        if it is not None and it.layout() is not None and it.layout().indexOf(page._size_sel) >= 0:
+            sort_row = it.layout()
+            break
+    assert sort_row is not None
+    idx = sort_row.indexOf(page._size_sel)
+    assert idx >= 2
+    assert sort_row.itemAt(idx - 1).widget() is not None  # caption «Вид:»
+    assert sort_row.itemAt(idx - 2).spacerItem() is not None  # stretch → pushed to the right

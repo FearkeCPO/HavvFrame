@@ -279,20 +279,148 @@ _TIPS = {
     "bronze": "Бронза — самая дорогая обычная (Common) награда реликвии",
     "avg": "≈ Среднее — средняя цена наград реликвии по известным ценам",
 }
-_FULL_WIDTHS = {"gold": 58, "silver": 58, "bronze": 58, "avg": 64}
-_COMPACT_WIDTHS = {"gold": 52, "silver": 52, "bronze": 52, "avg": 58}
+_FULL_WIDTHS = {"gold": 68, "silver": 68, "bronze": 68, "avg": 76}
+_COMPACT_WIDTHS = {"gold": 60, "silver": 60, "bronze": 60, "avg": 68}
+_GLYPH_CACHE: dict[tuple[str, int], Any] = {}
 
 
-def _label_style(key: str, empty: bool = False) -> str:
-    st = _COLORS[key]
-    base = "border-radius: 6px; font-size: 13px; font-weight: 600; padding: 0px 2px;"
-    if empty:
-        return f"color: {theme.TEXT_MUTED}; background: transparent; border: 1px solid transparent; {base}"
-    return f"color: {st['fg']}; background: {st['bg']}; border: 1px solid {st['border']}; {base}"
+def rarity_glyph_pixmap(kind: str, px: int = 10) -> Any:
+    """0.4.10: drawn rarity glyph (● gold / ◆ silver / ▲ bronze) — the same optical size.
+
+    The old Unicode glyphs came from the UI font: different sizes and baselines, so
+    the badges (and the legend) looked crooked.  Now all three are drawn on one
+    ``px × px`` pixmap with the same bounding box & centre.
+    """
+    key = (str(kind), int(px))
+    cached = _GLYPH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QColor, QPainter, QPixmap, QPolygonF
+
+    pm = QPixmap(int(px), int(px))
+    pm.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pm)
+    try:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        colour = QColor(_COLORS.get(kind, {}).get("fg") or theme.TEXT)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(colour)
+        s = float(px)
+        c = s / 2.0
+        if kind == "gold":
+            r = s * 0.34
+            painter.drawEllipse(QPointF(c, c), r, r)
+        elif kind == "silver":
+            r = s * 0.46
+            painter.drawPolygon(
+                QPolygonF(
+                    [QPointF(c, c - r), QPointF(c + r, c), QPointF(c, c + r), QPointF(c - r, c)]
+                )
+            )
+        elif kind == "bronze":
+            h = s * 0.78
+            w = s * 0.92
+            painter.drawPolygon(
+                QPolygonF(
+                    [QPointF(c, c - h / 2), QPointF(c + w / 2, c + h / 2), QPointF(c - w / 2, c + h / 2)]
+                )
+            )
+    finally:
+        painter.end()
+    _GLYPH_CACHE[key] = pm
+    return pm
+
+
+def _plat_label(px: int = 11) -> QLabel:
+    """0.4.10: small platinum icon label (the currency marker — no «пл.» text)."""
+    lab = QLabel()
+    try:
+        from .icons import currency_pixmap
+
+        pm = currency_pixmap("platinum", int(px))
+        if pm is not None and not pm.isNull():
+            lab.setPixmap(pm)
+    except Exception:  # noqa: BLE001
+        pass
+    lab.setFixedSize(13, 13)
+    lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    lab.setStyleSheet("background: transparent; border: none;")
+    lab.setToolTip("Платина")
+    return lab
+
+
+class _PriceBadge(QFrame):
+    """One price badge (0.4.10): drawn rarity glyph + number + platinum icon."""
+
+    def __init__(self, kind: str, width: int, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._kind = str(kind)
+        self.setFixedHeight(24)
+        self.setFixedWidth(int(width))
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(3)
+        lay.addStretch(1)
+        self._glyph: Optional[QLabel] = None
+        if self._kind in _GLYPHS:
+            g = QLabel()
+            g.setFixedSize(12, 12)
+            g.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            g.setPixmap(rarity_glyph_pixmap(self._kind, 10))
+            g.setStyleSheet("background: transparent; border: none;")
+            self._glyph = g
+            lay.addWidget(g)
+        self._num = QLabel("—")
+        self._num.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self._num)
+        self._plat = _plat_label(11)
+        lay.addWidget(self._plat)
+        lay.addStretch(1)
+        self._empty = True
+        self._paint()
+
+    def text(self) -> str:
+        return self._num.text()
+
+    def set_price(self, val: Any) -> None:
+        if val is None:
+            self._empty = True
+            self._num.setText("—")
+        else:
+            self._empty = False
+            if self._kind == "avg":
+                self._num.setText(f"≈ {float(val):.1f}".replace(".", ","))
+            else:
+                self._num.setText(str(int(val)))
+        self._paint()
+
+    def _paint(self) -> None:
+        st = _COLORS.get(self._kind, _COLORS["avg"])
+        if self._empty:
+            self.setStyleSheet(
+                "QFrame { background: transparent; border: 1px solid transparent; border-radius: 6px; } "
+                f"QLabel {{ color: {theme.TEXT_MUTED}; font-size: 13px; font-weight: 600; }}"
+            )
+        else:
+            self.setStyleSheet(
+                f"QFrame {{ background: {st['bg']}; border: 1px solid {st['border']}; border-radius: 6px; }} "
+                f"QLabel {{ color: {st['fg']}; font-size: 13px; font-weight: 600; }}"
+            )
+        for w in (self._glyph, self._plat):
+            if w is not None:
+                try:
+                    w.setVisible(not self._empty)
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 class PriceBadges(QWidget):
-    """Gold/silver/bronze (max reward price by rarity) + average price badges."""
+    """Gold/silver/bronze (max reward price by rarity) + average price badges.
+
+    0.4.10: a badge is a drawn rarity glyph (same 10 px optical size for all three) +
+    the number + a platinum icon; ``texts()`` returns just the numbers.
+    """
 
     def __init__(
         self,
@@ -306,32 +434,19 @@ class PriceBadges(QWidget):
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(4)
-        self._labels: dict[str, QLabel] = {}
+        self._badges: dict[str, _PriceBadge] = {}
         for key in ("gold", "silver", "bronze", "avg"):
-            lab = QLabel("—")
-            lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            lab.setFixedHeight(24)
-            lab.setFixedWidth(int(w.get(key, 62)))
-            lab.setStyleSheet(_label_style(key, empty=True))
-            lab.setToolTip(_TIPS[key])
-            self._labels[key] = lab
-            lay.addWidget(lab)
+            b = _PriceBadge(key, int(w.get(key, 62)))
+            b.setToolTip(_TIPS[key])
+            self._badges[key] = b
+            lay.addWidget(b)
 
     def set_prices(self, pm: dict[str, Any]) -> None:
-        for key, lab in self._labels.items():
-            val = pm.get(key)
-            if val is None:
-                lab.setText("—")
-                lab.setStyleSheet(_label_style(key, empty=True))
-            elif key == "avg":
-                lab.setText(f"≈ {val:.1f}".replace(".", ","))
-                lab.setStyleSheet(_label_style(key))
-            else:
-                lab.setText(f"{_GLYPHS[key]} {int(val)}")
-                lab.setStyleSheet(_label_style(key))
+        for key, badge in self._badges.items():
+            badge.set_price(pm.get(key))
 
     def texts(self) -> dict[str, str]:
-        return {k: v.text() for k, v in self._labels.items()}
+        return {k: b.text() for k, b in self._badges.items()}
 
 
 def price_headers(compact: bool = False) -> QWidget:
@@ -352,20 +467,45 @@ def price_headers(compact: bool = False) -> QWidget:
     return box
 
 
-def price_legend() -> QLabel:
-    """One-line legend: what the coloured dots / ≈ mean (shown above relic lists)."""
-    lab = QLabel(
-        f'<span style="color: #808ca0">Цены наград:</span>&nbsp;&nbsp;'
-        f'<span style="color: #f8dd96">● золото</span>&nbsp;&nbsp;'
-        f'<span style="color: #e4ebf6">◆ серебро</span>&nbsp;&nbsp;'
-        f'<span style="color: #efb07d">▲ бронза</span>'
-        f'<span style="color: #808ca0"> — макс. по редкости</span>&nbsp;&nbsp;·&nbsp;&nbsp;'
-        f'<span style="color: {theme.TEXT_DIM}">≈ среднее</span>'
-    )
-    lab.setTextFormat(Qt.TextFormat.RichText)
-    lab.setObjectName("muted")
-    lab.setStyleSheet("font-size: 11.5px;")
-    return lab
+class PriceLegend(QWidget):
+    """0.4.10: legend built from drawn rarity glyphs + platinum icon (no glyph soup)."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(5)
+
+        def _muted(text: str) -> QLabel:
+            lab = QLabel(text)
+            lab.setStyleSheet(f"color: {theme.TEXT_DIM}; font-size: 11.5px; background: transparent;")
+            return lab
+
+        lay.addWidget(_muted("Цены наград:"))
+        lay.addWidget(_plat_label(12))
+        lay.addSpacing(4)
+        for key, word in (("gold", "золото"), ("silver", "серебро"), ("bronze", "бронза")):
+            g = QLabel()
+            g.setFixedSize(12, 12)
+            g.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            g.setPixmap(rarity_glyph_pixmap(key, 10))
+            g.setStyleSheet("background: transparent; border: none;")
+            lay.addWidget(g)
+            w = QLabel(word)
+            w.setStyleSheet(f"color: {_COLORS[key]['fg']}; font-size: 11.5px; background: transparent;")
+            lay.addWidget(w)
+            lay.addSpacing(4)
+        lay.addWidget(_muted("— макс. по редкости"))
+        lay.addSpacing(4)
+        lay.addWidget(_muted("·"))
+        lay.addSpacing(4)
+        lay.addWidget(_muted("≈ среднее"))
+        lay.addStretch(1)
+
+
+def price_legend() -> QWidget:
+    """One-line legend for the relic price badges (0.4.10: drawn glyphs + platinum icon)."""
+    return PriceLegend()
 
 
 class SelectableFrame(QFrame):

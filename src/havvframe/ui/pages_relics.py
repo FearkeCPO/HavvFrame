@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..core.paths import assets_dir
 from . import theme
 from .data import ERA_ORDER, ERA_RU, RARITY_RU, apply_owned, relic_data, relic_prices
 from .item_icons import key_for as icon_key_for
@@ -44,6 +45,20 @@ from .widgets import (
 )
 
 MAX_ROWS = 250
+#: 0.4.10: bundled per-era/tier relic art (WFCD/warframe-items, data/img/Relic*.png).
+#: WFCD maps the Vanguard era to the Axi art and Requiem to the Immortal art.
+_RELIC_ERA_ART = {
+    "Axi": "Axi",
+    "Lith": "Lith",
+    "Meso": "Meso",
+    "Neo": "Neo",
+    "Requiem": "Immortal",
+    "Vanguard": "Axi",
+}
+#: WFCD letters: A = Exceptional, B = Flawless, C = Radiant, D = Intact.
+_RELIC_TIER_LETTER = {"Exceptional": "A", "Flawless": "B", "Radiant": "C", "Intact": "D"}
+_RELIC_TIER_RANK = {"Intact": 0, "Exceptional": 1, "Flawless": 2, "Radiant": 3}
+_RELIC_PIXMAPS: dict[str, Any] = {}
 _SORT_MODES = [
     ("default", "По умолчанию"),
     ("gold", "Золото"),
@@ -173,14 +188,13 @@ class RelicsPage(QWidget):
         self._dir_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._dir_btn.clicked.connect(self._toggle_reverse)
         sort_row.addWidget(self._dir_btn)
-        sort_row.addSpacing(6)
+        sort_row.addStretch(1)  # 0.4.10: «Вид:» is right-aligned like on the inventory page
         vlab = QLabel("Вид:")
         vlab.setObjectName("field")
         sort_row.addWidget(vlab)
         self._size_sel = SizeSelector(self._size)
         self._size_sel.changed.connect(self._on_size)
         sort_row.addWidget(self._size_sel)
-        sort_row.addStretch(1)
         root.addLayout(sort_row)
 
         # price legend (coloured dots + ≈ mean) + count ---------------------------
@@ -645,6 +659,52 @@ class RelicsPage(QWidget):
         card.setToolTip(self._tooltip(r))
         return card
 
+    # ---- 0.4.10: the icon shows the relic's ACTUAL refinement tier -----------------
+    def _relic_tier(self, r: dict[str, Any]) -> str:
+        """Refinement tier of the icon: the dominant owned tier, or Intact if unowned."""
+        tiers = r.get("tiers") or {}
+        if isinstance(tiers, dict) and tiers:
+            try:
+                best = max(
+                    tiers.items(),
+                    key=lambda kv: (int(kv[1]), _RELIC_TIER_RANK.get(str(kv[0]), 0)),
+                )
+                name = str(best[0])
+                if name in _RELIC_TIER_LETTER:
+                    return name
+            except Exception:  # noqa: BLE001
+                pass
+        return "Intact"
+
+    def _relic_icon_file(self, r: dict[str, Any]) -> str:
+        """Bundled WFCD relic art for this relic's era & tier ('' if the era is unknown)."""
+        art = _RELIC_ERA_ART.get(str(r.get("era") or ""))
+        if not art:
+            return ""
+        letter = _RELIC_TIER_LETTER.get(self._relic_tier(r), "D")
+        try:
+            return str(assets_dir() / "ui" / "relics" / f"Relic{art}{letter}.png")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _relic_pixmap(self, r: dict[str, Any]) -> Any:
+        path = self._relic_icon_file(r)
+        if not path:
+            return None
+        cached = _RELIC_PIXMAPS.get(path)
+        if cached is not None:
+            return cached
+        try:
+            from PySide6.QtGui import QPixmap
+
+            pm = QPixmap(path)
+        except Exception:  # noqa: BLE001
+            return None
+        if pm is None or pm.isNull():
+            return None
+        _RELIC_PIXMAPS[path] = pm
+        return pm
+
     def _make_icon(self, r: dict[str, Any]) -> QLabel:
         side = self._icon_px() + 4
         icon = QLabel("◇")
@@ -653,6 +713,12 @@ class RelicsPage(QWidget):
         icon.setStyleSheet(
             f"color: {theme.TEXT_MUTED}; background: {theme.BG_PANEL}; border-radius: 8px;"
         )
+        # 0.4.10: the WFM relic picture is always the Radiant-looking one — use the
+        # bundled WFCD art for the relic's real tier instead (Intact look for unowned).
+        relic_pm = self._relic_pixmap(r)
+        if relic_pm is not None:
+            self._paint_icon(icon, relic_pm)
+            return icon
         if self._icons is not None and r.get("thumb"):
             key = icon_key_for(r.get("thumb"))
             if key:
@@ -664,6 +730,14 @@ class RelicsPage(QWidget):
 
     def _tooltip(self, r: dict[str, Any]) -> str:
         tips = []
+        tiers = r.get("tiers") or {}
+        if isinstance(tiers, dict) and tiers:
+            try:
+                order = sorted(tiers.items(), key=lambda kv: (-int(kv[1]), -_RELIC_TIER_RANK.get(str(kv[0]), 0)))
+                tips.append("Твои: " + " · ".join(f"{k} ×{int(v)}" for k, v in order))
+                tips.append("")
+            except Exception:  # noqa: BLE001
+                pass
         for rw in r.get("rewards") or []:
             p = self._price_for_item(rw.get("item_id"))
             tips.append(
