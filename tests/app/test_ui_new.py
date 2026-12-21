@@ -1239,7 +1239,7 @@ def test_market_orders_tab_rows_and_actions(new_window):
     ctrl.market_update_order = lambda order_id, **kw: updates.append((order_id, kw))
     row1 = page._order_rows[0]
     btns = {b.text(): b for b in row1.findChildren(QPushButton)}
-    assert {"Изменить", "Скрыть", "Снять"} <= set(btns)
+    assert {"Изменить", "Скрыть", "Продано", "Отменить"} <= set(btns)
     btns["Скрыть"].click()
     assert updates[-1] == ("o1", {"visible": False})
     row2 = page._order_rows[1]
@@ -1250,11 +1250,20 @@ def test_market_orders_tab_rows_and_actions(new_window):
 
     deletes = []
     ctrl.market_delete_order = lambda order_id: deletes.append(order_id)
-    btn_del = btns["Снять"]
+    btn_del = btns["Отменить"]
     btn_del.click()
-    assert deletes == [] and "Точно снять" in btn_del.text()
+    assert deletes == [] and "Точно отменить" in btn_del.text()
     btn_del.click()
     assert deletes == ["o1"]
+
+    # 0.6.5: «Продано» (в два клика) → market_mark_sold
+    solds = []
+    ctrl.market_mark_sold = lambda order_id: solds.append(order_id)
+    btn_sold = btns["Продано"]
+    btn_sold.click()
+    assert solds == [] and "Точно продано" in btn_sold.text()
+    btn_sold.click()
+    assert solds == ["o1"]
 
     # «Изменить» opens the sell dialog prefilled from the existing order
     page.refresh_account_ui()

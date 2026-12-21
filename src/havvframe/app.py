@@ -219,6 +219,8 @@ class HavvFrameApp(QObject):
         # 0.6.4: продажи WFM → LedgerX; какие ордера сняли мы сами (не продажа)
         self._wf_order_removed: set[str] = set()
         self._wf_delete_pending: Optional[str] = None
+        # 0.6.5: «Продано» — pending-ордер, чья продажа запишется после успешного DELETE
+        self._wf_sold_pending: Optional[dict[str, Any]] = None
         self._last_orders_poll = 0.0
         try:
             self.account = MarketAccount(
@@ -1344,7 +1346,7 @@ class HavvFrameApp(QObject):
             pass
         return "trade"
 
-    def _ledger_wf_sale(self, order: dict[str, Any], sold: int) -> None:
+    def _ledger_wf_sale(self, order: dict[str, Any], sold: int, *, explicit: bool = False) -> None:
         """0.6.4: продажа через WFM — −sold предмета, +платина (ledger_plat), журнал sale."""
         try:
             unit_price = int(order.get("platinum") or 0)
@@ -1380,8 +1382,10 @@ class HavvFrameApp(QObject):
                         break
             except Exception:  # noqa: BLE001
                 section = ""
+            if not section:
+                section = "stack"
         applied = False
-        if ref and section:
+        if ref:
             try:
                 matched = None
                 for ev in self.ledger.unresolved(limit=100):
@@ -1414,10 +1418,15 @@ class HavvFrameApp(QObject):
             log.debug("wf sale plat record failed", exc_info=True)
         if applied and self.inventory_mode() == "ledgerx":
             self._apply_inventory_view()
-        self.notice.emit(
-            f"Warframe.Market: похоже, продано — {name} ×{int(sold)} за {total} пл."
-            + ("" if applied else " (инвентарь не изменён)")
-        )
+        if explicit:
+            self.notice.emit(
+                f"Warframe.Market: продано — {name} ×{int(sold)} за {total} пл. (записано в LedgerX)"
+            )
+        else:
+            self.notice.emit(
+                f"Warframe.Market: похоже, продано — {name} ×{int(sold)} за {total} пл."
+                + ("" if applied else " (инвентарь не изменён)")
+            )
         self.status_changed.emit()
 
     def _check_inventory_health(self) -> None:
@@ -1838,6 +1847,7 @@ class HavvFrameApp(QObject):
             "create": "Warframe.Market: ордер выставлен.",
             "update": "Warframe.Market: ордер обновлён.",
             "delete": "Warframe.Market: ордер снят.",
+            "sold": "Warframe.Market: продано — ордер снят.",
         }.get(action, "Warframe.Market: готово.")
 
     def market_create_sell_order(
@@ -1884,6 +1894,26 @@ class HavvFrameApp(QObject):
         # 0.6.4: запомнить — этот ордер сняли мы сами, а не продали (не считать продажей).
         self._wf_delete_pending = str(order_id)
         self._market_order_work("delete", lambda acc: acc.delete_order(order_id))
+
+    def market_mark_sold(self, order_id: str) -> None:
+        """0.6.5: «Продано» — снять ордер на WFM и записать продажу в LedgerX.
+
+        Сначала DELETE /v2/order/{id}; при успехе — `_ledger_wf_sale` (ядро вычёркивает
+        предмет и пишет платину). Если DELETE не удался — продажа не записывается.
+        """
+        oid = str(order_id or "")
+        if not oid:
+            return
+        order = None
+        for o in self._my_orders:
+            if isinstance(o, dict) and str(o.get("id") or "") == oid:
+                order = dict(o)
+                break
+        if order is None:
+            self.error.emit("Warframe.Market: ордер не найден — обнови список ордеров")
+            return
+        self._wf_sold_pending = {"id": oid, "order": order}
+        self._market_order_work("sold", lambda acc: acc.delete_order(oid))
 
     def market_batch_sell(self, items: list[dict[str, Any]]) -> None:
         """0.4.6: create one visible sell order per selected item (worker thread).
@@ -2025,6 +2055,18 @@ class HavvFrameApp(QObject):
             if action == "delete" and self._wf_delete_pending:
                 self._wf_order_removed.add(str(self._wf_delete_pending))
                 self._wf_delete_pending = None
+            if action == "sold":
+                pend = self._wf_sold_pending or {}
+                self._wf_sold_pending = None
+                try:
+                    if pend.get("id"):
+                        self._wf_order_removed.add(str(pend.get("id")))
+                    order = pend.get("order") or {}
+                    qty = int(order.get("quantity") or 0)
+                    if qty > 0:
+                        self._ledger_wf_sale(order, qty, explicit=True)
+                except Exception:  # noqa: BLE001
+                    log.debug("wf explicit sale handling failed", exc_info=True)
             self._emit_order_action(action, True, "")
             self.notice.emit(self._order_action_text(action))
             self.refresh_my_orders()
@@ -2035,6 +2077,8 @@ class HavvFrameApp(QObject):
             log.info("market account: order action failed (%s)", action)
             if action == "delete":
                 self._wf_delete_pending = None
+            if action == "sold":
+                self._wf_sold_pending = None
             self.error.emit(f"Warframe.Market: {message}")
             self._emit_order_action(action, False, message)
         elif kind == "batch_sell":

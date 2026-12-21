@@ -132,6 +132,7 @@ class MarketPage(QWidget):
         self._icon_labels: dict[str, list[Any]] = {}
         self._sell_dialog: Optional[Any] = None
         self._delete_armed: Optional[str] = None
+        self._sold_armed: Optional[str] = None
         self._build()
         self.refresh_account_ui()
         try:
@@ -452,6 +453,7 @@ class MarketPage(QWidget):
         self._order_rows = []
         self._icon_labels = {}
         self._delete_armed = None
+        self._sold_armed = None
         while self._orders_layout.count():
             item = self._orders_layout.takeAt(0)
             w = item.widget()
@@ -612,10 +614,21 @@ class MarketPage(QWidget):
         )
         btn_vis.clicked.connect(lambda _=False, o=order: self._toggle_order_visible(o))
         btns.addWidget(btn_vis)
-        btn_del = QPushButton("Снять")
+        # 0.6.5: «Продано» — списать предмет из LedgerX, записать платину и снять ордер на WFM.
+        btn_sold = QPushButton("Продано")
+        btn_sold.setObjectName("orderBtn")
+        btn_sold.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_sold.setToolTip(
+            "Продано: списать предмет из LedgerX, записать платину и снять ордер с Warframe.Market "
+            "(в два клика)"
+        )
+        btn_sold.clicked.connect(lambda _=False, o=order, b=btn_sold: self._mark_order_sold(o, b))
+        btns.addWidget(btn_sold)
+        # 0.6.5: «Отменить» — снять ордер без продажи (раньше называлась «Снять»).
+        btn_del = QPushButton("Отменить")
         btn_del.setObjectName("orderBtn")
         btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_del.setToolTip("Удалить ордер (в два клика)")
+        btn_del.setToolTip("Отменить ордер без продажи — удалить с Warframe.Market (в два клика)")
         btn_del.clicked.connect(lambda _=False, o=order, b=btn_del: self._delete_order(o, b))
         btns.addWidget(btn_del)
         lay.addLayout(btns)
@@ -673,14 +686,36 @@ class MarketPage(QWidget):
             self._delete_armed = oid  # first click only arms the confirmation
             if btn is not None:
                 try:
-                    btn.setText("Точно снять?")
+                    btn.setText("Точно отменить?")
                 except Exception:  # noqa: BLE001
                     pass
             return
         self._delete_armed = None
         fn = getattr(self._controller, "market_delete_order", None)
         if callable(fn):
-            self._orders_summary.setText("Снимаю ордер…")
+            self._orders_summary.setText("Отменяю ордер…")
+            try:
+                fn(oid)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _mark_order_sold(self, order: dict[str, Any], btn: Optional[Any] = None) -> None:
+        """0.6.5: «Продано» (в два клика) — market_mark_sold: −предмет, +платина, снять ордер."""
+        oid = str(order.get("id") or "")
+        if not oid:
+            return
+        if self._sold_armed != oid:
+            self._sold_armed = oid
+            if btn is not None:
+                try:
+                    btn.setText("Точно продано?")
+                except Exception:  # noqa: BLE001
+                    pass
+            return
+        self._sold_armed = None
+        fn = getattr(self._controller, "market_mark_sold", None)
+        if callable(fn):
+            self._orders_summary.setText("Записываю продажу…")
             try:
                 fn(oid)
             except Exception:  # noqa: BLE001

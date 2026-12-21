@@ -1469,3 +1469,18 @@ WFM); на скриншоте дважды написано количество
   unit_price, source, note)` под будущий дневной отчёт. UI журнал: `sale` → «продажа WFM».
 - **Тесты**: +8 → 706 passed, 1 skipped; чистый клон — 696 passed, 11 skipped
   (core: craft inferred w/o pending, needs result, plat_tx; app `test_ledger_sales_app.py`: 5 тестов).
+
+
+## 52. v0.6.5 (2026-12-21): «Мои ордера» — кнопки «Продано» / «Отменить»
+
+Запрос: «Добавь просто другие кнопки „Изменить“ „Скрыть“ „Продано“ и „Отменить“. При нажатии
+„Продано“ ядро вычёркивает из инвентаря предмет и отправляет на WFM (снимает и там тоже)».
+- `pages_market._make_order_row`: 4 кнопки — Изменить, Скрыть/Показать, **Продано** (2 клика:
+  «Точно продано?»), **Отменить** (бывшая «Снять», 2 клика: «Точно отменить?»); `_mark_order_sold`.
+- `app.market_mark_sold(order_id)` → `_wf_sold_pending` → `DELETE /v2/order/{id}` (`action="sold"`).
+  `order_ok`/`sold`: `_wf_order_removed.add(id)` + `_ledger_wf_sale(order, qty, explicit=True)`;
+  `order_err` — pending сброшен, ничего не списано; неизвестный ордер — error.
+- `_ledger_wf_sale(..., explicit=False)`: notice-тексты, fallback section="stack" если ref не найден
+  в state (событие sale всё равно пишется, платина — всегда).
+- Тесты: +3 → 709 passed, 1 skipped; чистый клон — 699 passed, 11 skipped. UI-тест кнопок обновлён.
+- Скриншот: ui_market_orders.png.

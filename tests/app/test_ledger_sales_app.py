@@ -147,3 +147,78 @@ def test_relic_open_ambiguity_narrowed_by_owned(temp_data_dir):
         assert ev and ev[0]["delta"] == -1
     finally:
         app.shutdown()
+
+
+# --------------------------------------------------------------------------- 0.6.5: кнопка «Продано»
+def test_market_mark_sold_records_sale_and_removes_order(temp_data_dir):
+    app = _app()
+    try:
+        item = _prime_item(app)
+        ref = item["game_ref"]
+        app.ledger.clear()
+        snap = InventorySnapshot()
+        snap.stacks = {ref: 4}
+        app.ledger.apply_snapshot(snap, "seed")
+        order = {"id": "s1", "itemId": item["id"], "type": "sell", "platinum": 9,
+                 "quantity": 2, "visible": True}
+        app._my_orders = [order]
+        app._orders_fetched_at = int(time.time()) - 10
+        app.refresh_my_orders = lambda quiet=False: None  # no network in tests
+        calls: list[str] = []
+        app._market_order_work = lambda action, fn: calls.append(action)
+        app.market_mark_sold("s1")
+        assert calls == ["sold"]
+        assert app._wf_sold_pending and app._wf_sold_pending["id"] == "s1"
+        # DELETE на WFM прошёл → продажа записана
+        app._handle_account_result("order_ok", {"action": "sold", "order": None})
+        assert app.ledger.state()["stack"].get(ref) == 2
+        tx = app.ledger.plat_tx()
+        assert len(tx) == 1 and tx[0]["delta"] == 18 and tx[0]["qty"] == 2
+        assert app._wf_sold_pending is None and "s1" in app._wf_order_removed
+        sale = [e for e in app.ledger.events(limit=10) if e["reason"] == "sale"]
+        assert sale and sale[0]["delta"] == -2
+        # следующий refresh (ордер исчез) не записывает продажу второй раз
+        app._my_orders = [order]
+        app._orders_fetched_at = int(time.time()) - 10
+        app._handle_account_result("orders", [])
+        assert len(app.ledger.plat_tx()) == 1
+        assert app.ledger.state()["stack"].get(ref) == 2
+    finally:
+        app.shutdown()
+
+
+def test_market_mark_sold_error_records_nothing(temp_data_dir):
+    app = _app()
+    try:
+        item = _prime_item(app)
+        ref = item["game_ref"]
+        app.ledger.clear()
+        snap = InventorySnapshot()
+        snap.stacks = {ref: 4}
+        app.ledger.apply_snapshot(snap, "seed")
+        order = {"id": "s2", "itemId": item["id"], "type": "sell", "platinum": 9,
+                 "quantity": 2, "visible": True}
+        app._my_orders = [order]
+        app._orders_fetched_at = int(time.time()) - 10
+        app.refresh_my_orders = lambda quiet=False: None
+        app._market_order_work = lambda action, fn: None
+        app.market_mark_sold("s2")
+        app._handle_account_result("order_err", {"action": "sold", "message": "boom"})
+        assert app._wf_sold_pending is None
+        assert app.ledger.state()["stack"].get(ref) == 4  # не списали
+        assert app.ledger.plat_tx() == []
+    finally:
+        app.shutdown()
+
+
+def test_market_mark_sold_unknown_order_reports_error(temp_data_dir):
+    app = _app()
+    try:
+        errs: list[str] = []
+        app.error.connect(lambda s: errs.append(str(s)))
+        app._market_order_work = lambda action, fn: (_ for _ in ()).throw(AssertionError("no call"))
+        app.market_mark_sold("nope")
+        assert errs and "не найден" in errs[-1]
+        assert app._wf_sold_pending is None
+    finally:
+        app.shutdown()
