@@ -589,19 +589,29 @@ class InventoryLedger:
             b0 = _bal_at(from_ts)
             b1 = _bal_at(ts_now + 1.0)
             partial = False
+            b0_ts = from_ts
             if b0 is None and balances:
                 # 0.6.7: нет снимка до начала периода — берём самый ранний снимок внутри
                 # (баланс «с первого известного снимка», partial=True).
                 first = next((b for b in balances if b["ts"] <= ts_now + 1.0), None)
                 if first is not None:
                     b0 = int(first["balance"])
+                    b0_ts = float(first["ts"])
                     partial = True
             if b0 is None or b1 is None:
                 bal_delta = None
                 unexplained = None
             else:
                 bal_delta = b1 - b0
-                unexplained = bal_delta - (earned - spent)
+                if partial:
+                    # 0.6.10: окно баланса начинается с первого снимка — для «неучтено» берём
+                    # только операции после него (иначе смешиваются интервалы).
+                    win = [r for r in tx if b0_ts <= float(r.get("ts") or 0) < ts_now + 1.0]
+                    w_earned = sum(int(r["delta"]) for r in win if int(r.get("delta") or 0) > 0)
+                    w_spent = -sum(int(r["delta"]) for r in win if int(r.get("delta") or 0) < 0)
+                    unexplained = bal_delta - (w_earned - w_spent)
+                else:
+                    unexplained = bal_delta - (earned - spent)
             return {
                 "from": from_ts,
                 "to": to_ts,
@@ -626,6 +636,10 @@ class InventoryLedger:
         week = _agg(week_start, ts_now + 1.0)
         month = _agg(month_start, ts_now + 1.0)
         alltime = _agg(0.0, ts_now + 1.0)
+        # 0.6.10: сколько дней периода уже прошло (для «в среднем …/день»).
+        today["elapsed_days"] = 1
+        week["elapsed_days"] = max(1, d.weekday() + 1)
+        month["elapsed_days"] = max(1, d.day)
 
         # серия по дням (14 дней по умолчанию)
         try:

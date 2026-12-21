@@ -930,7 +930,6 @@ class SettingsPage(QWidget):
                 "snapshot": "сверка снимка",
                 "manual": "вручную",
                 "craft": "крафт",
-                "sale": "продажа",
                 "trade": "трейд",
                 "other": "прочее",
             }

@@ -131,6 +131,7 @@ class MarketPage(QWidget):
         self._order_rows: list[Any] = []
         self._icon_labels: dict[str, list[Any]] = {}
         self._sell_dialog: Optional[Any] = None
+        self._sold_dialog: Optional[Any] = None
         self._delete_armed: Optional[str] = None
         self._sold_armed: Optional[str] = None
         self._build()
@@ -619,8 +620,8 @@ class MarketPage(QWidget):
         btn_sold.setObjectName("orderBtn")
         btn_sold.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_sold.setToolTip(
-            "Продано: списать предмет из LedgerX, записать платину и снять ордер с Warframe.Market "
-            "(в два клика)"
+            "Продано: спросит, сколько штук продано; спишет их из LedgerX, запишет платину "
+            "и уменьшит ордер на WFM (или снимет, если продано всё)"
         )
         btn_sold.clicked.connect(lambda _=False, o=order, b=btn_sold: self._mark_order_sold(o, b))
         btns.addWidget(btn_sold)
@@ -700,23 +701,17 @@ class MarketPage(QWidget):
                 pass
 
     def _mark_order_sold(self, order: dict[str, Any], btn: Optional[Any] = None) -> None:
-        """0.6.5: «Продано» (в два клика) — market_mark_sold: −предмет, +платина, снять ордер."""
+        """0.6.5/0.6.10: «Продано» → диалог «сколько штук продано» → market_mark_sold(id, qty)."""
         oid = str(order.get("id") or "")
         if not oid:
             return
-        if self._sold_armed != oid:
-            self._sold_armed = oid
-            if btn is not None:
-                try:
-                    btn.setText("Точно продано?")
-                except Exception:  # noqa: BLE001
-                    pass
-            return
-        self._sold_armed = None
-        fn = getattr(self._controller, "market_mark_sold", None)
-        if callable(fn):
-            self._orders_summary.setText("Записываю продажу…")
-            try:
-                fn(oid)
-            except Exception:  # noqa: BLE001
-                pass
+        try:
+            from .sold_dialog import SoldDialog
+
+            dlg = SoldDialog(self._controller, order, parent=self.window())
+            self._sold_dialog = dlg
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+        except Exception:  # noqa: BLE001
+            self._sold_dialog = None

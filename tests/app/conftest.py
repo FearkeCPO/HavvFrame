@@ -223,6 +223,9 @@ class FakeController:
         self.calls.append(("manual_set_qty", str(ref), int(qty)))
         return True
 
+    def market_mark_sold(self, order_id: str, qty: Any = None) -> None:
+        self.calls.append(("market_mark_sold", str(order_id), qty))
+
     def add_manual_plat(self, delta: int, category: str = "", item: str = "", note: str = "") -> bool:
         self.calls.append(("add_manual_plat", int(delta), str(category), str(item)))
         return True

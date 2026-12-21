@@ -354,7 +354,9 @@ class ReportPage(QWidget):
                     parts.append(f"{_CATEGORY_RU.get(str(ck), str(ck))} −{_fmt_plat(v)}")
             if key != "today":
                 try:
-                    avg = earned / max(1, int(days))
+                    # 0.6.10: среднее за прошедшие дни периода, а не за полные 7/30.
+                    elapsed = int(p.get("elapsed_days") or days)
+                    avg = earned / max(1, elapsed)
                 except Exception:  # noqa: BLE001
                     avg = 0.0
                 parts.append(f"в среднем {avg:.1f} пл./день")
@@ -492,6 +494,8 @@ class ReportPage(QWidget):
             )
             if un is not None:
                 s += f" · неучтено {_sg(un)}"
+            if p.get("balance_partial"):
+                s += " · баланс с первого снимка"
             lines.append(s)
         if now_bal is None:
             lines.append(

@@ -1256,14 +1256,18 @@ def test_market_orders_tab_rows_and_actions(new_window):
     btn_del.click()
     assert deletes == ["o1"]
 
-    # 0.6.5: «Продано» (в два клика) → market_mark_sold
+    # 0.6.10: «Продано» → диалог «сколько штук продано» → market_mark_sold(id, qty)
     solds = []
-    ctrl.market_mark_sold = lambda order_id: solds.append(order_id)
+    ctrl.market_mark_sold = lambda order_id, qty=None: solds.append((order_id, qty))
     btn_sold = btns["Продано"]
     btn_sold.click()
-    assert solds == [] and "Точно продано" in btn_sold.text()
-    btn_sold.click()
-    assert solds == ["o1"]
+    dlg = page._sold_dialog
+    assert dlg is not None and dlg._order_id == "o1"
+    assert dlg._qty_spin.value() == 2  # по умолчанию — весь ордер
+    assert "остаток" in dlg._hint.text().lower() or "всё" in dlg._hint.text().lower()
+    dlg._qty_spin.setValue(1)
+    dlg._btn_sold.click()
+    assert solds == [("o1", 1)]
 
     # «Изменить» opens the sell dialog prefilled from the existing order
     page.refresh_account_ui()
@@ -1879,9 +1883,9 @@ def test_report_page_platinum_metrics(new_window):
         "today": {"earned": 14, "spent": 0, "net": 14, "count": 1,
                   "categories": {"prime_junk": 14}, "top": []},
         "week": {"earned": 84, "spent": 0, "net": 84, "count": 3,
-                 "categories": {"prime_junk": 14, "trade": 70}, "top": []},
+                 "categories": {"prime_junk": 14, "trade": 70}, "top": [], "elapsed_days": 1},
         "month": {"earned": 120, "spent": 20, "net": 100, "count": 5,
-                  "categories": {"prime_junk": 40, "trade": 80},
+                  "categories": {"prime_junk": 40, "trade": 80}, "elapsed_days": 21,
                   "top": [{"name": "Джайра Прайм: Система (Чертеж)", "total": 60, "qty": 4, "count": 3}]},
         "all_time": {"earned": 200, "spent": 20, "net": 180, "count": 8, "categories": {}, "top": []},
         "series": [{"day": "20.12", "ts": 0, "earned": 0, "spent": 0},
@@ -1901,7 +1905,9 @@ def test_report_page_platinum_metrics(new_window):
     assert "<img" in page._period_cards["today"][0].text()  # 0.6.9: значок платины, не «пл.»
     assert "Потрачено: 20" in page._period_cards["month"][1].text()
     assert "прайм-хлам 40" in page._period_cards["month"][2].text()
-    assert "в среднем" in page._period_cards["week"][2].text()
+    # 0.6.10: среднее — за прошедшие дни (week elapsed 1 → 84.0; month 21 → 5.7), не за 7/30
+    assert "в среднем 84.0" in page._period_cards["week"][2].text()
+    assert "в среднем 5.7" in page._period_cards["month"][2].text()
     assert page._days_box.count() == 2
     assert "Джайра" in page._top_label.text() and "60" in page._top_label.text()
     assert "×2" in page._recent_label.text() and "+14" in page._recent_label.text()

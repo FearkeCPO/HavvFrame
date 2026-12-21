@@ -384,3 +384,36 @@ def test_platinum_report_balance_and_stats(tmp_path, catalog_path):
         assert t["expense_categories"] == {"purchase": 20}
     finally:
         db.close()
+
+
+def test_platinum_report_partial_balance_window(tmp_path, catalog_path):
+    """0.6.10: при частичном балансе «неучтено» считается только по окну с первого снимка."""
+    import time as _time
+
+    db = _make_db(tmp_path, catalog_path)
+    try:
+        led = InventoryLedger(db)
+        now = _time.mktime((2026, 12, 23, 15, 0, 0, 0, 0, -1))
+        led.add_plat(14, "prime_junk", "X", 1, 14, ts=now - 3600)  # до первого снимка
+        s = InventorySnapshot()
+        s.stacks = {"/x": 1}
+        s.platinum = 514
+        led.apply_snapshot(s, "alecaframe", ts=now - 1800)  # первый снимок (частичный период)
+        rep = led.platinum_report(now=now)
+        t = rep["today"]
+        assert t["balance_partial"] is True and t["balance_start"] == 514
+        assert t["balance_delta"] == 0 and t["earned"] == 14
+        assert t["unexplained"] == 0  # окно с первого снимка: операций после него нет
+        assert t["elapsed_days"] == 1
+        # продажа +20 после снимка и новый снимок 534 → окно полностью объяснено
+        led.add_plat(20, "trade", "Y", 1, 20, ts=now - 600)
+        s2 = InventorySnapshot()
+        s2.stacks = {"/x": 1}
+        s2.platinum = 534
+        led.apply_snapshot(s2, "alecaframe", ts=now - 300)
+        rep2 = led.platinum_report(now=now)
+        t2 = rep2["today"]
+        assert t2["earned"] == 34 and t2["balance_delta"] == 20 and t2["unexplained"] == 0
+        assert rep2["week"]["elapsed_days"] == 3 and rep2["month"]["elapsed_days"] == 23
+    finally:
+        db.close()

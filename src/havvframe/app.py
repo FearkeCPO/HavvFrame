@@ -223,9 +223,14 @@ class HavvFrameApp(QObject):
         self._orders_quiet = False
         # 0.6.4: продажи WFM → LedgerX; какие ордера сняли мы сами (не продажа)
         self._wf_order_removed: set[str] = set()
-        self._wf_delete_pending: Optional[str] = None
-        # 0.6.5: «Продано» — pending-ордер, чья продажа запишется после успешного DELETE
-        self._wf_sold_pending: Optional[dict[str, Any]] = None
+        # 0.6.10: pending-наборы по id (раньше был один слот — параллельные действия путались);
+        # pending значит «операция в полёте»: детектор продаж такие id не трогает.
+        self._wf_delete_pending: set[str] = set()
+        # 0.6.5/0.6.10: «Продано» — id → {"order": снимок ордера, "sold": сколько продано}
+        self._wf_sold_pending: dict[str, dict[str, Any]] = {}
+        # 0.6.10: наши PATCH количества («Изменить» / частичная продажа) — id → ожидаемое qty;
+        # такое изменение количества продажей не считается.
+        self._wf_update_expected: dict[str, int] = {}
         self._last_orders_poll = 0.0
         self._last_report_notice_check = 0.0
         try:
@@ -1488,6 +1493,18 @@ class HavvFrameApp(QObject):
                 except Exception:  # noqa: BLE001
                     pass
                 continue
+            if oid in self._wf_delete_pending or oid in self._wf_sold_pending:
+                continue  # 0.6.10: наша операция ещё в полёте — итог учтёт order_ok
+            if oid in self._wf_update_expected:
+                # 0.6.10: наш PATCH количества (правка «Изменить»/частичная продажа) — не продажа.
+                exp = self._wf_update_expected.pop(oid)
+                now_o = cur.get(oid)
+                if now_o is not None:
+                    try:
+                        if int(now_o.get("quantity") or 0) == int(exp):
+                            continue
+                    except (TypeError, ValueError):
+                        pass
             try:
                 old_qty = int(order.get("quantity") or 0)
             except (TypeError, ValueError):
@@ -1521,10 +1538,17 @@ class HavvFrameApp(QObject):
     def _ledger_wf_sale(self, order: dict[str, Any], sold: int, *, explicit: bool = False) -> None:
         """0.6.4: продажа через WFM — −sold предмета, +платина (ledger_plat), журнал sale."""
         try:
-            unit_price = int(order.get("platinum") or 0)
+            trade_price = int(order.get("platinum") or 0)
         except (TypeError, ValueError):
-            unit_price = 0
-        total = int(unit_price) * int(sold)
+            trade_price = 0
+        try:
+            per_trade = max(1, int(order.get("perTrade") or order.get("per_trade") or 1))
+        except (TypeError, ValueError):
+            per_trade = 1
+        # 0.6.10: WFM «platinum» — цена за трейд (пачку из perTrade шт.), а sold — штуки:
+        # всего = platinum × sold / perTrade (для perTrade=1 — как раньше).
+        total = int(trade_price) * int(sold) // per_trade
+        unit_price = int(round(total / int(sold))) if int(sold) > 0 else 0
         iid = str(order.get("itemId") or order.get("item_id") or "")
         item: Any = None
         try:
@@ -1590,10 +1614,6 @@ class HavvFrameApp(QObject):
             log.debug("wf sale plat record failed", exc_info=True)
         if applied and self.inventory_mode() == "ledgerx":
             self._apply_inventory_view()
-        try:
-            self._check_platinum_goals()
-        except Exception:  # noqa: BLE001
-            pass
         if explicit:
             self.notice.emit(
                 f"Warframe.Market: продано — {name} ×{int(sold)} за {total} пл. (записано в LedgerX)"
@@ -1603,6 +1623,11 @@ class HavvFrameApp(QObject):
                 f"Warframe.Market: похоже, продано — {name} ×{int(sold)} за {total} пл."
                 + ("" if applied else " (инвентарь не изменён)")
             )
+        try:
+            # 0.6.10: после notice о продаже — «цель выполнена» остаётся видимой последней.
+            self._check_platinum_goals()
+        except Exception:  # noqa: BLE001
+            pass
         self.status_changed.emit()
 
     def _check_inventory_health(self) -> None:
@@ -1993,20 +2018,25 @@ class HavvFrameApp(QObject):
         return out
 
     # ---- 0.4.3: sell-order write actions (POST/PATCH/DELETE /v2/order...) ----------
-    def _market_order_work(self, action: str, fn: Any) -> None:
+    def _market_order_work(self, action: str, fn: Any, *, order_id: str = "") -> None:
         acc = self.account
         if acc is None:
             self.error.emit("Warframe.Market: аккаунт недоступен")
             self._emit_order_action(action, False, "аккаунт недоступен")
             return
 
+        oid = str(order_id or "")
+
         def work() -> None:
             try:
                 result = fn(acc)
-                self._account_result.emit("order_ok", {"action": action, "order": result})
+                self._account_result.emit(
+                    "order_ok", {"action": action, "order": result, "id": oid}
+                )
             except Exception as exc:  # noqa: BLE001 - message is user-facing
                 self._account_result.emit(
-                    "order_err", {"action": action, "message": str(exc) or type(exc).__name__}
+                    "order_err",
+                    {"action": action, "message": str(exc) or type(exc).__name__, "id": oid},
                 )
 
         threading.Thread(target=work, name="havvframe-market-order", daemon=True).start()
@@ -2058,24 +2088,35 @@ class HavvFrameApp(QObject):
         visible: Optional[bool] = None,
     ) -> None:
         """0.4.3: change price/quantity or hide/show one order — ``PATCH /v2/order/{id}``."""
+        if quantity is not None:
+            # 0.6.10: правка количества нами — НЕ продажа (частичная продажа — через «Продано»).
+            try:
+                self._wf_update_expected[str(order_id)] = int(quantity)
+            except (TypeError, ValueError):
+                pass
         self._market_order_work(
             "update",
             lambda acc: acc.update_order(
                 order_id, platinum=platinum, quantity=quantity, visible=visible
             ),
+            order_id=str(order_id),
         )
 
     def market_delete_order(self, order_id: str) -> None:
         """0.4.3: remove one order — ``DELETE /v2/order/{id}``."""
         # 0.6.4: запомнить — этот ордер сняли мы сами, а не продали (не считать продажей).
-        self._wf_delete_pending = str(order_id)
-        self._market_order_work("delete", lambda acc: acc.delete_order(order_id))
+        self._wf_delete_pending.add(str(order_id))
+        self._market_order_work(
+            "delete", lambda acc: acc.delete_order(order_id), order_id=str(order_id)
+        )
 
-    def market_mark_sold(self, order_id: str) -> None:
-        """0.6.5: «Продано» — снять ордер на WFM и записать продажу в LedgerX.
+    def market_mark_sold(self, order_id: str, qty: Optional[int] = None) -> None:
+        """0.6.5/0.6.10: «Продано» — сколько штук продано → списать в LedgerX и поправить/снять ордер.
 
-        Сначала DELETE /v2/order/{id}; при успехе — `_ledger_wf_sale` (ядро вычёркивает
-        предмет и пишет платину). Если DELETE не удался — продажа не записывается.
+        ``qty`` — сколько штук продано (по умолчанию — весь ордер). В воркере сначала читаем
+        свежий список ордеров (кэш мог отстать, напр. ордер изменили на сайте): продано всё —
+        DELETE /v2/order/{id}; иначе PATCH quantity = остаток, и лот остаётся на WFM.
+        Продажа пишется только при успехе запроса.
         """
         oid = str(order_id or "")
         if not oid:
@@ -2088,8 +2129,37 @@ class HavvFrameApp(QObject):
         if order is None:
             self.error.emit("Warframe.Market: ордер не найден — обнови список ордеров")
             return
-        self._wf_sold_pending = {"id": oid, "order": order}
-        self._market_order_work("sold", lambda acc: acc.delete_order(oid))
+        try:
+            sold = int(qty) if qty is not None else int(order.get("quantity") or 0)
+        except (TypeError, ValueError):
+            sold = int(order.get("quantity") or 0)
+        sold = max(1, sold)
+        self._wf_sold_pending[oid] = {"order": order, "sold": sold}
+
+        def work(acc: Any) -> dict[str, Any]:
+            actual = sold
+            try:
+                fresh = next(
+                    (
+                        o
+                        for o in acc.my_orders()
+                        if isinstance(o, dict) and str(o.get("id") or "") == oid
+                    ),
+                    None,
+                )
+                fresh_qty = int((fresh or {}).get("quantity") or 0)
+                if fresh_qty > 0:
+                    actual = fresh_qty
+            except Exception:  # noqa: BLE001 - не смогли обновить — работаем по кэшу
+                pass
+            if sold >= actual:
+                acc.delete_order(oid)
+                return {"id": oid, "mode": "full", "remaining": 0}
+            remaining = actual - sold
+            acc.update_order(oid, quantity=remaining)
+            return {"id": oid, "mode": "partial", "remaining": remaining}
+
+        self._market_order_work("sold", work, order_id=oid)
 
     def market_batch_sell(self, items: list[dict[str, Any]]) -> None:
         """0.4.6: create one visible sell order per selected item (worker thread).
@@ -2227,34 +2297,69 @@ class HavvFrameApp(QObject):
         elif kind == "order_ok":
             payload = data if isinstance(data, dict) else {}
             action = str(payload.get("action") or "")
+            result = payload.get("order")
+            info = result if isinstance(result, dict) else {}
+            oid = str(payload.get("id") or info.get("id") or "")
             log.info("market account: order action ok (%s)", action)
-            if action == "delete" and self._wf_delete_pending:
-                self._wf_order_removed.add(str(self._wf_delete_pending))
-                self._wf_delete_pending = None
+            if action == "delete":
+                if not oid and self._wf_delete_pending:
+                    oid = next(iter(self._wf_delete_pending))
+                if oid:
+                    self._wf_delete_pending.discard(oid)
+                    if info.get("already_gone"):
+                        # 0.6.10: DELETE 404 — ордер уже исчез (продан/снят не нами): не помечаем
+                        # «своим снятием», чтобы детект продаж записал продажу.
+                        pass
+                    else:
+                        self._wf_order_removed.add(oid)
             if action == "sold":
-                pend = self._wf_sold_pending or {}
-                self._wf_sold_pending = None
-                try:
-                    if pend.get("id"):
-                        self._wf_order_removed.add(str(pend.get("id")))
-                    order = pend.get("order") or {}
-                    qty = int(order.get("quantity") or 0)
-                    if qty > 0:
-                        self._ledger_wf_sale(order, qty, explicit=True)
-                except Exception:  # noqa: BLE001
-                    log.debug("wf explicit sale handling failed", exc_info=True)
+                # 0.6.10: pending/итог — по id конкретного ордера (параллельные «Продано» не путаются).
+                if not oid and self._wf_sold_pending:
+                    oid = next(iter(self._wf_sold_pending))
+                pend = self._wf_sold_pending.pop(oid, None) if oid else None
+                if pend is not None:
+                    try:
+                        order = pend.get("order") or {}
+                        sold = int(pend.get("sold") or 0)
+                        if str(info.get("mode") or "full") == "partial":
+                            try:
+                                self._wf_update_expected[oid] = int(info.get("remaining") or 0)
+                            except (TypeError, ValueError):
+                                pass
+                        else:
+                            self._wf_order_removed.add(oid)
+                        if sold > 0:
+                            self._ledger_wf_sale(order, sold, explicit=True)
+                    except Exception:  # noqa: BLE001
+                        log.debug("wf explicit sale handling failed", exc_info=True)
             self._emit_order_action(action, True, "")
-            self.notice.emit(self._order_action_text(action))
+            if action != "sold":
+                # 0.6.10: у «Продано» уже есть подробный notice (и «цель выполнена») —
+                # общий «ордер снят» его не перезаписывает.
+                self.notice.emit(self._order_action_text(action))
             self.refresh_my_orders()
         elif kind == "order_err":
             payload = data if isinstance(data, dict) else {}
             action = str(payload.get("action") or "")
             message = str(payload.get("message") or "не удалось выполнить действие")
+            oid = str(payload.get("id") or "")
             log.info("market account: order action failed (%s)", action)
             if action == "delete":
-                self._wf_delete_pending = None
+                if oid:
+                    self._wf_delete_pending.discard(oid)
+                else:
+                    self._wf_delete_pending.clear()
             if action == "sold":
-                self._wf_sold_pending = None
+                if oid:
+                    self._wf_sold_pending.pop(oid, None)
+                    self._wf_update_expected.pop(oid, None)
+                else:
+                    self._wf_sold_pending.clear()
+            if action == "update":
+                if oid:
+                    self._wf_update_expected.pop(oid, None)
+                else:
+                    self._wf_update_expected.clear()
             self.error.emit(f"Warframe.Market: {message}")
             self._emit_order_action(action, False, message)
         elif kind == "batch_sell":

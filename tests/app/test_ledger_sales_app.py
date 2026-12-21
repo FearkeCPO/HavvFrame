@@ -165,16 +165,16 @@ def test_market_mark_sold_records_sale_and_removes_order(temp_data_dir):
         app._orders_fetched_at = int(time.time()) - 10
         app.refresh_my_orders = lambda quiet=False: None  # no network in tests
         calls: list[str] = []
-        app._market_order_work = lambda action, fn: calls.append(action)
+        app._market_order_work = lambda action, fn, **kw: calls.append(action)
         app.market_mark_sold("s1")
         assert calls == ["sold"]
-        assert app._wf_sold_pending and app._wf_sold_pending["id"] == "s1"
+        assert "s1" in app._wf_sold_pending and app._wf_sold_pending["s1"]["sold"] == 2
         # DELETE на WFM прошёл → продажа записана
         app._handle_account_result("order_ok", {"action": "sold", "order": None})
         assert app.ledger.state()["stack"].get(ref) == 2
         tx = app.ledger.plat_tx()
         assert len(tx) == 1 and tx[0]["delta"] == 18 and tx[0]["qty"] == 2
-        assert app._wf_sold_pending is None and "s1" in app._wf_order_removed
+        assert not app._wf_sold_pending and "s1" in app._wf_order_removed
         sale = [e for e in app.ledger.events(limit=10) if e["reason"] == "sale"]
         assert sale and sale[0]["delta"] == -2
         # следующий refresh (ордер исчез) не записывает продажу второй раз
@@ -201,10 +201,10 @@ def test_market_mark_sold_error_records_nothing(temp_data_dir):
         app._my_orders = [order]
         app._orders_fetched_at = int(time.time()) - 10
         app.refresh_my_orders = lambda quiet=False: None
-        app._market_order_work = lambda action, fn: None
+        app._market_order_work = lambda action, fn, **kw: None
         app.market_mark_sold("s2")
         app._handle_account_result("order_err", {"action": "sold", "message": "boom"})
-        assert app._wf_sold_pending is None
+        assert not app._wf_sold_pending
         assert app.ledger.state()["stack"].get(ref) == 4  # не списали
         assert app.ledger.plat_tx() == []
     finally:
@@ -216,10 +216,10 @@ def test_market_mark_sold_unknown_order_reports_error(temp_data_dir):
     try:
         errs: list[str] = []
         app.error.connect(lambda s: errs.append(str(s)))
-        app._market_order_work = lambda action, fn: (_ for _ in ()).throw(AssertionError("no call"))
+        app._market_order_work = lambda action, fn, **kw: (_ for _ in ()).throw(AssertionError("no call"))
         app.market_mark_sold("nope")
         assert errs and "не найден" in errs[-1]
-        assert app._wf_sold_pending is None
+        assert not app._wf_sold_pending
     finally:
         app.shutdown()
 
@@ -270,5 +270,254 @@ def test_set_platinum_goal_below_earned_notifies_once(temp_data_dir):
         notices.clear()
         app.set_platinum_goals(week=20)
         assert any("Недельная цель выполнена" in n for n in notices), notices
+    finally:
+        app.shutdown()
+
+
+# --------------------------------------------------------------------------- 0.6.10: «Продано» — сколько штук
+class _FakeAcc:
+    """Фейковый аккаунт для воркера market_mark_sold: свежий список ордеров + PATCH/DELETE."""
+
+    def __init__(self, fresh: list[dict]) -> None:
+        self.fresh = [dict(o) for o in fresh]
+        self.called: list[tuple] = []
+
+    def my_orders(self) -> list[dict]:
+        return [dict(o) for o in self.fresh]
+
+    def update_order(self, oid: str, **kw) -> dict:
+        self.called.append(("update", oid, kw))
+        return {"id": oid, **kw}
+
+    def delete_order(self, oid: str) -> dict:
+        self.called.append(("delete", oid))
+        return {"id": oid}
+
+
+def _capture_work(app) -> list:
+    work: list = []
+    app._market_order_work = lambda action, fn, **kw: work.append((action, fn, kw))
+    app.refresh_my_orders = lambda quiet=False: None
+    return work
+
+
+def test_partial_sale_records_only_sold_and_keeps_lot(temp_data_dir):
+    """0.6.10: продано 1 из 7 → −1, +8 пл., PATCH quantity=6 (лот остаётся), без двойного учёта."""
+    app = _app()
+    try:
+        item = _prime_item(app)
+        ref = item["game_ref"]
+        app.ledger.clear()
+        snap = InventorySnapshot()
+        snap.stacks = {ref: 7}
+        app.ledger.apply_snapshot(snap, "seed")
+        order = {"id": "p1", "itemId": item["id"], "type": "sell", "platinum": 8,
+                 "quantity": 7, "visible": True}
+        app._my_orders = [order]
+        app._orders_fetched_at = int(time.time()) - 10
+        work = _capture_work(app)
+        app.market_mark_sold("p1", 1)
+        action, fn, kw = work[-1]
+        assert action == "sold" and kw.get("order_id") == "p1"
+        acc = _FakeAcc([order])
+        res = fn(acc)
+        assert res == {"id": "p1", "mode": "partial", "remaining": 6}
+        assert acc.called == [("update", "p1", {"quantity": 6})]  # НЕ delete
+        # PATCH прошёл → продажа записана только на 1 шт.
+        app._handle_account_result("order_ok", {"action": "sold", "order": res, "id": "p1"})
+        assert app.ledger.state()["stack"].get(ref) == 6
+        tx = app.ledger.plat_tx()
+        assert len(tx) == 1 and tx[0]["delta"] == 8 and tx[0]["qty"] == 1
+        ev = [e for e in app.ledger.events(limit=6) if e["reason"] == "sale"]
+        assert ev and ev[0]["delta"] == -1
+        assert app._wf_update_expected.get("p1") == 6
+        assert "p1" not in app._wf_order_removed
+        # приходит список с quantity 6 → это наш PATCH, НЕ вторая продажа
+        app._my_orders = [order]
+        app._handle_account_result("orders", [dict(order, quantity=6)])
+        assert len(app.ledger.plat_tx()) == 1
+        assert app.ledger.state()["stack"].get(ref) == 6
+        assert "p1" not in app._wf_update_expected
+    finally:
+        app.shutdown()
+
+
+def test_partial_sale_uses_fresh_qty_when_cache_is_stale(temp_data_dir):
+    """Кэш ордера устарел (1 шт.), а на WFM реально 7: 1 продано → PATCH 6, а не DELETE."""
+    app = _app()
+    try:
+        item = _prime_item(app)
+        ref = item["game_ref"]
+        app.ledger.clear()
+        snap = InventorySnapshot()
+        snap.stacks = {ref: 7}
+        app.ledger.apply_snapshot(snap, "seed")
+        stale = {"id": "p2", "itemId": item["id"], "type": "sell", "platinum": 8,
+                 "quantity": 1, "visible": True}
+        app._my_orders = [stale]  # кэш отстал
+        app._orders_fetched_at = int(time.time()) - 10
+        work = _capture_work(app)
+        app.market_mark_sold("p2", 1)  # «продал 1»
+        _, fn, _kw = work[-1]
+        acc = _FakeAcc([dict(stale, quantity=7)])  # свежий WFM: 7 шт.
+        res = fn(acc)
+        assert res == {"id": "p2", "mode": "partial", "remaining": 6}
+        assert acc.called == [("update", "p2", {"quantity": 6})]
+        app._handle_account_result("order_ok", {"action": "sold", "order": res, "id": "p2"})
+        assert app.ledger.state()["stack"].get(ref) == 6
+        assert app.ledger.plat_tx()[0]["delta"] == 8
+    finally:
+        app.shutdown()
+
+
+def test_full_sale_when_qty_covers_fresh_order_uses_delete(temp_data_dir):
+    app = _app()
+    try:
+        item = _prime_item(app)
+        ref = item["game_ref"]
+        app.ledger.clear()
+        snap = InventorySnapshot()
+        snap.stacks = {ref: 2}
+        app.ledger.apply_snapshot(snap, "seed")
+        order = {"id": "p3", "itemId": item["id"], "type": "sell", "platinum": 8,
+                 "quantity": 2, "visible": True}
+        app._my_orders = [order]
+        app._orders_fetched_at = int(time.time()) - 10
+        work = _capture_work(app)
+        app.market_mark_sold("p3", 2)
+        _, fn, _kw = work[-1]
+        acc = _FakeAcc([order])
+        res = fn(acc)
+        assert res == {"id": "p3", "mode": "full", "remaining": 0}
+        assert acc.called == [("delete", "p3")]
+        app._handle_account_result("order_ok", {"action": "sold", "order": res, "id": "p3"})
+        assert not app.ledger.state()["stack"].get(ref)  # 0 → строки нет
+        assert app.ledger.plat_tx()[0]["delta"] == 16 and app.ledger.plat_tx()[0]["qty"] == 2
+        assert "p3" in app._wf_order_removed
+    finally:
+        app.shutdown()
+
+
+def test_own_quantity_edit_is_not_a_sale(temp_data_dir):
+    """0.6.10: правка количества через «Изменить» (PATCH) больше не пишет продажу."""
+    app = _app()
+    try:
+        item = _prime_item(app)
+        ref = item["game_ref"]
+        app.ledger.clear()
+        snap = InventorySnapshot()
+        snap.stacks = {ref: 5}
+        app.ledger.apply_snapshot(snap, "seed")
+        order = {"id": "e1", "itemId": item["id"], "type": "sell", "platinum": 12,
+                 "quantity": 5, "visible": True}
+        app._my_orders = [order]
+        app._orders_fetched_at = int(time.time()) - 10
+        app.refresh_my_orders = lambda quiet=False: None
+        app._market_order_work = lambda action, fn, **kw: None
+        app.market_update_order("e1", platinum=12, quantity=2, visible=True)
+        assert app._wf_update_expected.get("e1") == 2
+        app._handle_account_result("order_ok", {"action": "update", "order": {"id": "e1"}})
+        app._handle_account_result("orders", [dict(order, quantity=2)])
+        assert app.ledger.state()["stack"].get(ref) == 5  # не списали
+        assert app.ledger.plat_tx() == []
+        assert [e for e in app.ledger.events(limit=10) if e["reason"] == "sale"] == []
+        assert "e1" not in app._wf_update_expected  # ожидание израсходовано
+    finally:
+        app.shutdown()
+
+
+def test_overlapping_sold_actions_are_attributed_by_id(temp_data_dir):
+    """0.6.10: два «Продано» подряд — каждый order_ok пишет свой ордер (pending по id)."""
+    app = _app()
+    try:
+        item = _prime_item(app)
+        ref = item["game_ref"]
+        app.ledger.clear()
+        snap = InventorySnapshot()
+        snap.stacks = {ref: 5}
+        app.ledger.apply_snapshot(snap, "seed")
+        a = {"id": "A", "itemId": item["id"], "type": "sell", "platinum": 5,
+             "quantity": 2, "visible": True}
+        b = {"id": "B", "itemId": item["id"], "type": "sell", "platinum": 7,
+             "quantity": 1, "visible": True}
+        app._my_orders = [a, b]
+        app._orders_fetched_at = int(time.time()) - 10
+        work = _capture_work(app)
+        app.market_mark_sold("A", 1)
+        app.market_mark_sold("B", 1)
+        assert set(app._wf_sold_pending) == {"A", "B"}
+        # A: частичная (2→1)
+        app._handle_account_result(
+            "order_ok", {"action": "sold", "order": {"id": "A", "mode": "partial", "remaining": 1}, "id": "A"}
+        )
+        assert app.ledger.state()["stack"].get(ref) == 4
+        assert app.ledger.plat_tx()[0]["delta"] == 5 and app.ledger.plat_tx()[0]["qty"] == 1
+        assert app._wf_update_expected.get("A") == 1 and "B" in app._wf_sold_pending
+        # B: полная
+        app._handle_account_result(
+            "order_ok", {"action": "sold", "order": {"id": "B", "mode": "full", "remaining": 0}, "id": "B"}
+        )
+        assert app.ledger.state()["stack"].get(ref) == 3
+        assert app.ledger.plat_tx()[0]["delta"] == 7 and app.ledger.plat_tx()[0]["qty"] == 1
+        assert "B" in app._wf_order_removed and not app._wf_sold_pending
+        # A-шный PATCH отражается в списке (qty 1) → не продажа
+        app._my_orders = [a, b]
+        app._handle_account_result("orders", [dict(a, quantity=1)])
+        assert app.ledger.state()["stack"].get(ref) == 3
+        assert len(app.ledger.plat_tx()) == 2
+    finally:
+        app.shutdown()
+
+
+# --------------------------------------------------------------------------- 0.6.10: ещё фиксы из ревью
+def test_bulk_order_per_trade_price(temp_data_dir):
+    """perTrade: «platinum» — цена за пачку; 60 пл. за 6 шт × 12 шт = 120 пл. (а не 720)."""
+    app = _app()
+    try:
+        item = _prime_item(app)
+        ref = item["game_ref"]
+        app.ledger.clear()
+        snap = InventorySnapshot()
+        snap.stacks = {ref: 30}
+        app.ledger.apply_snapshot(snap, "seed")
+        order = {"id": "b1", "itemId": item["id"], "type": "sell", "platinum": 60,
+                 "perTrade": 6, "quantity": 12, "visible": True}
+        app._ledger_wf_sale(order, 12, explicit=True)
+        tx = app.ledger.plat_tx()[0]
+        assert tx["delta"] == 120 and tx["qty"] == 12 and tx["unit_price"] == 10
+        app._ledger_wf_sale(order, 6, explicit=True)  # частичная: 6 шт = одна пачка
+        tx = app.ledger.plat_tx()[0]
+        assert tx["delta"] == 60 and tx["qty"] == 6
+        assert app.ledger.state()["stack"].get(ref) == 12
+    finally:
+        app.shutdown()
+
+
+def test_cancel_404_already_gone_still_records_sale(temp_data_dir):
+    """DELETE 404 (ордер уже исчез) не помечается «нашим снятием» → продажа не теряется."""
+    app = _app()
+    try:
+        item = _prime_item(app)
+        ref = item["game_ref"]
+        app.ledger.clear()
+        snap = InventorySnapshot()
+        snap.stacks = {ref: 5}
+        app.ledger.apply_snapshot(snap, "seed")
+        order = {"id": "del404", "itemId": item["id"], "type": "sell", "platinum": 7,
+                 "quantity": 2, "visible": True}
+        app._my_orders = [order]
+        app._orders_fetched_at = int(time.time()) - 10
+        app.refresh_my_orders = lambda quiet=False: None
+        app._market_order_work = lambda action, fn, **kw: None
+        app.market_delete_order("del404")
+        assert "del404" in app._wf_delete_pending
+        app._handle_account_result(
+            "order_ok", {"action": "delete", "order": {"already_gone": True, "id": "del404"}, "id": "del404"}
+        )
+        assert "del404" not in app._wf_order_removed and not app._wf_delete_pending
+        app._handle_account_result("orders", [])
+        assert app.ledger.state()["stack"].get(ref) == 3
+        tx = app.ledger.plat_tx()
+        assert tx and tx[0]["delta"] == 14 and tx[0]["qty"] == 2
     finally:
         app.shutdown()

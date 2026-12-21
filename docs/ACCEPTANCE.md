@@ -1543,3 +1543,28 @@ WFM); на скриншоте дважды написано количество
 - Тест `test_report_platinum_icon_instead_of_pl_text`; обновлён `test_report_page_platinum_metrics`.
   Итог 717 passed, 1 skipped; чистый клон — 707 passed, 11 skipped.
 - Скриншот ui_report.png обновлён (видны значки вместо «пл.»).
+
+
+## 57. v0.6.10 (2026-12-21): «Продано» — сколько штук; частичная продажа; фиксы code-review
+
+Инцидент: продано 1 из 7 «Ревенант Прайм: Система (Чертеж)», нажал «Продано» → ордер снят с WFM
+целиком (записалось −1 и +8 пл. — верно; но лот из 7 штук исчез).
+- `ui/sold_dialog.py::SoldDialog` (кол-во, 1..9999, по умолчанию весь ордер; подсказка «частично →
+  остаток N останется в лоте / всё → ордер снимется»); `pages_market._mark_order_sold` открывает
+  диалог; `app.market_mark_sold(order_id, qty)` — воркер: свежий `my_orders()` → `sold >= actual`
+  ? DELETE : PATCH quantity=actual−sold; `order_ok/sold` пишет `_ledger_wf_sale(order, sold,
+  explicit=True)` по `_wf_sold_pending[oid]`, для partial — `_wf_update_expected[oid]=remaining`.
+- `_wf_delete_pending: set[str]`, `_wf_sold_pending: dict[str, {...}]`, `_wf_update_expected:
+  dict[str, int]`; `_market_order_work(..., order_id=)` кладёт id в payload; детектор
+  `_ledger_wf_orders_changed` пропускает pending-id и ожидаемые PATCH-qty; `market_update_order`
+  при quantity ставит expected (своя правка — не продажа); order_err чистит по id.
+- DELETE 404 `already_gone` → не добавляется в `_wf_order_removed` (авто-детект запишет продажу).
+- `_ledger_wf_sale`: `perTrade` (`total = platinum×sold//perTrade`, `unit_price=total/sold`);
+  notice о продаже → `_check_platinum_goals()` последней; `order_ok` не шлёт общий notice для
+  `sold`.
+- `platinum_report`: `elapsed_days` (today 1 / week weekday+1 / month day); partial balance →
+  `unexplained` по окну с первого снимка; UI: «в среднем» по elapsed, пометка «баланс с первого
+  снимка». `pages_misc`: убран дубликат ключа `sale`.
+- Тесты: +8 → 725 passed, 1 skipped; чистый клон — 715 passed, 11 skipped.
+- Осталось из code-review: сеты (фиктивный built-root ref) и сопоставление недостач по
+  `abs(delta)==sold`.
