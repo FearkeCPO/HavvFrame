@@ -1419,3 +1419,19 @@ WFM); на скриншоте дважды написано количество
 - **Тесты**: +4 → 694 passed, 1 skipped; чистый клон — 684 passed, 11 skipped. FakeController:
   `reconcile_list/resolve_reconcile/ledger_search_items/manual_set_qty`.
 - **Скриншот**: ui_settings_ledger.png (Сверка + ручная правка).
+
+
+## 49. v0.7.1 (2026-12-21): «Сверка» — только недостача; приход (лут/награды) → drop
+
+Фидбек: скриншот «СВЕРКА (8)» со строками «+1 Мистическая Инвестиция · награда», «+14 TauFornax…» —
+«это чо?». Причина: LedgerX пока не читает награды обычных миссий, поэтому новый снимок после
+миссии (16:23:43: Kuva, SteelEssence, TauFornax-ресурсы, моды, чертёж — 22 позиции) дал диффы «+N»,
+которые падали в «Сверку».
+- `apply_snapshot`: `d > 0` → `_emit(..., "drop", ..., resolved=1)`; `d < 0` → `snapshot`, `resolved=0`.
+- `resolve_positive_backlog()` → UPDATE старых `resolved=0 AND delta>0 AND reason='snapshot'` в
+  `drop`; вызывается в `app.__init__`; на реальной БД: 22 unresolved → 18 перемещено → 4 недостачи.
+- `_refresh_reconcile`: `total` из `ledger_status.unresolved`; «СВЕРКА (N)» = общее число;
+  «показаны первые 8 из N»; сигнатура включает total.
+- Причины журнала: `drop` → «приход (лут/награда)»; подсказка «Сверки» — про недостачу.
+- Тесты: +1 → 695 passed, 1 skipped; чистый клон — 685 passed, 11 skipped.
+- Скриншот ui_settings_ledger.png обновлён.

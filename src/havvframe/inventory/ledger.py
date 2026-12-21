@@ -172,8 +172,13 @@ class InventoryLedger:
                     else:
                         removed += -d
                     totals[section] = totals.get(section, 0) + abs(d)
-                    # 0.7.0: расхождение со снимком — «необъяснённое», попадает в «Сверку».
-                    self._emit(when, section, ref, d, "snapshot", source, "сверка снимка", resolved=0)
+                    if d > 0:
+                        # 0.7.1: приход — это почти всегда лут/награда миссии, не «расхождение».
+                        # Пишем в журнал как drop и НЕ засоряем «Сверку».
+                        self._emit(when, section, ref, d, "drop", source, "приход (лут/награда)", resolved=1)
+                    else:
+                        # 0.7.0: недостача — «необъяснённое» (крафт/продажа/трейд), в «Сверку».
+                        self._emit(when, section, ref, d, "snapshot", source, "сверка снимка", resolved=0)
         with self.db.transaction():
             self.db.execute("DELETE FROM ledger_state")
             rows = []
@@ -349,6 +354,20 @@ class InventoryLedger:
             return int(
                 (self.db.query_one("SELECT COUNT(*) AS n FROM ledger_events WHERE resolved = 0") or {}).get("n") or 0
             )
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def resolve_positive_backlog(self) -> int:
+        """0.7.1: старые «плюсы» в очереди сверки → приход (drop), resolved=1."""
+        try:
+            before = self.unresolved_count()
+            if before:
+                self.db.execute(
+                    "UPDATE ledger_events SET resolved = 1, reason = 'drop', "
+                    "detail = 'приход (лут/награда)' "
+                    "WHERE resolved = 0 AND delta > 0 AND reason = 'snapshot'"
+                )
+            return before - self.unresolved_count()
         except Exception:  # noqa: BLE001
             return 0
 

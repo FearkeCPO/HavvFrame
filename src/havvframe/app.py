@@ -172,6 +172,13 @@ class HavvFrameApp(QObject):
         self._health_key: tuple[Any, ...] = ()
         self._last_health_check = 0.0
         try:
+            # 0.7.1: старые плюсы из очереди сверки (лут/награды) — принять как приход.
+            moved = self.ledger.resolve_positive_backlog()
+            if moved:
+                log.info("LedgerX: %d positive reconcile row(s) auto-classified as drop", moved)
+        except Exception:  # noqa: BLE001
+            log.debug("ledger backlog migration failed", exc_info=True)
+        try:
             # 0.6.0: первый запуск после обновления — заложить базу LedgerX из уже
             # сохранённого снимка инвентаря (из БД), чтобы LedgerX сразу был не пуст.
             if not self.ledger.stats().get("has_state") and not self.snapshot.is_empty():

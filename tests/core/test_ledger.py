@@ -106,30 +106,48 @@ def test_ledger_clear_and_event_limit(tmp_path, catalog_path):
 
 
 def test_ledger_reconcile_queue_and_resolution(tmp_path, catalog_path):
-    """0.7.0: расхождения со снимком попадают в «Сверку»; причина — снимает их."""
+    """0.7.0/0.7.1: недостача со снимка попадает в «Сверку»; приход — drop (не в «Сверку»)."""
     db = _make_db(tmp_path, catalog_path)
     try:
         led = InventoryLedger(db, clock=lambda: 100.0)
         led.apply_snapshot(_snap(kuva=5, relic=3), "alecaframe", ts=100.0)
-        # unexplained snapshot diff: relic 3 -> 1, bp +2
+        # unexplained snapshot diff: relic 3 -> 1 (loss), bp +2 (gain)
         led.apply_snapshot(_snap(kuva=5, relic=1, bp=2), "alecaframe", ts=200.0)
         un = led.unresolved()
-        assert len(un) == 2
-        by_ref = {r["ref"]: r for r in un}
-        assert by_ref[RELIC]["delta"] == -2 and by_ref[RELIC]["reason"] == "snapshot"
-        assert by_ref[PRIME_BP]["delta"] == 2
-        assert led.stats()["unresolved"] == 2
+        # 0.7.1: приход (+2 bp) — это drop; в «Сверке» только недостача (−2 relic).
+        assert len(un) == 1
+        assert un[0]["ref"] == RELIC and un[0]["delta"] == -2 and un[0]["reason"] == "snapshot"
+        assert led.stats()["unresolved"] == 1
+        ev = {e["ref"]: e for e in led.events(limit=10) if e["reason"] in ("drop", "snapshot")}
+        assert ev[PRIME_BP]["delta"] == 2 and ev[PRIME_BP]["reason"] == "drop"
         # reward events are already «explained» and do not clutter the queue
         led.add_event("stack", KUVA, 1, "reward")
-        assert len(led.unresolved()) == 2
-        # user says: the −2 relic is a craft; +2 bp is a reward
-        assert led.resolve_event(by_ref[RELIC]["id"], "craft") is True
-        assert led.resolve_event(by_ref[PRIME_BP]["id"], "reward") is True
+        assert len(led.unresolved()) == 1
+        # user says: the −2 relic is a craft
+        assert led.resolve_event(un[0]["id"], "craft") is True
         assert led.unresolved() == [] and led.stats()["unresolved"] == 0
-        # resolved reason is in the journal now
         ev = {e["id"]: e for e in led.events(limit=10)}
-        assert ev[by_ref[RELIC]["id"]]["reason"] == "craft"
+        assert ev[un[0]["id"]]["reason"] == "craft"
         assert led.resolve_event(999999, "x") is False
+    finally:
+        db.close()
+
+
+def test_ledger_positive_backlog_auto_drop(tmp_path, catalog_path):
+    """0.7.1: старые «плюсы» в очереди сверки (0.7.0) при первом старте → drop, resolved."""
+    db = _make_db(tmp_path, catalog_path)
+    try:
+        led = InventoryLedger(db, clock=lambda: 100.0)
+        led.apply_snapshot(_snap(kuva=5, relic=3), "alecaframe", ts=100.0)
+        led.add_event("stack", KUVA, 3, "snapshot", "alecaframe", resolved=0)  # old-style +
+        led.add_event("stack", RELIC, -1, "snapshot", "alecaframe", resolved=0)
+        assert led.unresolved_count() == 2
+        assert led.resolve_positive_backlog() == 1
+        left = led.unresolved()
+        assert len(left) == 1 and left[0]["ref"] == RELIC
+        ev = {e["ref"]: e for e in led.events(limit=10)}
+        assert ev[KUVA]["reason"] == "drop" and ev[KUVA]["delta"] == 3
+        assert led.resolve_positive_backlog() == 0  # nothing left to move
     finally:
         db.close()
 

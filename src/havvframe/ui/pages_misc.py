@@ -785,10 +785,11 @@ class SettingsPage(QWidget):
         l4.addWidget(self._reconcile_title)
         l4.addWidget(
             self._hint(
-                "Места, где наш учёт разошёлся со снимком инвентаря (награды/открытия реликов "
-                "учтены, а реальность другая — например, крафт, продажа или трейд, которые пока "
-                "не отслеживаются). Выбери причину и нажми «Применить» — расхождение уйдёт из "
-                "списка, а причина останется в журнале."
+                "Недостача: предметов в снимке меньше, чем по нашему учёту (награды/открытия "
+                "реликов учтены, а реальность другая — например, крафт, продажа или трейд, "
+                "которые пока не отслеживаются). Выбери причину и нажми «Применить» — строка "
+                "уйдёт из списка, причина останется в журнале. Приход (лут/награды миссий) "
+                "сюда не попадает — он пишется в журнал как «приход (лут/награда)»."
             )
         )
         self._reconcile_box = QVBoxLayout()
@@ -921,6 +922,7 @@ class SettingsPage(QWidget):
             lines = []
             reasons = {
                 "reward": "награда релика",
+                "drop": "приход (лут/награда)",
                 "relic_open": "открытие релика",
                 "snapshot": "сверка снимка",
                 "manual": "вручную",
@@ -955,7 +957,15 @@ class SettingsPage(QWidget):
                 rows = list(fn(limit=8) or [])
             except Exception:  # noqa: BLE001
                 rows = []
-        sig = tuple((r.get("id"), r.get("delta"), r.get("reason")) for r in rows)
+        total = len(rows)
+        try:
+            stfn = getattr(self._controller, "ledger_status", None)
+            st = dict(stfn() or {}) if callable(stfn) else {}
+            if st.get("unresolved") is not None:
+                total = int(st.get("unresolved") or 0)
+        except Exception:  # noqa: BLE001
+            pass
+        sig = (total, tuple((r.get("id"), r.get("delta"), r.get("reason")) for r in rows))
         if sig == getattr(self, "_reconcile_sig", None):
             return
         self._reconcile_sig = sig
@@ -968,7 +978,7 @@ class SettingsPage(QWidget):
         except Exception:  # noqa: BLE001
             pass
         try:
-            self._reconcile_title.setText(f"СВЕРКА ({len(rows)})" if rows else "СВЕРКА")
+            self._reconcile_title.setText(f"СВЕРКА ({total})" if total else "СВЕРКА")
         except Exception:  # noqa: BLE001
             pass
         if not rows:
@@ -976,6 +986,10 @@ class SettingsPage(QWidget):
             empty.setObjectName("hint")
             self._reconcile_box.addWidget(empty)
             return
+        if total > len(rows):
+            more = QLabel(f"показаны первые {len(rows)} из {total}")
+            more.setObjectName("hint")
+            self._reconcile_box.addWidget(more)
         neg_opts = [("craft", "крафт"), ("sale", "продажа"), ("trade", "трейд"), ("other", "другое")]
         pos_opts = [("reward", "награда"), ("trade", "трейд/подарок"), ("other", "другое")]
         for e in rows:
