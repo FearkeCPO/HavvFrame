@@ -1155,3 +1155,38 @@ docs/dev/reward_hud_incident_2325.md, docs/dev/ocr_timing_forensics.md.
   11 skipped.
 - **Скриншоты**: ui_inventory_selection.png (карточки: 3 выбрано, ≈ 27 пл., «Продать (3)»),
   ui_batch_sell_dialog.png, ui_inventory_selection_list.png (список).
+
+
+## 41. v0.4.7 (2026-12-21): listed-предметы не выбираются; панель без дубля; «Вы хотите продать N … X лотов … Z лотов»
+
+Фидбек 0.4.6: «нельзя было выбрать предмет, который уже стоит на площадке (подсвечен и имеет значок
+WFM); на скриншоте дважды написано количество предметов — лучше: Выбрано A предметов ≈ B [значок
+платины] Продать (без цифры); и когда жмёшь продать, появляется меню (вы хотите продать N предметов,
+это создаст X лотов. Всего будет Z лотов (то есть с теми, что уже есть))».
+- **listed не выбирается**: `_on_item_clicked` → если `_listed_order(row) is not None`, клик
+  игнорируется (и если вдруг был в `_selected` — убирается); tooltip в `_make_row`/`_make_card`:
+  «… · уже на продаже — изменить можно в «Моих ордерах»». `_selected_rows` дополнительно
+  отфильтровывает `_listed_order(r) is not None`; `_update_selection_bar` при `dropped = _selected -
+  alive` снимает `selected`-property с виджетов (`_set_widget_selected`, выделено из `_on_item_clicked`/
+  `_clear_selection`). Т.е. если предмет стал listed (ордер появился/обновился) — он выпадает из
+  выделения сам (после `sync_account` → `_rebuild` → `_update_selection_bar`).
+- **Панель**: `_btn_sell_selected` — текст всегда «Продать» (без «(N)»); `_sel_total` — «≈ 8»/«≈ 17»/
+  «≈ —» без «пл.», рядом новый `_sel_icon` QLabel с `currency_pixmap("platinum", 16)` (виден, когда
+  total > 0); unknown → « (без цены: k)». «Выбрано: N предмет(а/ов)» осталось.
+- **Подтверждение**: `_on_sell_selected` всегда открывает `BatchSellDialog` (и для 1 выбранного);
+  одиночный `SellDialog` остался только в «Мои ордера» → «Изменить» (`InventoryPage._sell_dialog`
+  удалён). `BatchSellDialog._sub`: «Вы хотите продать N предметов. Это создаст X лотов. Всего будет Z
+  лотов (то есть с теми, что уже есть).» — N = len(items), X = pending (не listed), Z =
+  `_existing_orders` (из `my_sell_orders()` → len, иначе `market_account_status()["orders"]`) + X;
+  кнопка — «Продать» (disabled + «Выставлять нечего» если X=0), после done → «Закрыть».
+- **Тесты**: +2 (минус старый `test_inventory_sell_button_opens_dialog_or_login_page` давно заменён):
+  `test_inventory_listed_items_cannot_be_selected` (клик по listed — `_selected` пуст, панель скрыта;
+  свободный выбирается; стал listed → выпал), `test_batch_sell_dialog_counts_existing_lots`
+  (7 существующих + 3 → Z=10, N=3, X=3); обновлены `test_inventory_selection_bar_and_sell` («≈ 8»/«≈ 17»,
+  «Продать» без цифры, 1 выбранный → BatchSellDialog «Вы хотите продать 1 предмет.»),
+  `test_batch_sell_dialog_builds_orders_and_reports` (N=2→X=2→Z=2, кнопка «Продать»),
+  `test_batch_sell_dialog_skips_items_already_on_sale` (N=2, X=1, Z=2). Итог: 670 passed, 1 skipped;
+  чистый клон — 660 passed, 11 skipped.
+- **Скриншоты**: ui_inventory_selection.png (3 listed бирюзовые + 3 выбранных золотых; «≈ 32 [платина]
+  Продать»), ui_batch_sell_dialog.png («Вы хотите продать 3 предмета. Это создаст 3 лота. Всего будет
+  6 лотов…»), ui_inventory_selection_list.png.

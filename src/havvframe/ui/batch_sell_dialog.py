@@ -72,6 +72,7 @@ class BatchSellDialog(QDialog):
                 {"item_id": iid, "name": str(it.get("name") or iid), "count": cnt, "price": price}
             )
         self._listed: set[str] = self._fetch_listed()
+        self._existing_orders: int = self._fetch_existing_count()
         self._spins: list[tuple[dict[str, Any], QSpinBox, QLabel]] = []
         self._busy = False
         self._done = False
@@ -104,6 +105,22 @@ class BatchSellDialog(QDialog):
             if orders:
                 out.add(it["item_id"])
         return out
+
+    def _fetch_existing_count(self) -> int:
+        """How many sell orders are already on the market (for «Всего будет Z лотов»)."""
+        fn = getattr(self._controller, "my_sell_orders", None)
+        if callable(fn):
+            try:
+                return len(list(fn() or []))
+            except Exception:  # noqa: BLE001
+                pass
+        fn = getattr(self._controller, "market_account_status", None)
+        if callable(fn):
+            try:
+                return int(dict(fn() or {}).get("orders") or 0)
+            except Exception:  # noqa: BLE001
+                pass
+        return 0
 
     def _pending(self) -> list[dict[str, Any]]:
         return [it for it in self._items if it["item_id"] not in self._listed]
@@ -159,7 +176,7 @@ class BatchSellDialog(QDialog):
 
         buttons = QHBoxLayout()
         buttons.setSpacing(8)
-        self._btn_sell = QPushButton("Выставить ордера")
+        self._btn_sell = QPushButton("Продать")
         self._btn_sell.setObjectName("primary")
         self._btn_sell.clicked.connect(self._primary_clicked)
         buttons.addWidget(self._btn_sell)
@@ -240,20 +257,23 @@ class BatchSellDialog(QDialog):
                 lbl.setText(f"= {v} пл.")
             except Exception:  # noqa: BLE001
                 pass
-        bits = [f"Выбрано предметов: {len(self._items)}", f"будет выставлено ордеров: {len(pending)}"]
-        if self._listed:
-            bits.append(f"уже на продаже (пропуск): {len(self._listed)}")
-        self._sub.setText(" · ".join(bits))
+        # 0.4.7: confirmation wording — N items → X new lots → Z lots in total
+        n_items = len(self._items)
+        x_new = len(pending)
+        z_total = self._existing_orders + x_new
+        self._sub.setText(
+            f"Вы хотите продать {n_items} {_plural(n_items, 'предмет', 'предмета', 'предметов')}. "
+            f"Это создаст {x_new} {_plural(x_new, 'лот', 'лота', 'лотов')}. "
+            f"Всего будет {z_total} {_plural(z_total, 'лот', 'лота', 'лотов')} "
+            "(то есть с теми, что уже есть)."
+        )
         self._total.setText(
             f"Итого ≈ {total} пл. · "
             + (f"по нашей цене; количество = сколько у тебя есть" if pending else "выставлять нечего")
         )
         if not self._busy and not self._done:
-            n = len(pending)
-            self._btn_sell.setEnabled(n > 0)
-            self._btn_sell.setText(
-                f"Выставить {n} {_plural(n, 'ордер', 'ордера', 'ордеров')}" if n else "Выставить нечего"
-            )
+            self._btn_sell.setEnabled(x_new > 0)
+            self._btn_sell.setText("Продать" if x_new else "Выставлять нечего")
 
     # ------------------------------------------------------------------ actions
     def _primary_clicked(self) -> None:

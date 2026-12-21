@@ -970,6 +970,7 @@ def test_inventory_selection_bar_and_sell(new_window):
     ctrl = w._controller
     ctrl.market = _M({"p1": _Q(4), "p2": _Q(9)})
     ctrl.my_sell_orders_for = lambda item_id: []
+    ctrl.my_sell_orders = lambda: []
     ctrl.market_account_status = lambda: {"available": True, "logged_in": False, "orders": 0}
     page._all_rows = [
         {"id": "p1", "ru_name": "Бёрстон Прайм: Приёмник", "count": 2, "ducats": 15},
@@ -989,21 +990,22 @@ def test_inventory_selection_bar_and_sell(new_window):
     assert page._size_sel.isHidden() is True  # «Вид:» replaced by the selection bar
     assert page._size_caption.isHidden() is True
     assert page._sel_label.text() == "Выбрано: 1 предмет"
-    assert page._sel_total.text() == "≈ 8 пл."  # 4 пл. × 2 шт.
-    assert page._btn_sell_selected.text() == "Продать (1)"
+    assert page._sel_total.text() == "≈ 8"  # 4 пл. × 2 шт. — 0.4.7: number + platinum icon
+    assert page._sel_icon.isHidden() is False
+    assert page._btn_sell_selected.text() == "Продать"  # 0.4.7: no item count on the button
 
     row2 = page._item_widgets["p2"][0]
     row2.clicked.emit()
     assert page._sel_label.text() == "Выбрано: 2 предмета"
-    assert page._sel_total.text() == "≈ 17 пл."  # 4×2 + 9×1
-    assert page._btn_sell_selected.text() == "Продать (2)"
+    assert page._sel_total.text() == "≈ 17"  # 4×2 + 9×1
+    assert page._btn_sell_selected.text() == "Продать"
 
     # not logged in -> the Market page (login)
     page._btn_sell_selected.click()
     assert w._current == "market"
     w.show_page("inventory")
 
-    # logged in, 2+ selected -> BatchSellDialog (same total)
+    # logged in, 2 selected -> «Вы хотите продать …» dialog
     ctrl.market_account_status = lambda: {
         "available": True, "logged_in": True, "name": "Tenno", "verified": True, "orders": 0,
     }
@@ -1012,17 +1014,20 @@ def test_inventory_selection_bar_and_sell(new_window):
     dlg = page._batch_dialog
     assert dlg is not None and [it["item_id"] for it in dlg._items] == ["p1", "p2"]
     assert "17" in dlg._total.text()
+    assert "Вы хотите продать 2 предмета." in dlg._sub.text()
     dlg.close()
     page._batch_dialog = None
 
-    # single selection -> the usual SellDialog at our realistic price
+    # single selection -> the same confirmation dialog (0.4.7), with N=1
     page._item_widgets["p2"][0].clicked.emit()  # deselect p2 -> only p1
     assert page._selected == {"p1"}
     page._btn_sell_selected.click()
-    sd = page._sell_dialog
-    assert sd is not None and sd._item_id == "p1" and sd._price_spin.value() == 4
+    sd = page._batch_dialog
+    assert sd is not None and [it["item_id"] for it in sd._items] == ["p1"]
+    assert sd._spins[0][1].value() == 4
+    assert "Вы хотите продать 1 предмет." in sd._sub.text()
     sd.close()
-    page._sell_dialog = None
+    page._batch_dialog = None
 
     # «Снять выделение» -> the «Вид:» switcher comes back
     page._btn_clear_sel.click()
@@ -1044,12 +1049,47 @@ def test_inventory_selection_bar_and_sell(new_window):
     assert page._sel_bar.isHidden() is True
 
 
+def test_inventory_listed_items_cannot_be_selected(new_window):
+    """0.4.7: an item already on Warframe.Market (WFM mark + highlight) is not selectable."""
+    w = new_window
+    page = w._inventory_page
+    ctrl = w._controller
+    ctrl.market = _M({"p1": _Q(4), "p2": _Q(9)})
+    ctrl.market_account_status = lambda: {
+        "available": True, "logged_in": True, "name": "Tenno", "orders": 1,
+    }
+    listed = {"itemId": "p1", "type": "sell", "platinum": 4, "quantity": 2, "visible": True}
+    ctrl.my_sell_orders_by_item = lambda: {"p1": dict(listed)}
+    page._all_rows = [
+        {"id": "p1", "ru_name": "Бёрстон Прайм: Приёмник", "count": 2, "ducats": 15},
+        {"id": "p2", "ru_name": "Брэйтон Прайм (Чертеж)", "count": 1, "ducats": 25},
+    ]
+    page.sync_account()
+
+    row1 = page._item_widgets["p1"][0]
+    assert row1.property("listed") is True
+    assert "уже на продаже" in row1.toolTip()
+    row1.clicked.emit()
+    assert page._selected == set()  # listed item is ignored
+    assert page._sel_bar.isHidden() is True
+
+    # a free item selects fine
+    page._item_widgets["p2"][0].clicked.emit()
+    assert page._selected == {"p2"}
+    # …and if it becomes listed meanwhile (its order appeared), it drops out of the selection
+    ctrl.my_sell_orders_by_item = lambda: {"p1": dict(listed), "p2": dict(listed, itemId="p2")}
+    page.sync_account()
+    assert page._selected == set()
+    assert page._sel_bar.isHidden() is True
+
+
 def test_batch_sell_dialog_builds_orders_and_reports(new_window):
     from havvframe.ui.batch_sell_dialog import BatchSellDialog
 
     w = new_window
     ctrl = w._controller
     ctrl.my_sell_orders_for = lambda item_id: []
+    ctrl.my_sell_orders = lambda: []
     calls = []
     ctrl.market_batch_sell = lambda items: calls.append(items)
     items = [
@@ -1058,7 +1098,10 @@ def test_batch_sell_dialog_builds_orders_and_reports(new_window):
     ]
     dlg = BatchSellDialog(ctrl, items, parent=w)
     try:
-        assert dlg._btn_sell.text() == "Выставить 2 ордера"
+        # 0.4.7: confirmation wording — N items → X lots → Z lots in total
+        assert "Вы хотите продать 2 предмета. Это создаст 2 лота. Всего будет 2 лота" in dlg._sub.text()
+        assert "(то есть с теми, что уже есть)." in dlg._sub.text()
+        assert dlg._btn_sell.text() == "Продать"
         assert "17" in dlg._total.text()
         assert [s.value() for _it, s, _l in dlg._spins] == [4, 9]
         dlg._spins[0][1].setValue(5)
@@ -1082,6 +1125,32 @@ def test_batch_sell_dialog_builds_orders_and_reports(new_window):
         dlg.close()
 
 
+def test_batch_sell_dialog_counts_existing_lots(new_window):
+    """0.4.7: «Всего будет Z лотов (то есть с теми, что уже есть)» = existing + new."""
+    from havvframe.ui.batch_sell_dialog import BatchSellDialog
+
+    w = new_window
+    ctrl = w._controller
+    ctrl.my_sell_orders_for = lambda item_id: []
+    ctrl.my_sell_orders = lambda: [{"id": f"o{i}", "type": "sell"} for i in range(7)]
+    dlg = BatchSellDialog(
+        ctrl,
+        [
+            {"item_id": "p1", "name": "A", "count": 2, "price": 4},
+            {"item_id": "p2", "name": "B", "count": 1, "price": 9},
+            {"item_id": "p3", "name": "C", "count": 1, "price": 1},
+        ],
+        parent=w,
+    )
+    try:
+        text = dlg._sub.text()
+        assert "Вы хотите продать 3 предмета." in text
+        assert "Это создаст 3 лота." in text
+        assert "Всего будет 10 лотов (то есть с теми, что уже есть)." in text
+    finally:
+        dlg.close()
+
+
 def test_batch_sell_dialog_skips_items_already_on_sale(new_window):
     from havvframe.ui.batch_sell_dialog import BatchSellDialog
 
@@ -1091,6 +1160,7 @@ def test_batch_sell_dialog_skips_items_already_on_sale(new_window):
         {"id": "o1", "itemId": "p1", "type": "sell", "platinum": 4, "quantity": 1, "visible": True}
     ]
     ctrl.my_sell_orders_for = lambda item_id: existing if item_id == "p1" else []
+    ctrl.my_sell_orders = lambda: list(existing)
     calls = []
     ctrl.market_batch_sell = lambda items: calls.append(items)
     dlg = BatchSellDialog(
@@ -1104,7 +1174,11 @@ def test_batch_sell_dialog_skips_items_already_on_sale(new_window):
     try:
         assert dlg._listed == {"p1"}
         assert len(dlg._spins) == 1  # only p2 gets a price spin
-        assert dlg._btn_sell.text() == "Выставить 1 ордер"
+        assert dlg._btn_sell.text() == "Продать"
+        # N=2 selected, X=1 new lot, Z=1 existing + 1 new = 2 lots
+        assert "Вы хотите продать 2 предмета." in dlg._sub.text()
+        assert "Это создаст 1 лот." in dlg._sub.text()
+        assert "Всего будет 2 лота" in dlg._sub.text()
         dlg._btn_sell.click()
         assert [it["item_id"] for it in calls[0]] == ["p2"]
     finally:

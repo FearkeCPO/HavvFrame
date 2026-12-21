@@ -69,7 +69,6 @@ class InventoryPage(QWidget):
         self._tab = "prime"
         self._orders_map: dict[str, dict[str, Any]] = {}
         self._account_logged = False
-        self._sell_dialog: Optional[Any] = None
         self._batch_dialog: Optional[Any] = None
         self._selected: set[str] = set()
         self._item_widgets: dict[str, list[Any]] = {}
@@ -225,6 +224,17 @@ class InventoryPage(QWidget):
             "Примерная стоимость: наша реалистичная цена × количество всех копий выбранных предметов"
         )
         sb.addWidget(self._sel_total)
+        # 0.4.7: «≈ 503 [значок платины]» instead of «≈ 503 пл.»
+        self._sel_icon = QLabel()
+        try:
+            pm = self._currency_pm("platinum", 16)
+            if pm is not None and not pm.isNull():
+                self._sel_icon.setPixmap(pm)
+        except Exception:  # noqa: BLE001
+            pass
+        self._sel_icon.setToolTip("Платина")
+        self._sel_icon.setStyleSheet("background: transparent; border: none;")
+        sb.addWidget(self._sel_icon)
         self._btn_sell_selected = QPushButton("Продать")
         self._btn_sell_selected.setObjectName("primary")
         self._btn_sell_selected.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -398,50 +408,68 @@ class InventoryPage(QWidget):
             return few
         return many
 
+    def _set_widget_selected(self, iid: str, mark: bool) -> None:
+        for w in self._item_widgets.get(iid, []):
+            try:
+                w.setProperty("selected", bool(mark))
+                w.style().unpolish(w)
+                w.style().polish(w)
+            except Exception:  # noqa: BLE001
+                pass
+
     def _on_item_clicked(self, row: dict[str, Any]) -> None:
-        """0.4.6: click on a row/card toggles it in the sell selection."""
+        """0.4.6: click on a row/card toggles it in the sell selection.
+
+        0.4.7: an item already listed on Warframe.Market (WFM mark + highlight) can
+        NOT be selected — it is changed / hidden / removed in «Мои ордера».
+        """
         iid = str(row.get("id") or "")
         if not iid:
+            return
+        if self._listed_order(row) is not None:
+            if iid in self._selected:
+                self._selected.discard(iid)
+                self._set_widget_selected(iid, False)
+                self._update_selection_bar()
             return
         if iid in self._selected:
             self._selected.discard(iid)
         else:
             self._selected.add(iid)
-        mark = iid in self._selected
-        for w in self._item_widgets.get(iid, []):
-            try:
-                w.setProperty("selected", mark)
-                w.style().unpolish(w)
-                w.style().polish(w)
-            except Exception:  # noqa: BLE001
-                pass
+        self._set_widget_selected(iid, iid in self._selected)
         self._update_selection_bar()
 
     def _clear_selection(self) -> None:
         if not self._selected:
             return
         self._selected.clear()
-        for widgets in self._item_widgets.values():
-            for w in widgets:
-                try:
-                    w.setProperty("selected", False)
-                    w.style().unpolish(w)
-                    w.style().polish(w)
-                except Exception:  # noqa: BLE001
-                    pass
+        for iid in list(self._item_widgets):
+            self._set_widget_selected(iid, False)
         self._update_selection_bar()
 
     def _selected_rows(self) -> list[dict[str, Any]]:
         if not self._selected:
             return []
-        return [r for r in self._all_rows if str(r.get("id") or "") in self._selected]
+        # 0.4.7: listed items are never part of the selection
+        return [
+            r
+            for r in self._all_rows
+            if str(r.get("id") or "") in self._selected and self._listed_order(r) is None
+        ]
 
     def _update_selection_bar(self) -> None:
-        """0.4.6: «Вид:» ↔ selection bar: «Выбрано: N · ≈ X пл. · Продать (N) · Снять выделение»."""
+        """0.4.6: «Вид:» ↔ selection bar: «Выбрано: N · ≈ X [plat] · Продать · Снять выделение».
+
+        0.4.7: no item count on the button (it was shown twice); the total is followed by
+        the platinum icon instead of «пл.»; items that became listed are dropped.
+        """
         rows = self._selected_rows()
         alive = {str(r.get("id") or "") for r in rows}
-        if alive != self._selected:
+        dropped = self._selected - alive
+        if dropped:
             self._selected = {i for i in self._selected if i in alive}
+            for iid in dropped:
+                self._set_widget_selected(iid, False)
         if not rows:
             try:
                 self._sel_bar.setVisible(False)
@@ -463,11 +491,17 @@ class InventoryPage(QWidget):
         self._sel_label.setText(
             f"Выбрано: {n} {self._plural(n, 'предмет', 'предмета', 'предметов')}"
         )
-        txt = f"≈ {int(round(total))} пл." if total > 0 else "≈ —"
-        if unknown:
-            txt += f" (без цены: {unknown})"
+        if total > 0:
+            txt = f"≈ {int(round(total))}"
+            if unknown:
+                txt += f" (без цены: {unknown})"
+        else:
+            txt = "≈ —"
         self._sel_total.setText(txt)
-        self._btn_sell_selected.setText(f"Продать ({n})")
+        try:
+            self._sel_icon.setVisible(total > 0)
+        except Exception:  # noqa: BLE001
+            pass
         try:
             self._sel_bar.setVisible(True)
             self._size_caption.setVisible(False)
@@ -506,38 +540,27 @@ class InventoryPage(QWidget):
             self.my_orders_requested.emit()  # → страница Warframe.Market (вход)
             return
         try:
-            if len(rows) == 1:
-                from .sell_dialog import SellDialog
+            # 0.4.7: «Продать» always opens the «Вы хотите продать N предметов…» dialog
+            # (1 selected item too); the per-item editor stays in «Мои ордера → Изменить».
+            from .batch_sell_dialog import BatchSellDialog
 
-                row = rows[0]
-                unit = self._unit_price(row.get("id"))
-                price = int(round(unit)) if unit else None
-                dlg = SellDialog(self._controller, row, price=price, parent=self.window())
-                dlg.show()
-                dlg.raise_()
-                dlg.activateWindow()
-                self._sell_dialog = dlg
-            else:
-                from .batch_sell_dialog import BatchSellDialog
-
-                items = []
-                for r in rows:
-                    unit = self._unit_price(r.get("id"))
-                    items.append(
-                        {
-                            "item_id": str(r.get("id") or ""),
-                            "name": str(r.get("ru_name") or ""),
-                            "count": max(1, int(r.get("count") or 1)),
-                            "price": int(round(unit)) if unit else None,
-                        }
-                    )
-                dlg = BatchSellDialog(self._controller, items, parent=self.window())
-                dlg.show()
-                dlg.raise_()
-                dlg.activateWindow()
-                self._batch_dialog = dlg
+            items = []
+            for r in rows:
+                unit = self._unit_price(r.get("id"))
+                items.append(
+                    {
+                        "item_id": str(r.get("id") or ""),
+                        "name": str(r.get("ru_name") or ""),
+                        "count": max(1, int(r.get("count") or 1)),
+                        "price": int(round(unit)) if unit else None,
+                    }
+                )
+            dlg = BatchSellDialog(self._controller, items, parent=self.window())
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+            self._batch_dialog = dlg
         except Exception:  # noqa: BLE001 - dialogs are optional UI
-            self._sell_dialog = None
             self._batch_dialog = None
 
     # ------------------------------------------------------------------ sizing
@@ -1082,7 +1105,12 @@ class InventoryPage(QWidget):
         if iid in self._selected:
             w.setProperty("selected", True)  # 0.4.6: selected for the bulk sale
         w.clicked.connect(lambda r=row: self._on_item_clicked(r))
-        w.setToolTip(f"{row.get('ru_name') or ''} · клик — выбрать для продажи")
+        if self._listed_order(row) is not None:
+            w.setToolTip(
+                f"{row.get('ru_name') or ''} · уже на продаже — изменить можно в «Моих ордерах»"
+            )
+        else:
+            w.setToolTip(f"{row.get('ru_name') or ''} · клик — выбрать для продажи")
         self._item_widgets.setdefault(iid, []).append(w)
         w.setMinimumHeight(40)
         lay = QHBoxLayout(w)
@@ -1181,7 +1209,12 @@ class InventoryPage(QWidget):
         top.addLayout(texts, 1)
         top.addWidget(self._make_price_widget(row, card=True))
         lay.addLayout(top)
-        card.setToolTip(f"{row.get('ru_name') or ''} · клик — выбрать для продажи")
+        if self._listed_order(row) is not None:
+            card.setToolTip(
+                f"{row.get('ru_name') or ''} · уже на продаже — изменить можно в «Моих ордерах»"
+            )
+        else:
+            card.setToolTip(f"{row.get('ru_name') or ''} · клик — выбрать для продажи")
         return card
 
     # ------------------------------------------------------------------ arcane rank (0.3.14)
