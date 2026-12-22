@@ -300,7 +300,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -Uninsta
   tesseract-тесты — без gitignored `assets/tesseract`, а OCR-зависимые тесты
   `test_reward_ocr.py` (13) пропускаются runtime-проверкой при отсутствии русского OCR-движка. Поэтому
   job advisory и не блокирует CI. Полный набор тестов перед релизом прогоняется локально
-  (см. `release.ps1`).
+  (см. `release.ps1`). После исправлений run #5 на `1b361d3` — оба job зелёные.
 - Тесты, которым нужен приватный `research/vision/live/ee-live.log`, на CI пропускаются
   (`pytest.skip`), это ожидаемо.
 - CI не собирает exe/установщик. Сборка — локально `scripts/release.ps1`.

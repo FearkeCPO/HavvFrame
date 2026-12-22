@@ -2126,7 +2126,7 @@ Release `v0.9.0-beta.1`), в `pyproject.toml` — PEP 440 **`0.9.0b1`**; пла�
 `!assets/havvframe_catalog.sqlite`); история очищена от старых версий скриншотов/каталога
 (`git filter-repo`), pack 32.87 MiB. В UI «Что нового» не входит.
 
-**6. CI GitHub Actions — исправлены падение `core + market` и зависание `vision + app`; run #4 подтвердил зелёный UI-job, после watcher-фикса перезапуск — `_TBD (lead)_`.**
+**6. CI GitHub Actions — исправлены падение `core + market` и зависание `vision + app`; run #5 (`1b361d3`): оба job — success.**
 - `core-tests` падал на одном тесте
   `tests/core/test_settings_tools.py::test_autostart_registry_roundtrip`:
   на GitHub-раннере значение реестра — `hostedtoolcache\windows\Python\3.11.9\x64\python.exe`
@@ -2154,7 +2154,8 @@ Release `v0.9.0-beta.1`), в `pyproject.toml` — PEP 440 **`0.9.0b1`**; пла�
   `(mtime_ns, size)` пропускался — `poll_once` возвращал False). Фикс: в
   `AlecaFrameWatcher.poll_once` при `AlecaFrameError/OSError` после чтения `_signature = None`;
   `write_dat` в тесте теперь детерминированно монотонен; добавлен
-  `test_watcher_retries_after_error_even_with_same_signature`. Следующий запуск — `_TBD (lead)_`.
+  `test_watcher_retries_after_error_even_with_same_signature`. Run #5 на `1b361d3` — оба job
+  **success** (`core + market` и `vision + app`).
 
 ### Ревью
 
@@ -2188,8 +2189,8 @@ Release `v0.9.0-beta.1`), в `pyproject.toml` — PEP 440 **`0.9.0b1`**; пла�
 - CI-фикс: `git diff --check` — PASS; `.github/workflows/ci.yml` — валидный YAML (структурная
   проверка, шаг OCR удалён без висящих `steps:`); устаревшая «best-effort установка русского OCR»
   из `docs/PUBLISHING.md` убрана. Повторный запуск run #4 на `65c8f26`: `vision + app` —
-  success; `core + market` выявил watcher-край (см. выше); после его исправления следующий
-  запуск — `_TBD (lead)_`.
+  success; `core + market` выявил watcher-край (см. выше); после его исправления run #5 на
+  `1b361d3` — оба job **success**.
 
 ### Артефакты 0.9.0-beta.1
 
