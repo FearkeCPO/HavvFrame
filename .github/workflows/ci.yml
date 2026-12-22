@@ -48,13 +48,18 @@ jobs:
         shell: pwsh
         run: python -m pytest tests/core tests/market -q
 
-  # Advisory: Windows OCR ru-RU, Qt offscreen HUD and app tests. Hosted runners do not
-  # guarantee the Russian OCR language pack (and research/ live logs are private, so
-  # those tests are skipped by design). Run the full suite locally for a release.
+  # Advisory: vision/OCR, Qt offscreen HUD and app tests. Hosted runners do not guarantee
+  # the Russian OCR language pack, and installing it from CI (Install-Language /
+  # Add-WindowsCapability -Online) hung for 24+ minutes without starting pytest — so CI no
+  # longer attempts it. Without a Russian OCR engine the OCR-dependent tests skip
+  # themselves (as do tests that need the private research/ logs or gitignored assets/
+  # tesseract). The job stays non-blocking (continue-on-error); run the full suite locally
+  # for a release. Order: app first, then vision — after vision's QApplication is torn
+  # down theme._FONTS_LOADED stays cached, which breaks later UI layout tests.
   ui-tests:
-    name: vision + app tests (advisory, needs ru-RU Windows OCR)
+    name: vision + app tests (advisory, no Russian OCR on hosted runner)
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
@@ -74,14 +79,6 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements-dev.txt
 
-      - name: Try to install Russian OCR language (best effort)
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          try { Install-Language -Language ru-RU -ErrorAction Stop } catch { Write-Warning "Install-Language: $($_.Exception.Message)" }
-          try { Add-WindowsCapability -Online -Name Language.OCR~~~ru-RU~0.0.1.0 -ErrorAction Stop } catch { Write-Warning "Add-WindowsCapability: $($_.Exception.Message)" }
-          try { Get-WindowsCapability -Online -Name Language.OCR* | Select-Object Name, State | Format-Table -AutoSize | Out-String | Write-Host } catch { Write-Warning $_ }
-
       - name: pytest (vision + app)
         shell: pwsh
-        run: python -m pytest tests/vision tests/app -q
+        run: python -m pytest tests/app tests/vision -q

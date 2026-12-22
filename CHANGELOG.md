@@ -79,6 +79,16 @@ Latest.
 - HUD vision — **174 passed**; `tests/market` — 108 passed, 1 skipped.
 - `sanitize_fixtures.py --check`, `check_release.py` — PASS; финальный полный прогон после
   всех релизных правок, чистый клон и артефакты — `docs/ACCEPTANCE.md` §65.
+- **CI GitHub Actions**: `core + market` больше не падает на чистом раннере — тест автозапуска
+  `tests/core/test_settings_tools.py::test_autostart_registry_roundtrip` воспроизводит пути
+  hosted-runner (`python.exe` + `pytest\__main__.py`, без «HavvFrame» в пути) и сверяет
+  значение реестра с `autostart.launch_command()` вместо подстроки «HavvFrame». Advisory
+  `vision + app` больше не зависает: убрана best-effort установка ru-RU OCR (`Install-Language` /
+  `Add-WindowsCapability -Online` висели 24+ мин, pytest не стартовал), `timeout-minutes: 15`;
+  OCR-зависимые тесты `test_reward_ocr.py` без ru-RU OCR/Tesseract теперь корректно skip
+  (остальные vision/app-тесты идут; порядок `tests/app`, затем `tests/vision` — после vision
+  QApplication уничтожает шрифты, и app-layout тесты в обратном порядке падали);
+  `pytest==9.2.0` запинен в `requirements-dev.txt`.
 
 ### Прочее
 

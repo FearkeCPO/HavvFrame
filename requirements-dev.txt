@@ -1,5 +1,5 @@
 # Development / build / test dependencies.
 -r requirements.txt
-pytest
+pytest==9.2.0
 pyinstaller
 psutil

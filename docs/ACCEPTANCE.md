@@ -2126,6 +2126,29 @@ Release `v0.9.0-beta.1`), в `pyproject.toml` — PEP 440 **`0.9.0b1`**; пла�
 `!assets/havvframe_catalog.sqlite`); история очищена от старых версий скриншотов/каталога
 (`git filter-repo`), pack 32.87 MiB. В UI «Что нового» не входит.
 
+**6. CI GitHub Actions — исправлены падение `core + market` и зависание `vision + app`; перезапуск на GitHub — `_TBD (lead)_`.**
+- `core-tests` падал на одном тесте
+  `tests/core/test_settings_tools.py::test_autostart_registry_roundtrip`:
+  на GitHub-раннере значение реестра — `hostedtoolcache\windows\Python\3.11.9\x64\python.exe`
+  и `…\Lib\site-packages\pytest\__main__.py` (в пути нет «HavvFrame», в отличие от локального
+  `.venv`). Причина в тесте, не в `autostart.py`: тест теперь воспроизводит пути hosted-runner
+  (`monkeypatch` `sys.executable`/`sys.argv`) и проверяет контракт «значение HKCU ==
+  `autostart.launch_command()`» (+24/−2, 4 passed); workflow для `core` и `src/` не менялись.
+- `ui-tests` (advisory) не запускал pytest: шаг `Try to install Russian OCR language (best effort)`
+  висел 24м17с на `Install-Language ru-RU` / `Add-WindowsCapability -Online` /
+  `Get-WindowsCapability`, сработал `timeout-minutes: 25` → cancelled; `continue-on-error` на шаге
+  от job-таймаута не спасает. Шаг удалён; job переименован в `vision + app tests (advisory, no
+  Russian OCR on hosted runner)`, `timeout-minutes: 15`, `continue-on-error: true` сохранён.
+  Два теста с собственным guard'ом пропускаются (`tests/vision/test_compat_011.py:1135`,
+  `tests/vision/test_reward_ocr.py:338`), tesseract-тесты — без gitignored `assets/tesseract`;
+  OCR-зависимые тесты `test_reward_ocr.py` (13) получили runtime-проверку и пропускаются без
+  ru-RU OCR/Tesseract, остальные (pure matching/preprocess/apply_local) выполняются. Порядок в job изменён на
+  `pytest tests/app tests/vision -q`: vision-first ломал app-layout тест после teardown
+  QApplication (`theme._FONTS_LOADED` оставался True без шрифтов). Сам workflow на GitHub
+  после фикса не перезапускался — `_TBD (lead)_`.
+- `requirements-dev.txt`: `pytest==9.2.0` (как в CI и локальном `.venv`). `docs/PUBLISHING.md` §9 и
+  `CHANGELOG.md` (`[0.9.0-beta.1]` → «Тесты и проверки») обновлены под фактическое поведение.
+
 ### Ревью
 
 - **F3:** независимый Checker — **must-fix нет**. Непересекающиеся `(0)/(5)` не юнионятся
@@ -2153,6 +2176,10 @@ Release `v0.9.0-beta.1`), в `pyproject.toml` — PEP 440 **`0.9.0b1`**; пла�
 - Чистый клон — `_TBD (lead)_` (для v0.8.3 было 785 passed, 11 skipped).
 - `sanitize_fixtures.py --check` — PASS; `check_release.py` — PASS (в т.ч. после правок
   доков); повторный прогон на релизном шаге (чистый клон) — `_TBD (lead)_`.
+- CI-фикс: `git diff --check` — PASS; `.github/workflows/ci.yml` — валидный YAML (структурная
+  проверка, шаг OCR удалён без висящих `steps:`); устаревшая «best-effort установка русского OCR»
+  из `docs/PUBLISHING.md` убрана. Сам workflow на GitHub после фикса не перезапускался —
+  `_TBD (lead)_`.
 
 ### Артефакты 0.9.0-beta.1
 

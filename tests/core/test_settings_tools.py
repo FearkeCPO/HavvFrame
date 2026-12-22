@@ -7,12 +7,29 @@ import uuid
 import pytest
 
 
-def test_autostart_registry_roundtrip():
+def test_autostart_registry_roundtrip(monkeypatch):
     if sys.platform != "win32":
         pytest.skip("Windows-only registry")
     import winreg
 
     from havvframe.core import autostart
+
+    # Simulate a GitHub-hosted runner: neither the interpreter nor the pytest
+    # entry script lives under a directory named "HavvFrame".  The registry
+    # value must match launch_command() regardless of where the repo lives.
+    runner_python = r"C:\hostedtoolcache\windows\Python\3.11.9\x64\python.exe"
+    runner_script = (
+        r"C:\hostedtoolcache\windows\Python\3.11.9\x64\Lib\site-packages\pytest\__main__.py"
+    )
+    monkeypatch.setattr(sys, "executable", runner_python)
+    monkeypatch.setattr(sys, "argv", [runner_script])
+    monkeypatch.delattr(sys, "frozen", raising=False)
+
+    expected = autostart.launch_command()
+    assert expected == f'"{runner_python}" "{runner_script}"'
+    # Sanity check of the simulation: the old `"HavvFrame" in value` assertion
+    # could never pass on these runner paths.
+    assert "HavvFrame" not in expected
 
     run_key = rf"Software\HavvFrameTests\{uuid.uuid4().hex}"
     try:
@@ -22,7 +39,12 @@ def test_autostart_registry_roundtrip():
         assert autostart.is_enabled(run_key=run_key, value_name="HavvFrameTest") is True
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run_key) as key:
             value, _typ = winreg.QueryValueEx(key, "HavvFrameTest")
-        assert "HavvFrame" in str(value)
+        # Contract: HKCU value is exactly the quoted launch command, built from
+        # the simulated interpreter/script, not from the repository path.
+        assert isinstance(value, str) and value.strip()
+        assert value == expected
+        assert value.startswith('"') and value.endswith('"')
+        assert runner_python in value and runner_script in value
         ok, _msg = autostart.set_enabled(False, run_key=run_key, value_name="HavvFrameTest")
         assert ok is True
         assert autostart.is_enabled(run_key=run_key, value_name="HavvFrameTest") is False

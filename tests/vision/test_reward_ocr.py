@@ -1,6 +1,7 @@
 """OCR + fuzzy matching on the three reference screens (4/4 top-1) and resolver paths."""
 from __future__ import annotations
 
+import functools
 import time
 
 import numpy as np
@@ -9,7 +10,7 @@ from PIL import Image
 
 from havvframe.core.models import RewardCard
 from havvframe.vision.items import normalize_game_ref
-from havvframe.vision.ocr import OcrResult, WindowsOcr, join_ocr_lines, preprocess_card
+from havvframe.vision.ocr import OcrResult, TesseractOcr, WindowsOcr, join_ocr_lines, preprocess_card
 from havvframe.vision.reward_parser import RewardRecognizer
 from havvframe.vision.screen import ScreenLayout
 from _vision_fixtures import (  # noqa: F401  (pytest fixtures + constants)
@@ -30,8 +31,50 @@ GYRE_SYSTEMS_REF = "/Lotus/StoreItems/Types/Recipes/WarframeRecipes/GyrePrimeSys
 CORINTH_REF = "/Lotus/StoreItems/Types/Recipes/Weapons/WeaponParts/CorinthPrimeReceiver"
 
 
+OCR_UNAVAILABLE_REASON = (
+    "Russian OCR engine unavailable: neither Windows OCR (ru-RU) nor Tesseract (rus) is available"
+)
+
+
+def _has_russian_ocr() -> bool:
+    """True when at least one real Russian OCR engine is usable on this machine.
+
+    Hosted CI runners have no Windows ru-RU language pack and no gitignored
+    ``assets/tesseract`` bundle, so the OCR-dependent tests are skipped there.
+    """
+    try:
+        if WindowsOcr.is_available("ru-RU"):
+            return True
+    except Exception:  # noqa: BLE001 - a broken WinRT probe must not fail the run
+        pass
+    try:
+        return bool(TesseractOcr.is_available())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _requires_russian_ocr(func):
+    """Skip an OCR-dependent test when no Russian OCR engine is available.
+
+    A runtime wrapper rather than ``pytest.mark.skipif``: skipif marks are
+    evaluated in ``pytest_runtest_setup`` before fixtures are set up, so they
+    cannot observe test-time monkeypatching of the OCR availability probes.
+    This check runs inside the test call, after all fixtures (and after an
+    autouse simulation fixture, if any) have been applied.
+    """
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        if not _has_russian_ocr():
+            pytest.skip(OCR_UNAVAILABLE_REASON)
+        return func(*args, **kwargs)
+
+    return wrapper
+
+
 # --------------------------------------------------------------------------- fixtures 4/4
 @pytest.mark.parametrize("fname", [U, R1, R2])
+@_requires_russian_ocr
 def test_fixture_recognized_4_of_4_top1(fallback_recognizer, fname):
     cards = fallback_recognizer.recognize(image=FIXTURES_DIR / fname)
     truth = FIXTURE_GT[fname]
@@ -54,6 +97,7 @@ def test_fixture_recognized_4_of_4_top1(fallback_recognizer, fname):
 
 
 @pytest.mark.parametrize("fname", [U, R1, R2])
+@_requires_russian_ocr
 def test_core_backend_matches_fallback(core_components, fallback_recognizer, fname):
     rec = RewardRecognizer(core_components.catalog, core_components.matcher)
     core_cards = rec.recognize(image=FIXTURES_DIR / fname)
@@ -79,6 +123,7 @@ def test_core_backend_with_relic_pool(core_components, live_screens):
     assert rec.last_run.get("local_override") is None
 
 
+@_requires_russian_ocr
 def test_rare_forma_and_non_tradable_items_match(fallback_recognizer):
     cards = fallback_recognizer.recognize(image=FIXTURES_DIR / R2)
     forma = cards[2]
@@ -132,6 +177,7 @@ def test_fallback_matcher_exact_and_negative(fallback_components):
 
 
 # --------------------------------------------------------------------------- local reward
+@_requires_russian_ocr
 def test_local_reward_marks_local_cards_without_override(fallback_recognizer):
     cards = fallback_recognizer.recognize(image=FIXTURES_DIR / U, local_item=GYRE_SYSTEMS_REF)
     assert [c.status for c in cards] == ["ok"] * 4
@@ -142,6 +188,7 @@ def test_local_reward_marks_local_cards_without_override(fallback_recognizer):
     assert cards[0].ru_name == "Джайра Прайм: Система (Чертеж)"
 
 
+@_requires_russian_ocr
 def test_local_reward_log_wins_over_disagreeing_ocr(fallback_recognizer):
     # The OCR of card 0 reads Gyre Prime Systems, but EE.log says Corinth Prime Receiver.
     cards = fallback_recognizer.recognize(image=FIXTURES_DIR / U, local_item=CORINTH_REF)
@@ -162,6 +209,7 @@ def test_local_reward_log_wins_over_disagreeing_ocr(fallback_recognizer):
     assert not any(c.is_local_player for c in cards[1:])
 
 
+@_requires_russian_ocr
 def test_unknown_local_reward_path_never_overrides_ocr(fallback_recognizer):
     cards = fallback_recognizer.recognize(
         image=FIXTURES_DIR / U,
@@ -250,6 +298,7 @@ def test_low_confidence_match_is_ambiguous_not_ok(fallback_components):
 
 
 # --------------------------------------------------------------------------- edge cases
+@_requires_russian_ocr
 def test_blank_image_yields_unknown_cards(fallback_recognizer):
     blank = Image.new("RGB", (2560, 1440), (0, 0, 0))
     t0 = time.perf_counter()
@@ -350,6 +399,7 @@ def test_windows_ocr_direct_on_card_crop():
         assert join_ocr_lines(["a  b", "", " c "]) == "a b c"
 
 
+@_requires_russian_ocr
 def test_recognize_texts_helper(fallback_recognizer):
     texts = fallback_recognizer.recognize_texts(FIXTURES_DIR / R2)
     assert len(texts) == 4
@@ -433,6 +483,7 @@ def test_incomplete_relic_pool_falls_back_to_full_catalog(core_components):
     assert scope3 == "pool" and pool_res3.item["ru_name"] == "Афентис Прайм: Рукоять"
 
 
+@_requires_russian_ocr
 def test_wrong_relic_pool_still_recognizes_real_rewards(core_components):
     """End-to-end: OCR on a real 4-card screen with a wrong (incomplete) pool."""
     cat = core_components.catalog

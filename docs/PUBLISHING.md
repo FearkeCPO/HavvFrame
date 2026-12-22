@@ -289,10 +289,18 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -Uninsta
 - `core-tests` (обязательный): `windows-latest`, Python 3.11 x64, `pip install -r requirements-dev.txt`,
   `sanitize_fixtures.py --check`, `check_release.py`, `pytest tests/core tests/market -q`.
   Не требует `research/`, живого OCR или сети (live Market-тест skipped).
-- `ui-tests` (advisory, `continue-on-error: true`): `pytest tests/vision tests/app -q`; перед этим
-  best-effort установка русского OCR (`Install-Language ru-RU` / `Language.OCR~~~ru-RU`).
-  На GitHub-hosted раннерах русский OCR не гарантирован; без него OCR-тесты падают. Поэтому job
-  не блокирует CI. Полный набор тестов перед релизом прогоняется локально (см. `release.ps1`).
+- `ui-tests` (advisory, `continue-on-error: true`, `timeout-minutes: 15`):
+  `pytest tests/app tests/vision -q` (app первым: после teardown QApplication в vision
+  `theme._FONTS_LOADED` остаётся True, и app-layout тесты в обратном порядке падают).
+  Установка русского OCR из CI убрана:
+  `Install-Language ru-RU` / `Add-WindowsCapability -Online -Name Language.OCR~~~ru-RU` на
+  hosted-раннере зависали — job провёл 24м17с в шаге установки, pytest не стартовал, сработал
+  timeout. На GitHub-hosted раннерах ru-RU OCR нет: два теста с собственным guard'ом
+  пропускаются (`tests/vision/test_compat_011.py:1135`, `tests/vision/test_reward_ocr.py:338`),
+  tesseract-тесты — без gitignored `assets/tesseract`, а OCR-зависимые тесты
+  `test_reward_ocr.py` (13) пропускаются runtime-проверкой при отсутствии русского OCR-движка. Поэтому
+  job advisory и не блокирует CI. Полный набор тестов перед релизом прогоняется локально
+  (см. `release.ps1`).
 - Тесты, которым нужен приватный `research/vision/live/ee-live.log`, на CI пропускаются
   (`pytest.skip`), это ожидаемо.
 - CI не собирает exe/установщик. Сборка — локально `scripts/release.ps1`.
