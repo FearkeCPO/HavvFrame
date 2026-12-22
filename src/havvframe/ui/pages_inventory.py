@@ -48,7 +48,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import theme
-from .data import INVENTORY_TABS, inventory_rows
+from .data import INVENTORY_TABS, arcane_cells, inventory_rows
 from .icons import wfm_logo_pixmap
 from .item_icons import key_for as icon_key_for
 from .item_icons import preferred_path as preferred_icon_path
@@ -76,6 +76,46 @@ _ARCANE_SORTS = [
 #: 0.8.0 r2: inventory item-art sizes per view mode (px of the pixmap; the slot is +4).
 #: Local to this page — the shared ``SIZE_ICON`` also drives the relics grid.
 _TILE_ICON_PX = {"small": 30, "medium": 56, "large": 72}
+
+#: 0.8.3 r2 (MF1): below this viewport width the arcane list uses compact columns
+#: (gap 4, count 24, price 60) so the short «макс. · N ур.» badge never squeezes the
+#: item name at the 1000×660 minimum window.  1000×660 → viewport 456 (compact);
+#: 1130×821 → viewport 586 (normal).
+_NARROW_VW = 560
+
+
+# --------------------------------------------------------------------------- 0.8.3 arcane helpers
+try:  # the pricing layer (0.8.3) exposes ARCANE_NEED next to PriceQuote
+    from ..core.models import ARCANE_NEED as _ARCANE_NEED  # type: ignore
+except Exception:  # noqa: BLE001 - core.models may predate 0.8.3
+    _ARCANE_NEED = (1, 3, 6, 10, 15, 21)
+
+
+def _arcane_need(rank: Any) -> int:
+    """Copies of rank-0 needed for ``rank``: 0→1, 1→3, 2→6, 3→10, 4→15, 5→21 (clamped)."""
+    try:
+        r = int(rank)
+    except (TypeError, ValueError):
+        return 1
+    if r <= 0:
+        return 1
+    try:
+        return int(_ARCANE_NEED[min(r, len(_ARCANE_NEED) - 1)])
+    except Exception:  # noqa: BLE001
+        return 1
+
+
+def _round_platinum(unit: Optional[float]) -> Optional[int]:
+    """WFM order price: integer, **half-up** (7.5→8, 22.5→23, 112.5→113); None stays None."""
+    if unit is None:
+        return None
+    try:
+        v = float(unit)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(v) or v <= 0:
+        return None
+    return max(1, int(v + 0.5))
 
 
 # --------------------------------------------------------------------------- 0.8.0 visual helpers
@@ -392,7 +432,8 @@ class InventoryPage(QWidget):
         self._ratio_timer.timeout.connect(self._rebuild)
         self._all_rows: list[dict[str, Any]] = []
         self._rows: list[dict[str, Any]] = []
-        self._price_labels: list[tuple[str, QLabel]] = []
+        #: 0.8.3: (cell key, item id, arcane rank | None, price label) — per-cell refresh
+        self._price_labels: list[tuple[str, str, Optional[int], QLabel]] = []
         self._icon_labels: dict[str, list[QLabel]] = {}
         self._tab_buttons: dict[str, QPushButton] = {}
         self._icons = getattr(controller, "icons", None)
@@ -402,6 +443,7 @@ class InventoryPage(QWidget):
             except Exception:
                 pass
         self._cols = 0
+        self._narrow = False
         self._resize_timer = QTimer(self)
         self._resize_timer.setSingleShot(True)
         self._resize_timer.setInterval(120)
@@ -895,6 +937,14 @@ class InventoryPage(QWidget):
 
     # ------------------------------------------------------------------ selection & sell (0.4.6)
     @staticmethod
+    def _row_key(row: dict[str, Any]) -> str:
+        """0.8.3: identity of a row/cell — the cell ``key`` (``id:rank``) or the item id.
+
+        Non-arcane tabs never set ``key`` → ``id`` (old behaviour, old tests).
+        """
+        return str(row.get("key") or row.get("id") or "")
+
+    @staticmethod
     def _plural(n: int, one: str, few: str, many: str) -> str:
         n = abs(int(n))
         if n % 10 == 1 and n % 100 != 11:
@@ -935,21 +985,22 @@ class InventoryPage(QWidget):
 
         0.4.7: an item already listed on Warframe.Market (WFM mark + highlight) can
         NOT be selected — it is changed / hidden / removed in «Мои ордера».
+        0.8.3: selection identity is ``_row_key`` (``id:rank`` for arcane cells).
         """
-        iid = str(row.get("id") or "")
-        if not iid:
+        key = self._row_key(row)
+        if not key:
             return
         if self._listed_order(row) is not None:
-            if iid in self._selected:
-                self._selected.discard(iid)
-                self._set_widget_selected(iid, False)
+            if key in self._selected:
+                self._selected.discard(key)
+                self._set_widget_selected(key, False)
                 self._update_selection_bar()
             return
-        if iid in self._selected:
-            self._selected.discard(iid)
+        if key in self._selected:
+            self._selected.discard(key)
         else:
-            self._selected.add(iid)
-        self._set_widget_selected(iid, iid in self._selected)
+            self._selected.add(key)
+        self._set_widget_selected(key, key in self._selected)
         self._update_selection_bar()
 
     def _clear_selection(self) -> None:
@@ -967,7 +1018,7 @@ class InventoryPage(QWidget):
         return [
             r
             for r in self._all_rows
-            if str(r.get("id") or "") in self._selected and self._listed_order(r) is None
+            if self._row_key(r) in self._selected and self._listed_order(r) is None
         ]
 
     def _update_selection_bar(self) -> None:
@@ -982,7 +1033,7 @@ class InventoryPage(QWidget):
         need the new strings.
         """
         rows = self._selected_rows()
-        alive = {str(r.get("id") or "") for r in rows}
+        alive = {self._row_key(r) for r in rows}
         dropped = self._selected - alive
         if dropped:
             self._selected = {i for i in self._selected if i in alive}
@@ -1004,13 +1055,21 @@ class InventoryPage(QWidget):
         total = 0.0
         unknown = 0
         units: list[Optional[float]] = []
+        rounds: list[tuple[float, float]] = []
         for r in rows:
-            unit = self._unit_price(r.get("id"))
+            # 0.8.3 r2 (MF3): the rail total uses the same half-up per-unit price that
+            # goes to Warframe.Market (7,5 → 8), so «≈ ВСЕГО» == BatchSellDialog total.
+            unit = self._sell_unit(r)
+            display = self._cell_unit(r)  # exact price shown in the list/tile
             cnt = int(r.get("count") or 1)
             units.append(unit)
             if unit is None:
                 unknown += 1
                 continue
+            if display is not None and abs(float(unit) - float(display)) > 1e-9:
+                pair = (float(display), float(unit))
+                if pair not in rounds:
+                    rounds.append(pair)
             total += float(unit) * cnt
         n = len(rows)
         copies = sum(max(1, int(r.get("count") or 1)) for r in rows)
@@ -1023,6 +1082,17 @@ class InventoryPage(QWidget):
         else:
             txt = "≈ —"
         self._sel_total.setText(txt)
+        tip = self._SEL_TIP_BASE
+        if rounds:
+            tip += " · " + "; ".join(
+                f"{self._fmt_platinum(d)} → {self._fmt_platinum(s)} при продаже (округление)"
+                for d, s in rounds[:3]
+            )
+        try:
+            self._sel_total.setToolTip(tip)
+            self._sel_approx.setToolTip(tip)
+        except Exception:  # noqa: BLE001
+            pass
         try:
             self._style_sel_total(txt)
             self._sel_icon.setVisible(total > 0)
@@ -1064,11 +1134,15 @@ class InventoryPage(QWidget):
             self._sel_more.setText("")
             return
         if units is None:
-            units = [self._unit_price(r.get("id")) for r in rows]
+            units = [self._sell_unit(r) for r in rows]
         limit = int(self._RAIL_ITEMS_MAX)
         for r, unit in list(zip(rows, units))[:limit]:
             name = str(r.get("ru_name") or "—")
             cnt = max(1, int(r.get("count") or 1))
+            short = self._cell_short(r)  # 0.8.3: «макс. · 5 ур.» / «4 ур.» / «0 ур.» / ""
+            est = self._cell_estimated(r)  # MF2: estimates get «≈» in the rail too
+            display = self._cell_unit(r)  # exact unit for the rounding note
+            cnt_text = f"×{cnt}" + (f" · {short}" if short else "")
             row_w = QWidget()
             row_w.setObjectName("railSelRow")
             v = QVBoxLayout(row_w)
@@ -1084,13 +1158,17 @@ class InventoryPage(QWidget):
             h = QHBoxLayout()
             h.setContentsMargins(0, 0, 0, 0)
             h.setSpacing(6)
-            c = QLabel(f"×{cnt}")
+            c = QLabel(cnt_text)
             c.setStyleSheet(
                 f"color: {theme.TEXT_MUTED}; font-size: 11px; font-weight: 500; background: transparent;"
             )
             h.addWidget(c, 0, Qt.AlignmentFlag.AlignVCenter)
             h.addStretch(1)
-            p_txt = "—" if unit is None else f"{int(round(float(unit) * cnt))} пл."
+            p_txt = (
+                "—"
+                if unit is None
+                else (("≈ " if est else "") + f"{int(round(float(unit) * cnt))} пл.")
+            )
             p = QLabel(p_txt)
             p.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             p.setStyleSheet(
@@ -1103,7 +1181,21 @@ class InventoryPage(QWidget):
                 pass
             h.addWidget(p, 0, Qt.AlignmentFlag.AlignVCenter)
             v.addLayout(h)
-            row_w.setToolTip(f"{name} · ×{cnt}" + ("" if unit is None else f" · {p_txt} за позицию"))
+            round_note = ""
+            if (
+                unit is not None
+                and display is not None
+                and abs(float(unit) - float(display)) > 1e-9
+            ):
+                round_note = (
+                    f" · {self._fmt_platinum(display)} → {self._fmt_platinum(unit)}"
+                    " при продаже (округление)"
+                )
+            row_w.setToolTip(
+                f"{name} · {cnt_text}"
+                + ("" if unit is None else f" · {p_txt} за позицию")
+                + round_note
+            )
             lay.addWidget(row_w)
         more = len(rows) - limit
         if more > 0:
@@ -1114,24 +1206,24 @@ class InventoryPage(QWidget):
             self._sel_more.setText("")
 
     def _on_batch_done(self, results: Any) -> None:
-        """After a bulk sell: successfully listed items leave the selection."""
+        """After a bulk sell: successfully listed items leave the selection (by cell key)."""
         try:
-            ok_ids = {
-                str(r.get("item_id") or "")
+            ok_keys = {
+                str(r.get("key") or r.get("item_id") or "")
                 for r in (results or [])
                 if isinstance(r, dict) and r.get("ok")
             }
         except Exception:  # noqa: BLE001
             return
-        if not ok_ids or not self._selected:
+        if not ok_keys or not self._selected:
             return
-        self._selected -= ok_ids
-        for iid in ok_ids:
-            self._set_widget_selected(iid, False)  # sold lots leave the selection visually too
+        self._selected -= ok_keys
+        for key in ok_keys:
+            self._set_widget_selected(key, False)  # sold lots leave the selection visually too
         self._update_selection_bar()
 
     def _on_sell_selected(self) -> None:
-        """«Продать (N)»: 1 item → SellDialog, 2+ → BatchSellDialog (0.4.6)."""
+        """«Продать»: always BatchSellDialog; 0.8.3 sends arcane cells (key/rank/per_trade)."""
         rows = self._selected_rows()
         if not rows:
             return
@@ -1150,19 +1242,48 @@ class InventoryPage(QWidget):
             # (1 selected item too); the per-item editor stays in «Мои ордера → Изменить».
             from .batch_sell_dialog import BatchSellDialog
 
+            arcanes = self._tab == "arcanes"
             items = []
             for r in rows:
-                unit = self._unit_price(r.get("id"))
-                items.append(
-                    {
-                        "item_id": str(r.get("id") or ""),
-                        "name": str(r.get("ru_name") or ""),
-                        "count": max(1, int(r.get("count") or 1)),
-                        "price": int(round(unit)) if unit else None,
-                        "icon": preferred_icon_path(r),
-                    }
+                unit = self._cell_unit(r)
+                if arcanes and r.get("rank") is not None:
+                    price = _round_platinum(unit)  # half-up integer for the WFM order
+                else:
+                    price = int(round(unit)) if unit else None  # non-arcanes: unchanged
+                item: dict[str, Any] = {
+                    "item_id": str(r.get("id") or ""),
+                    "name": str(r.get("ru_name") or ""),
+                    "count": max(1, int(r.get("count") or 1)),
+                    "price": price,
+                    "icon": preferred_icon_path(r),
+                }
+                if arcanes and r.get("rank") is not None:
+                    rank = int(r["rank"])
+                    item.update(
+                        {
+                            "key": self._row_key(r),
+                            "rank": rank,
+                            "per_trade": 1,
+                            "is_maxed": bool(r.get("is_maxed")),
+                            "rank_label": self._cell_short(r) or f"{rank} ур.",
+                            # 0.8.3 r2 (UX-5): exact per-piece unit (7,5 / 112,5) and the
+                            # estimate flag — BatchSellDialog shows «≈ 30 (оценка)» and
+                            # «7,5 → 8 при продаже» instead of guessing from `price`.
+                            "unit": unit,
+                            "is_estimated": self._cell_estimated(r),
+                        }
+                    )
+                items.append(item)
+            try:
+                dlg = BatchSellDialog(
+                    self._controller,
+                    items,
+                    parent=self.window(),
+                    kicker="Мистификаторы" if arcanes else "Прайм хлам",
                 )
-            dlg = BatchSellDialog(self._controller, items, parent=self.window())
+            except TypeError:
+                # 0.8.3 dialog not saved yet (no ``kicker=`` kwarg) — stay usable
+                dlg = BatchSellDialog(self._controller, items, parent=self.window())
             dlg.show()
             dlg.raise_()
             dlg.activateWindow()
@@ -1224,7 +1345,17 @@ class InventoryPage(QWidget):
         return max(1, min(base, int((vw + gap) // (need + gap))))
 
     def _on_view_resize(self) -> None:
-        if not self.isVisible() or self._size == "small":
+        if not self.isVisible():
+            return
+        if self._size == "small":
+            # 0.8.3 r2 (MF1): the arcane list switches between compact/normal columns
+            if self._tab == "arcanes":
+                try:
+                    want = 0 < self._viewport_width() < _NARROW_VW
+                except Exception:  # noqa: BLE001
+                    want = False
+                if want != self._narrow:
+                    self._rebuild()
             return
         want = self._grid_columns(self._viewport_width())
         if want != self._cols:
@@ -1233,7 +1364,7 @@ class InventoryPage(QWidget):
     def resizeEvent(self, ev: Any) -> None:  # noqa: N802
         super().resizeEvent(ev)
         try:
-            if self._size != "small":
+            if self._size != "small" or self._tab == "arcanes":
                 self._resize_timer.start()
         except Exception:
             pass
@@ -1248,7 +1379,10 @@ class InventoryPage(QWidget):
                 pass
         self._selected.clear()  # 0.4.6: selection does not survive tab switch / reload
         try:
-            self._all_rows = inventory_rows(self._controller.db, self._tab)
+            rows = inventory_rows(self._controller.db, self._tab)
+            if self._tab == "arcanes":
+                rows = arcane_cells(rows)  # 0.8.3: aggregated item rows → (item, rank) cells
+            self._all_rows = rows
         except Exception:
             self._all_rows = []
         self._rebuild()
@@ -1441,6 +1575,139 @@ class InventoryPage(QWidget):
             return None
         return self._quote_unit(q)
 
+    # ------------------------------------------------------------------ 0.8.3: cell prices
+    def _cached_quote(self, item_id: Optional[str]) -> Any:
+        if not item_id:
+            return None
+        try:
+            return self._controller.market.cached_quote(item_id)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _peek_quote(self, item_id: Optional[str]) -> Any:
+        if not item_id:
+            return None
+        market = getattr(self._controller, "market", None)
+        fn = getattr(market, "peek_quote", None)
+        if fn is None:
+            return None
+        try:
+            return fn(item_id)
+        except Exception:  # noqa: BLE001
+            return None
+
+    @staticmethod
+    def _arcane_unit(q: Any, rank: Any) -> Optional[float]:
+        """0.8.3: price per piece for an arcane rank (``quote.arcane_unit``).
+
+        None when the quote is not rank-aware (old 0.8.2 cache → UI shows «—») or has no price.
+        """
+        if q is None or not getattr(q, "arcane", False):
+            return None
+        fn = getattr(q, "arcane_unit", None)
+        if not callable(fn):
+            return None
+        try:
+            val = fn(int(rank or 0))
+        except Exception:  # noqa: BLE001
+            return None
+        if val is None:
+            return None
+        try:
+            v = float(val)
+        except (TypeError, ValueError):
+            return None
+        return v if math.isfinite(v) and v > 0 else None
+
+    def _cell_price(self, row: dict[str, Any]) -> Optional[float]:
+        """0.8.3: display/sort price of a cell (per piece for arcane ranks).
+
+        Arcanes — ``quote.arcane_unit(rank)`` (None while there is no rank-aware
+        quote); other tabs — the old ``int(q.platinum)`` → float.
+        """
+        iid = row.get("id")
+        if self._tab == "arcanes":
+            q = self._cached_quote(iid)
+            return self._arcane_unit(q, row.get("rank"))
+        p = self._price(iid)
+        return float(p) if p is not None else None
+
+    def _cell_unit(self, row: dict[str, Any]) -> Optional[float]:
+        """0.8.3: unit price for the cart / sale — arcane rank price, else the old unit."""
+        if self._tab == "arcanes":
+            return self._cell_price(row)
+        return self._unit_price(row.get("id"))
+
+    @staticmethod
+    def _arcane_estimated(q: Any, rank: Any) -> bool:
+        """0.8.3 r2 (MF2): True when the rank price is a formula estimate, not a market order.
+
+        Delegates to ``quote.arcane_estimated(rank)``: r0 / max are market only when
+        their own slice exists; r = 1..max−1 is always an estimate.
+        """
+        if q is None or not getattr(q, "arcane", False):
+            return False
+        fn = getattr(q, "arcane_estimated", None)
+        if callable(fn):
+            try:
+                return bool(fn(int(rank or 0)))
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            r = int(rank or 0)
+        except (TypeError, ValueError):
+            r = 0
+        mr_raw = getattr(q, "max_rank", None)
+        try:
+            mr = int(mr_raw) if mr_raw is not None else 5
+        except (TypeError, ValueError):
+            mr = 5
+        r = min(max(0, r), mr)
+        if r >= mr:
+            return not (getattr(q, "max_unit", None) and float(q.max_unit) > 0)
+        if r == 0:
+            return not (getattr(q, "rank0_unit", None) and float(q.rank0_unit) > 0)
+        return True
+
+    def _cell_estimated(self, row: dict[str, Any]) -> bool:
+        """0.8.3 r2: is the shown cell price an estimate (gets the «≈ » prefix)?"""
+        if self._tab != "arcanes":
+            return False
+        return self._arcane_estimated(self._cached_quote(row.get("id")), row.get("rank"))
+
+    def _peek_cell_estimated(self, item_id: Optional[str], rank: Any) -> bool:
+        """Memory-only :meth:`_cell_estimated` for the timer."""
+        if self._tab != "arcanes":
+            return False
+        return self._arcane_estimated(self._peek_quote(item_id), rank)
+
+    def _sell_unit(self, row: dict[str, Any]) -> Optional[float]:
+        """0.8.3 r2 (MF3): per-unit price used by the rail total and by the sale.
+
+        Arcanes: the **same half-up integer** that goes to Warframe.Market
+        (7.5 → 8, 22.5 → 23, 112.5 → 113; integers unchanged), so «≈ ВСЕГО» equals the
+        BatchSellDialog total.  Other tabs: the old float unit (no change).
+        """
+        unit = self._cell_unit(row)
+        if unit is None:
+            return None
+        if self._tab == "arcanes":
+            rp = _round_platinum(unit)
+            return float(rp) if rp is not None else None
+        return unit
+
+    def _selection_unit(self, row: dict[str, Any]) -> Optional[float]:
+        """Unit for the selection rail total — == :meth:`_sell_unit` (half-up for arcanes)."""
+        return self._sell_unit(row)
+
+    def _peek_cell_price(self, item_id: Optional[str], rank: Any = None) -> Optional[float]:
+        """Memory-only price for the timer: arcane rank unit or the old platinum price."""
+        if self._tab == "arcanes":
+            q = self._peek_quote(item_id)
+            return self._arcane_unit(q, rank)
+        p = self._peek_price(item_id)
+        return float(p) if p is not None else None
+
     def _ratio(self, row: dict[str, Any]) -> Optional[float]:
         """Ducats per 1 platinum; None when ducats or the price are unknown."""
         try:
@@ -1515,6 +1782,11 @@ class InventoryPage(QWidget):
             sort = "count"
         if sort == "rank" and self._tab != "arcanes":
             sort = "count"
+        if self._tab == "arcanes":
+            # 0.8.3: cells of one item stay together; «По цене» puts the whole maxed
+            # group first (the rank formula is an over-estimate, so plain -price would
+            # rank an unmaxed cell above a maxed one).
+            return self._sorted_arcane_rows(rows, sort)
         if sort == "name":
             rows.sort(key=lambda r: (r.get("ru_name") or ""))
         elif sort == "price":
@@ -1536,6 +1808,51 @@ class InventoryPage(QWidget):
             rows = rows + unknown
         return rows
 
+    def _sorted_arcane_rows(self, rows: list[dict[str, Any]], sort: str) -> list[dict[str, Any]]:
+        """0.8.3 arcanes: sort (item, rank) cells. Set of 4 sorts is unchanged."""
+        prices = {self._row_key(r): self._cell_price(r) for r in rows}
+
+        def _total(r: dict[str, Any]) -> int:
+            try:
+                if r.get("total_count") is not None:
+                    return int(r.get("total_count") or 0)
+                return int(r.get("count") or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        def _rk(r: dict[str, Any]) -> int:
+            try:
+                return int(r.get("rank") or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        def _name(r: dict[str, Any]) -> str:
+            return str(r.get("ru_name") or "")
+
+        rows = list(rows)
+        if sort == "price":
+            known = [r for r in rows if prices.get(self._row_key(r)) is not None]
+            unk = [r for r in rows if prices.get(self._row_key(r)) is None]
+            known.sort(
+                key=lambda r: (
+                    0 if r.get("is_maxed") else 1,  # the whole maxed group first
+                    -(prices.get(self._row_key(r)) or 0.0),  # then by price, desc
+                    -_total(r),
+                    _name(r),
+                    -_rk(r),
+                )
+            )
+            unk.sort(key=lambda r: (-_total(r), _name(r), -_rk(r)))
+            return known + unk
+        if sort == "rank":
+            rows.sort(key=lambda r: (-_rk(r), -_total(r), _name(r)))
+        elif sort == "name":
+            rows.sort(key=lambda r: (_name(r), -_rk(r)))
+        else:  # «По количеству»: by the item's TOTAL copies, cells of one item adjacent,
+            # inside the group the maxed (top) rank goes first
+            rows.sort(key=lambda r: (-_total(r), _name(r), -_rk(r)))
+        return rows
+
     # ------------------------------------------------------------------ render
     def _clear_body(self) -> None:
         while self._list_layout.count():
@@ -1553,6 +1870,24 @@ class InventoryPage(QWidget):
         self._check_marks = {}
         self._name_labels = {}
         self._sort_dirty = False
+        # 0.8.3 r2 (MF1): compact list columns for arcane cells at narrow viewports
+        try:
+            self._narrow = bool(
+                self._tab == "arcanes"
+                and self._size == "small"
+                and 0 < self._viewport_width() < _NARROW_VW
+            )
+        except Exception:  # noqa: BLE001
+            self._narrow = False
+        if self._tab == "arcanes" and self._all_rows and not all(
+            "is_maxed" in r for r in self._all_rows
+        ):
+            # 0.8.3: tolerate aggregate rows put into _all_rows directly (tests / old
+            # callers) — expand them into (item, rank) cells before sorting.  Idempotent.
+            try:
+                self._all_rows = arcane_cells(self._all_rows)
+            except Exception:  # noqa: BLE001
+                pass
         self._rows = self._sorted_rows()
         self._last_unpriced = (self._filter_stats or {}).get("unknown")
         limit = int(SIZE_LIMIT.get(self._size, MAX_ROWS))
@@ -1650,9 +1985,20 @@ class InventoryPage(QWidget):
         except Exception:  # noqa: BLE001
             pass
         try:
-            self._sub_label.setText(
-                f"{total} {self._plural(total, 'предмет', 'предмета', 'предметов')} · {tab_title}"
-            )
+            if self._tab == "arcanes":
+                # 0.8.3: cells, not items — «55 предметов · 63 позиции · Мистификаторы»
+                items_total = len({str(r.get("id") or "") for r in self._all_rows})
+                sub = (
+                    f"{items_total} "
+                    f"{self._plural(items_total, 'предмет', 'предмета', 'предметов')}"
+                )
+                if total != items_total:
+                    sub += f" · {total} {self._plural(total, 'позиция', 'позиции', 'позиций')}"
+                self._sub_label.setText(f"{sub} · {tab_title}")
+            else:
+                self._sub_label.setText(
+                    f"{total} {self._plural(total, 'предмет', 'предмета', 'предметов')} · {tab_title}"
+                )
         except Exception:  # noqa: BLE001
             pass
         self._last_rebuild_ts = time.monotonic()
@@ -1737,33 +2083,48 @@ class InventoryPage(QWidget):
         lay.setSpacing(0)
         row = QWidget()
         row.setFixedHeight(36)
+        arcanes = self._tab == "arcanes"
+        narrow = arcanes and bool(getattr(self, "_narrow", False))
+        gap = 4 if narrow else 8
+        count_w = 24 if narrow else 38
+        price_w = 60 if narrow else 62
         h = QHBoxLayout(row)
         h.setContentsMargins(12, 0, 12, 2)
-        h.setSpacing(8)
-        h.addSpacing(16)  # selection mark (16×16)
-        h.addSpacing(int(_TILE_ICON_PX.get("small", 30)) + 4)  # icon
-        h.addSpacing(38)  # count
+        h.setSpacing(gap)
+        # NB: QBoxLayout does not put its spacing around addSpacing() items, so the gap
+        # is included in each spacer — otherwise «ПРЕДМЕТ» sits left of the row names.
+        h.addSpacing(16 + gap)  # selection mark (16×16) + gap
+        h.addSpacing(int(_TILE_ICON_PX.get("small", 30)) + 4 + gap)  # icon slot + gap
+        h.addSpacing(count_w + gap)  # count + gap
         h.addWidget(self._head_label("Предмет", right=False), 1)
-        h.addWidget(
-            self._head_label(
-                "Дукаты",
-                54,
-                tip="Дукаты, которые ты получишь за продажу Баро Ки'Тиру",
+        if not arcanes:
+            # arcane cells have no ducats/ratio columns — only «ПРЕДМЕТ» and «ЦЕНА WFM, ПЛ.»
+            h.addWidget(
+                self._head_label(
+                    "Дукаты",
+                    54,
+                    tip="Дукаты, которые ты получишь за продажу Баро Ки'Тиру",
+                )
             )
-        )
-        h.addWidget(
-            self._head_label(
-                "Дукатов\nза 1 пл.",
-                66,
-                tip="Выгода: сколько дукатов ты получишь за 1 платину. Зелёным — не ниже порога.",
+            h.addWidget(
+                self._head_label(
+                    "Дукатов\nза 1 пл.",
+                    66,
+                    tip="Выгода: сколько дукатов ты получишь за 1 платину. Зелёным — не ниже порога.",
+                )
             )
+        price_tip = (
+            "Цена за штуку по рангу: максимальный ранг — типичная цена ордеров этого ранга "
+            "на Warframe.Market; остальные ранги — оценка «цена 0 ур. × N» (в списке — со знаком ≈)."
+            if arcanes
+            else "Типичная цена на Warframe.Market в платине: не самый дешёвый лот, "
+            "а самое частое значение среди 4 самых дешёвых предложений."
         )
         h.addWidget(
             self._head_label(
                 "Цена\nWFM, пл.",
-                62,
-                tip="Типичная цена на Warframe.Market в платине: не самый дешёвый лот, "
-                "а самое частое значение среди 4 самых дешёвых предложений.",
+                price_w,
+                tip=price_tip,
             )
         )
         lay.addWidget(row)
@@ -1842,8 +2203,124 @@ class InventoryPage(QWidget):
         box.setToolTip("Дукаты за продажу Баро Ки'Тиру")
         return box
 
+    _PRICE_TIP_OLD = (
+        "Типичная онлайн-цена Warframe.Market (платина): самое частое значение "
+        "среди 4 самых дешёвых предложений (не один самый дешёвый лот)"
+    )
+    #: Tooltip of «≈ ВСЕГО» / the «≈ — оценка …» hint (MF3 appends the rounding note).
+    _SEL_TIP_BASE = (
+        "≈ — оценка по типичным ценам Warframe.Market; фактическая продажа может отличаться"
+    )
+
+    @staticmethod
+    def _fmt_platinum(value: Optional[float]) -> str:
+        """0.8.3: display price — None→«—», integer→«90», fraction→«7,5» (one decimal, comma)."""
+        if value is None:
+            return "—"
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            return "—"
+        if not math.isfinite(v):
+            return "—"
+        if abs(v - round(v)) < 1e-9:
+            return str(int(round(v)))
+        return f"{v:.1f}".replace(".", ",")
+
+    @classmethod
+    def _price_text(cls, value: Optional[float], estimated: bool = False) -> str:
+        """0.8.3 r2 (MF2): «≈ 30» for a formula estimate, «80» for a market price, «—» for none.
+
+        The «≈» prefix is the on-screen cue that separates estimates (r=1..max−1,
+        or a fallback formula) from real market orders (r0 / maxed with their slice).
+        """
+        txt = cls._fmt_platinum(value)
+        if txt == "—" or not estimated:
+            return txt
+        return f"≈ {txt}"
+
+    def _price_tooltip_for(self, item_id: Optional[str], rank: Optional[int], q: Any) -> str:
+        """0.8.3: explain the arcane price (market vs formula estimate); old text otherwise."""
+        if self._tab != "arcanes":
+            return self._PRICE_TIP_OLD
+        if q is None or not getattr(q, "arcane", False):
+            return "Цена ещё не загружена"
+        try:
+            r = int(rank or 0)
+        except (TypeError, ValueError):
+            r = 0
+        mr_raw = getattr(q, "max_rank", None)
+        if mr_raw is None:
+            mr_raw = 5
+        try:
+            mr = int(mr_raw)
+        except (TypeError, ValueError):
+            mr = 5
+        unit = self._arcane_unit(q, r)
+        if unit is None:
+            return "Цена ещё не загружена"
+        ps = self._fmt_platinum(unit)
+        r0 = getattr(q, "rank0_unit", None)
+        mx = getattr(q, "max_unit", None)
+        try:
+            r0v = float(r0) if r0 is not None else None
+        except (TypeError, ValueError):
+            r0v = None
+        try:
+            mxv = float(mx) if mx is not None else None
+        except (TypeError, ValueError):
+            mxv = None
+        est = self._arcane_estimated(q, r)
+        if r >= mr:
+            if mxv is not None and mxv > 0:
+                return (
+                    f"Максимальный ранг ({mr} ур.): типичная онлайн-цена "
+                    f"Warframe.Market — {ps} пл. за шт."
+                )
+            return f"Ордеров {mr} ур. в онлайне нет — оценка: цена 0 ур. × {_arcane_need(mr)} = {ps} пл."
+        if r == 0:
+            if est:
+                # F2: no rank-0 slice → inverse estimate from the max slice; it is NOT a
+                # «typical online price» and must not be labelled as one.
+                return (
+                    "Нулевой ранг: ордеров 0 ур. в онлайне нет — оценка от максимума: "
+                    f"{self._fmt_platinum(mxv)} / {_arcane_need(mr)} = {ps} пл. за шт."
+                )
+            txt = f"Нулевой ранг: типичная онлайн-цена Warframe.Market — {ps} пл. за шт."
+            try:
+                plat = getattr(q, "platinum", None)
+                per = int(getattr(q, "per_trade", 0) or 0)
+                if r0v is not None and r0v > 0 and per > 1 and plat is not None:
+                    txt += (
+                        f" (ордер {int(plat)} пл. за {per} шт. → {self._fmt_platinum(r0v)} пл./шт.)"
+                    )
+            except (TypeError, ValueError):
+                pass
+            return txt
+        if r0v is not None and r0v > 0:
+            return (
+                f"Оценка для {r} ур.: цена 0 ур. ({self._fmt_platinum(r0v)} пл.) × "
+                f"{_arcane_need(r)} = {ps} пл. за шт."
+            )
+        return (
+            f"Ордеров 0 ур. в онлайне нет — оценка от цены макс. ранга: "
+            f"{self._fmt_platinum(mxv)} × {_arcane_need(r)}/{_arcane_need(mr)}"
+        )
+
+    def _price_tooltip(self, row: dict[str, Any]) -> str:
+        if self._tab != "arcanes":
+            return self._PRICE_TIP_OLD
+        rank = row.get("rank")
+        q = self._cached_quote(row.get("id"))
+        return self._price_tooltip_for(row.get("id"), rank, q)
+
     def _make_price_widget(self, row: dict[str, Any], *, card: bool = False) -> QWidget:
-        """Price: original platinum icon + amount (no 'пл.' text); GOLD, tabular, right."""
+        """Price: platinum icon + amount (no 'пл.' text); GOLD, tabular, right.
+
+        0.8.3: the value is the **per-piece** cell price (``_cell_price`` — arcane rank
+        unit or the old platinum price); ``_price_labels`` keeps ``(key, item_id, rank, label)``
+        so the timer can refresh each cell by its own rank.
+        """
         box = QWidget()
         lay = QHBoxLayout(box)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -1858,12 +2335,21 @@ class InventoryPage(QWidget):
         label = QLabel("")
         label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         lay.addWidget(label, 0, Qt.AlignmentFlag.AlignVCenter)
-        self._price_labels.append((str(row.get("id") or ""), label))
-        self._paint_price(label, self._price(row.get("id")), card=card)
-        box.setToolTip(
-            "Типичная онлайн-цена Warframe.Market (платина): самое частое значение "
-            "среди 4 самых дешёвых предложений (не один самый дешёвый лот)"
+        rank: Optional[int]
+        try:
+            rank = int(row["rank"]) if row.get("rank") is not None else None
+        except (TypeError, ValueError):
+            rank = None
+        self._price_labels.append((self._row_key(row), str(row.get("id") or ""), rank, label))
+        self._paint_price(
+            label,
+            self._cell_price(row),
+            card=card,
+            estimated=self._cell_estimated(row),
         )
+        tip = self._price_tooltip(row)
+        box.setToolTip(tip)
+        label.setToolTip(tip)
         return box
 
     def _make_check_mark(self, iid: str, selected: bool, *, enabled: bool = True) -> _CheckMark:
@@ -1879,7 +2365,7 @@ class InventoryPage(QWidget):
         listed = self._listed_order(row) is not None
         if listed:
             w.setProperty("listed", True)  # 0.4.1: highlighted — listed on Warframe.Market
-        iid = str(row.get("id") or "")
+        iid = self._row_key(row)
         selected = iid in self._selected
         if selected:
             w.setProperty("selected", True)  # 0.4.6: selected for the bulk sale
@@ -1889,19 +2375,29 @@ class InventoryPage(QWidget):
                 f"{row.get('ru_name') or ''} · уже на продаже — изменить можно в «Моих ордерах»"
             )
         else:
-            w.setToolTip(f"{row.get('ru_name') or ''} · клик — выбрать для продажи")
+            rank_note = self._rank_text(row)
+            w.setToolTip(
+                f"{row.get('ru_name') or ''} · клик — выбрать для продажи"
+                + (f" · {rank_note}" if rank_note else "")
+            )
         self._item_widgets.setdefault(iid, []).append(w)
         w.setFixedHeight(42)
+        # 0.8.3 r2 (MF1): compact columns at the 1000×660 minimum window so the short
+        # «макс. · N ур.» badge never forces the item name into an ellipsis.
+        narrow = bool(getattr(self, "_narrow", False))
+        gap = 4 if narrow else 8
+        count_w = 24 if narrow else 38
+        price_w = 60 if narrow else 62
         lay = QHBoxLayout(w)
         lay.setContentsMargins(12, 0, 12, 0)
-        lay.setSpacing(8)
+        lay.setSpacing(gap)
 
         lay.addWidget(self._make_check_mark(iid, selected, enabled=not listed), 0, Qt.AlignmentFlag.AlignVCenter)
         lay.addWidget(self._make_icon(row), 0, Qt.AlignmentFlag.AlignVCenter)
 
         count = int(row.get("count") or 0)
         cnt = QLabel(f"×{count}")
-        cnt.setFixedWidth(38)
+        cnt.setFixedWidth(count_w)
         cnt.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         try:
             cnt.setFont(theme.tabular_font(11.5, 600))
@@ -1946,7 +2442,7 @@ class InventoryPage(QWidget):
             lay.addWidget(rl, 0, Qt.AlignmentFlag.AlignVCenter)
 
         pw = self._make_price_widget(row)
-        pw.setFixedWidth(62)
+        pw.setFixedWidth(price_w)
         lay.addWidget(pw, 0, Qt.AlignmentFlag.AlignVCenter)
         return w
 
@@ -1959,7 +2455,7 @@ class InventoryPage(QWidget):
         listed = self._listed_order(row) is not None
         if listed:
             card.setProperty("listed", True)  # 0.4.1: highlighted — listed on Warframe.Market
-        iid = str(row.get("id") or "")
+        iid = self._row_key(row)
         selected = iid in self._selected
         if selected:
             card.setProperty("selected", True)  # 0.4.6: selected for the bulk sale
@@ -2054,16 +2550,45 @@ class InventoryPage(QWidget):
                 f"{row.get('ru_name') or ''} · уже на продаже — изменить можно в «Моих ордерах»"
             )
         else:
-            card.setToolTip(f"{row.get('ru_name') or ''} · клик — выбрать для продажи")
+            rank_note = self._rank_text(row)
+            card.setToolTip(
+                f"{row.get('ru_name') or ''} · клик — выбрать для продажи"
+                + (f" · {rank_note}" if rank_note else "")
+            )
         return card
 
     # ------------------------------------------------------------------ arcane rank (0.3.14)
     @staticmethod
+    def _cell_short(row: dict[str, Any]) -> str:
+        """0.8.3: short cell label for the rail / BatchSellDialog: «макс. · 5 ур.» / «4 ур.»."""
+        if "is_maxed" not in row:
+            return ""
+        try:
+            rank = int(row.get("rank") or 0)
+        except (TypeError, ValueError):
+            rank = 0
+        return f"макс. · {rank} ур." if row.get("is_maxed") else f"{rank} ур."
+
+    @staticmethod
     def _rank_text(row: dict[str, Any]) -> str:
-        """«ур. 5» — the highest arcane rank; « (+4)» when lower-rank copies also exist."""
+        """Badge text: cells → «макс. · 5 ур.» / «4 ур.» / «0 ур.» (0.8.3 r2, MF1).
+
+        The short form is used for the badge in **both** list rows and tiles so it never
+        clips at 1000×660 / 1130×821; the full wording («Максимальный ранг — цена по
+        ордерам N ур. …») lives in the badge tooltip.
+
+        Legacy aggregate rows (no ``is_maxed``) keep the old «ур. 5 (+4)» wording —
+        it stays as the fallback for aggregates/other callers.
+        """
         ranks = row.get("ranks") or {}
         if not ranks:
             return ""
+        if "is_maxed" in row:
+            try:
+                rank = int(row.get("rank") or 0)
+            except (TypeError, ValueError):
+                rank = 0
+            return f"макс. · {rank} ур." if row.get("is_maxed") else f"{rank} ур."
         try:
             items = sorted(((int(k), int(v)) for k, v in ranks.items()), key=lambda kv: -kv[0])
         except (TypeError, ValueError):
@@ -2076,31 +2601,66 @@ class InventoryPage(QWidget):
         return text
 
     def _make_rank_badge(self, row: dict[str, Any], *, card: bool = False) -> Optional[QLabel]:
-        """Rank badge «ур. N» for an arcane row — flat ``#badge`` (gold / muted), CAPS display.
+        """Rank badge for an arcane cell — flat ``#badge`` (gold / muted), CAPS display.
 
-        ``.text()`` keeps «ур. 5 (+4)» sentence-case: tests look for these exact labels.
+        0.8.3: maxed → «макс. · 5 ур.» (gold, tooltip «цена по ордерам N ур.»);
+        other cells → «4 ур.» / «0 ур.» (muted, tooltip «цена-оценка: цена 0 ур. × N»).
+        Legacy aggregates (no ``is_maxed``) keep the old «ур. N (+M)» rules.
         """
         text = self._rank_text(row)
         if not text:
             return None
+        cell = "is_maxed" in row
         ranks = row.get("ranks") or {}
+        mr_raw = row.get("max_rank")
         try:
-            top = max(int(k) for k in ranks)
+            top = max(int(k) for k in ranks) if ranks else int(row.get("rank") or 0)
         except (TypeError, ValueError):
-            top = 0
+            top = int(row.get("rank") or 0) if cell else 0
         try:
-            mr = int(row.get("max_rank")) if row.get("max_rank") is not None else None
+            mr = int(mr_raw) if mr_raw is not None else 5
         except (TypeError, ValueError):
-            mr = None
+            mr = 5
         badge = QLabel(text)
         badge.setObjectName("badge")
         badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         badge.setFixedHeight(18)
         badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         _force_caps(badge)
+        if cell:
+            badge.setProperty("tone", "gold" if row.get("is_maxed") else "muted")
+            rank = top
+            lines = [f"Уровень прокачки: {rank} из {mr}"]
+            if row.get("is_maxed"):
+                lines.append(f"Максимальный ранг — цена по ордерам {mr} ур. Warframe.Market")
+            else:
+                lines.append(
+                    f"Не максимальный ранг — цена-оценка: цена 0 ур. × {_arcane_need(rank)}"
+                )
+            copies_src = row.get("all_ranks") or ranks
+            try:
+                total_copies = sum(int(v) for v in copies_src.values())
+            except Exception:  # noqa: BLE001
+                total_copies = 0
+            if total_copies > 1:
+                try:
+                    lines.append(
+                        "Копии: "
+                        + ", ".join(
+                            f"ур. {lvl} ×{n}"
+                            for lvl, n in sorted(
+                                ((int(k), int(v)) for k, v in copies_src.items()),
+                                key=lambda kv: -kv[0],
+                            )
+                        )
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            badge.setToolTip("\n".join(lines))
+            return badge
         # incomplete rank -> muted hairline badge; maxed -> gold hairline badge
-        badge.setProperty("tone", "muted" if (mr is not None and top < mr) else "gold")
-        lines = [f"Уровень прокачки: {top}" + (f" из {mr}" if mr is not None else "")]
+        badge.setProperty("tone", "muted" if (mr_raw is not None and top < mr) else "gold")
+        lines = [f"Уровень прокачки: {top}" + (f" из {mr}" if mr_raw is not None else "")]
         if sum(int(v) for v in ranks.values()) > 1:
             lines.append(
                 "Копии: "
@@ -2159,9 +2719,20 @@ class InventoryPage(QWidget):
             f"Выгода: {self._fmt_num(rv)} дук. за 1 плат.{extra} · порог {self._min_ratio} дук./пл"
         )
 
-    @staticmethod
-    def _paint_price(label: QLabel, platinum: Optional[int], *, card: bool = False) -> None:
-        """Price value: GOLD (GOLD_BRIGHT on tiles) with tabular digits; «—» muted."""
+    @classmethod
+    def _paint_price(
+        cls,
+        label: QLabel,
+        platinum: Optional[float],
+        *,
+        card: bool = False,
+        estimated: bool = False,
+    ) -> None:
+        """Price value: GOLD (GOLD_BRIGHT on tiles) with tabular digits; «—» muted.
+
+        0.8.3: accepts a float per-piece price — integer («90») or one decimal («7,5», «112,5»).
+        0.8.3 r2 (MF2): formula estimates are shown as «≈ 30» (market orders stay «80»).
+        """
         size = 15.0 if card else 12.5
         try:
             label.setFont(theme.tabular_font(size, 600))
@@ -2173,7 +2744,7 @@ class InventoryPage(QWidget):
                 f"color: {theme.TEXT_MUTED}; font-size: {size}px; font-weight: 500; background: transparent;"
             )
         else:
-            label.setText(str(int(platinum)))
+            label.setText(cls._price_text(platinum, estimated))
             color = theme.GOLD_BRIGHT if card else theme.GOLD
             label.setStyleSheet(
                 f"color: {color}; font-size: {size}px; font-weight: 600; background: transparent;"
@@ -2205,10 +2776,25 @@ class InventoryPage(QWidget):
 
     # ------------------------------------------------------------------ prices
     def _prefetch_prices(self, rows: list[dict[str, Any]]) -> None:
+        """0.8.3: group cells by item and pass the needed ranks to ``MarketClient.prefetch``.
+
+        Non-arcanes: the old ``[{"id", "slug"}]`` shape (no ``ranks`` key → 1 GET).
+        Arcanes: one entry per item with ``ranks=[0, 5, …]`` — the union of the ranks
+        of its cells (e.g. ``{0, 5}`` for an item with a maxed + an unmaxed copy).
+        """
+        by_id: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            iid, slug = r.get("id"), r.get("slug")
+            if not iid or not slug:
+                continue
+            ent = by_id.setdefault(str(iid), {"id": iid, "slug": slug})
+            if self._tab == "arcanes" and r.get("rank") is not None:
+                try:
+                    ent.setdefault("ranks", set()).add(int(r["rank"]))
+                except (TypeError, ValueError):
+                    pass
         items = [
-            {"id": r.get("id"), "slug": r.get("slug")}
-            for r in rows
-            if r.get("id") and r.get("slug")
+            ({**e, "ranks": sorted(e["ranks"])} if "ranks" in e else e) for e in by_id.values()
         ]
         if not items:
             return
@@ -2221,14 +2807,30 @@ class InventoryPage(QWidget):
         if not self.isVisible():
             return
         changed = False
-        for item_id, label in self._price_labels:
+        for _key, item_id, rank, label in self._price_labels:
             if not item_id:
                 continue
-            p = self._peek_price(item_id)
-            want = "—" if p is None else str(p)
+            p = self._peek_cell_price(item_id, rank)  # 0.8.3: per-rank price for arcane cells
+            est = self._peek_cell_estimated(item_id, rank)  # MF2: «≈» for formula estimates
+            want = self._price_text(p, est)
             if label.text() != want:
-                self._paint_price(label, p, card=(self._size != "small"))
+                self._paint_price(label, p, card=(self._size != "small"), estimated=est)
+                # the tooltip explains market-vs-estimate, so it follows the quote too
+                tip = self._price_tooltip_for(item_id, rank, self._peek_quote(item_id))
+                try:
+                    label.setToolTip(tip)
+                    parent = label.parentWidget()
+                    if parent is not None:
+                        parent.setToolTip(tip)
+                except Exception:  # noqa: BLE001
+                    pass
                 changed = True
+        if changed and self._selected:
+            # 0.8.3: prices arrive asynchronously — keep the rail total / per-cell sums fresh
+            try:
+                self._update_selection_bar()
+            except Exception:  # noqa: BLE001
+                pass
         for item_id, label, duc in self._ratio_labels:
             unit = self._peek_unit(item_id)
             rv = (duc / unit) if (duc and unit and unit > 0) else None

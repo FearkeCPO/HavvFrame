@@ -1863,7 +1863,10 @@ class MarketPage(QWidget):
         btn_edit = self._inline_button(
             "Изменить", "orderBtn", "Изменить цену / количество / видимость ордера"
         )
-        btn_edit.clicked.connect(lambda _=False, iid=item_id, nm=name: self._edit_order(iid, nm))
+        # 0.8.3: передаём конкретный ордер строки — у одного предмета бывают r0/r5
+        btn_edit.clicked.connect(
+            lambda _=False, o=order, iid=item_id, nm=name: self._edit_order(iid, nm, o)
+        )
         al.addWidget(btn_edit)
         btn_vis = self._inline_button(
             "Показать" if hidden else "Скрыть",
@@ -1996,14 +1999,24 @@ class MarketPage(QWidget):
         except Exception:  # noqa: BLE001
             pass
 
-    def _edit_order(self, item_id: str, name: str) -> None:
+    def _edit_order(
+        self, item_id: str, name: str, order: Optional[dict[str, Any]] = None
+    ) -> None:
+        """0.8.3: «Изменить» открывает SellDialog для КОНКРЕТНОГО ордера (id/rank)."""
         try:
             from .sell_dialog import SellDialog
 
+            row: dict[str, Any] = {"id": item_id, "ru_name": name}
+            if isinstance(order, dict) and order.get("rank") is not None:
+                try:
+                    row["rank"] = int(order.get("rank"))
+                except (TypeError, ValueError):
+                    pass
             dlg = SellDialog(
                 self._controller,
-                {"id": item_id, "ru_name": name},
+                row,
                 price=None,
+                order=dict(order) if isinstance(order, dict) else None,
                 parent=self.window(),
             )
             dlg.show()

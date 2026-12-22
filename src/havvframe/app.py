@@ -2242,9 +2242,14 @@ class HavvFrameApp(QObject):
     def market_batch_sell(self, items: list[dict[str, Any]]) -> None:
         """0.4.6: create one visible sell order per selected item (worker thread).
 
-        ``items``: ``[{"item_id", "name", "platinum", "quantity", "visible"}]``.
+        ``items``: ``[{"item_id", "name", "platinum", "quantity", "visible"}]``; 0.8.3
+        additionally accepts ``key`` (cell identity ``"id:rank"`` — only for matching the
+        result back to the UI row, never sent to WFM), ``rank`` and ``per_trade``
+        (arcanes: ``per_trade=1`` → ``perTrade: 1`` in the POST body).
         Orders are created one by one with a small pause (WFM allows ~3 writes/s);
         every result is collected — a failure on one item does not stop the rest.
+        Each result carries ``key``/``rank`` (same as the input item) so the UI can
+        match rows of the same item with different ranks.
         """
         clean: list[dict[str, Any]] = []
         for it in items or []:
@@ -2254,13 +2259,21 @@ class HavvFrameApp(QObject):
             if not iid:
                 continue
             try:
+                raw_rank = it.get("rank")
+                rank = int(raw_rank) if raw_rank is not None else None
+                raw_pt = it.get("per_trade")
+                per_trade = int(raw_pt) if raw_pt is not None else None
                 clean.append(
                     {
                         "item_id": iid,
+                        # 0.8.3: key only goes to results (UI row identity), not to the API
+                        "key": str(it.get("key") or iid),
                         "name": str(it.get("name") or iid),
                         "platinum": int(it.get("platinum") or 0),
                         "quantity": int(it.get("quantity") or 1),
                         "visible": bool(it.get("visible", True)),
+                        "rank": rank,
+                        "per_trade": per_trade,
                     }
                 )
             except (TypeError, ValueError):
@@ -2285,15 +2298,30 @@ class HavvFrameApp(QObject):
                     time.sleep(0.35)  # stay below the WFM write rate limit (~3 req/s)
                 try:
                     order = acc.create_sell_order(
-                        it["item_id"], it["platinum"], it["quantity"], visible=it["visible"]
+                        it["item_id"],
+                        it["platinum"],
+                        it["quantity"],
+                        visible=it["visible"],
+                        rank=it["rank"],
+                        per_trade=it["per_trade"],
                     )
                     results.append(
-                        {"item_id": it["item_id"], "name": it["name"], "ok": True, "message": "", "order": order}
+                        {
+                            "item_id": it["item_id"],
+                            "key": it["key"],
+                            "rank": it["rank"],
+                            "name": it["name"],
+                            "ok": True,
+                            "message": "",
+                            "order": order,
+                        }
                     )
                 except Exception as exc:  # noqa: BLE001 - user-facing message
                     results.append(
                         {
                             "item_id": it["item_id"],
+                            "key": it["key"],
+                            "rank": it["rank"],
                             "name": it["name"],
                             "ok": False,
                             "message": str(exc) or type(exc).__name__,

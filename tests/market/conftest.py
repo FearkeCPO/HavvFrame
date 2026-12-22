@@ -140,6 +140,39 @@ class FakeCatalog:
             "id-star": {"id": "id-star", "slug": "ayatan_amber_star", "ru_name": "Аятан: Янтарная звезда"},
             "id-empty": {"id": "id-empty", "slug": "meso_n4_relic", "ru_name": "Мезо N4 Реликвия"},
             "id-noslug": {"id": "id-noslug", "slug": None, "ru_name": "Нечто"},
+            # 0.8.3: arcane fixtures (game_ref with CosmeticEnhancers, not a mod)
+            "id-strike": {
+                "id": "id-strike",
+                "slug": "arcane_strike",
+                "ru_name": "Мистический Удар",
+                "game_ref": "/Lotus/Upgrades/CosmeticEnhancers/Offensive/MeleeSpeedOnHit",
+                "category": "other",
+                "max_rank": 5,
+            },
+            "id-precision": {
+                "id": "id-precision",
+                "slug": "arcane_precision",
+                "ru_name": "Мистическая Точность",
+                "game_ref": "/Lotus/Upgrades/CosmeticEnhancers/Offensive/GolemArcanePistolDamageOnHeadshot",
+                "category": "other",
+                "max_rank": 5,
+            },
+            "id-hunt": {
+                "id": "id-hunt",
+                "slug": "exodia_hunt",
+                "ru_name": "Охота Эксодии",
+                "game_ref": "/Lotus/Upgrades/CosmeticEnhancers/Offensive/GroundSlamPull",
+                "category": "other",
+                "max_rank": 3,
+            },
+            "id-broken-rank": {
+                "id": "id-broken-rank",
+                "slug": "arcane_broken_rank",
+                "ru_name": "Мистик без max_rank",
+                "game_ref": "/Lotus/Upgrades/CosmeticEnhancers/Test/NoMaxRank",
+                "category": "other",
+                "max_rank": None,
+            },
         }
         self.by_slug = {v["slug"]: v for v in self.items.values() if v.get("slug")}
 
@@ -287,8 +320,9 @@ def order(
     platform: str = "pc",
     ingame_name: str = "SellerOne",
     updated_at: str = "2026-12-19T23:00:00Z",
+    rank: Optional[int] = None,
 ) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "id": "order-" + str(platinum) + "-" + str(per_trade),
         "type": "sell",
         "platinum": platinum,
@@ -311,6 +345,10 @@ def order(
             "lastSeen": "2026-12-19T23:00:00Z",
         },
     }
+    # 0.8.3: arcane orders carry their rank; non-arcane orders have no rank field.
+    if rank is not None:
+        out["rank"] = rank
+    return out
 
 
 # ---------------------------------------------------------------------------

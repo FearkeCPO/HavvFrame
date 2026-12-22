@@ -317,6 +317,7 @@ _ERROR_TEXT: dict[str, str] = {
     "app.field.tooSmall": "Слишком маленькое значение.",
     "app.field.tooBig": "Слишком большое значение.",
     "app.field.invalid": "Некорректное значение поля.",
+    "app.field.unsupportedValue": "Недопустимое значение поля.",
     "app.form.quantityShouldBeDivisibleByPerTrade": "Количество должно делиться на размер пачки.",
 }
 
@@ -675,18 +676,31 @@ class MarketAccount:
         ``platinum`` is the price **per trade** (a batch of ``per_trade`` items; for
         non-bulk items it is the per-item price).  ``visible=True`` is sent explicitly:
         Warframe.Market creates hidden orders by default.
+
+        0.8.3: ``per_trade`` is sent whenever it is passed explicitly — including
+        ``per_trade=1`` (arcanes: our orders are per-unit, ``perTrade: 1``; WFM treats
+        arcanes as bulk-tradable and may require the field).  ``per_trade=None`` (all
+        old callers) does not add the key at all.  For ``per_trade > 1`` the quantity
+        must be divisible by it.
         """
+        qty = int(quantity)
         body: dict[str, Any] = {
             "itemId": str(item_id),
             "type": "sell",
             "platinum": int(platinum),
-            "quantity": int(quantity),
+            "quantity": qty,
             "visible": bool(visible),
         }
         if rank is not None:
             body["rank"] = int(rank)
-        if per_trade is not None and int(per_trade) > 1:
-            body["perTrade"] = int(per_trade)
+        if per_trade is not None:
+            pt = max(1, int(per_trade))
+            if pt > 1 and qty % pt:
+                raise MarketAccountError(
+                    "Количество должно делиться на размер пачки.",
+                    code="app.form.quantityShouldBeDivisibleByPerTrade",
+                )
+            body["perTrade"] = pt
         return self._write("POST", "/v2/order", body)
 
     def update_order(

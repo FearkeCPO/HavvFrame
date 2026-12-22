@@ -495,6 +495,76 @@ def test_market_batch_sell_partial_failure(wait_until, temp_data_dir, qapp):
         app.shutdown()
 
 
+def test_market_batch_sell_forwards_rank_and_per_trade(wait_until, temp_data_dir, qapp):
+    """0.8.3: batch sell forwards rank/perTrade for arcanes, keeps key out of the POST, echoes key/rank."""
+    order_arc = {"id": "ordA", "itemId": "i1", "type": "sell", "platinum": 90,
+                 "quantity": 1, "visible": True, "rank": 5}
+    order_plain = {"id": "ordB", "itemId": "i2", "type": "sell", "platinum": 8,
+                   "quantity": 2, "visible": True}
+    session = _Session(
+        [
+            _Resp(201, {"data": order_arc}),
+            _Resp(201, {"data": order_plain}),
+            _Resp(400, {"error": {"request": ["app.order.error.exceededOrderLimit"]}}),
+        ]
+    )
+    app = _account_app(temp_data_dir, session)
+    try:
+        progress: list[tuple] = []
+        done: list = []
+        notices: list[str] = []
+        errors: list[str] = []
+        refreshes: list[bool] = []
+        app.batch_progress.connect(lambda i, t, n: progress.append((i, t, n)))
+        app.batch_sell_done.connect(done.append)
+        app.notice.connect(notices.append)
+        app.error.connect(errors.append)
+        app.refresh_my_orders = lambda quiet=False: refreshes.append(quiet)
+
+        app.market_batch_sell(
+            [
+                {"item_id": "i1", "key": "i1:5", "rank": 5, "per_trade": 1,
+                 "name": "Мистический Удар", "platinum": 90, "quantity": 1, "visible": True},
+                {"item_id": "i2", "name": "Бёрстон Прайм: Приёмник", "platinum": 8,
+                 "quantity": 2, "visible": True},
+                {"item_id": "i1", "key": "i1:0", "rank": 0, "per_trade": 1,
+                 "name": "Мистический Удар", "platinum": 8, "quantity": 1, "visible": True},
+            ]
+        )
+        assert wait_until(lambda: bool(done), timeout=8.0)
+        res = done[0]
+        assert [r["ok"] for r in res] == [True, True, False]
+        # key/rank эхом возвращаются в результат (и для ok, и для ошибки); key по умолчанию = item_id.
+        assert [r["key"] for r in res] == ["i1:5", "i2", "i1:0"]
+        assert [r["rank"] for r in res] == [5, None, 0]
+        assert res[0]["order"] == order_arc
+        assert res[2]["order"] is None and "лимит ордеров" in res[2]["message"]
+        assert progress == [
+            (0, 3, "Мистический Удар"),
+            (1, 3, "Бёрстон Прайм: Приёмник"),
+            (2, 3, "Мистический Удар"),
+        ]
+        posts = [c for c in session.calls if c["method"] == "POST"]
+        assert len(posts) == 3 and all(c["url"].endswith("/v2/order") for c in posts)
+        assert all("key" not in c["json"] for c in posts)  # key — только для UI, не в WFM
+        assert posts[0]["json"] == {
+            "itemId": "i1", "type": "sell", "platinum": 90, "quantity": 1,
+            "visible": True, "rank": 5, "perTrade": 1,
+        }
+        # не-аркан: тело прежнее, без rank/perTrade/key.
+        assert posts[1]["json"] == {
+            "itemId": "i2", "type": "sell", "platinum": 8, "quantity": 2, "visible": True,
+        }
+        assert posts[2]["json"] == {
+            "itemId": "i1", "type": "sell", "platinum": 8, "quantity": 1,
+            "visible": True, "rank": 0, "perTrade": 1,
+        }
+        assert refreshes == [False]
+        assert any("выставлено" in e for e in errors)
+    finally:
+        app.shutdown()
+
+
 def test_market_refresh_prices_refreshes_only_given_items(wait_until, temp_data_dir, qapp):
     from types import SimpleNamespace
 

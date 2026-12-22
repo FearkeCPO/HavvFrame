@@ -256,10 +256,48 @@ def test_create_sell_order_optional_rank_and_per_trade(tmp_path):
     acc.create_sell_order("i1", 60, 12, rank=5, per_trade=6)
     body = session.calls[0]["json"]
     assert body["rank"] == 5 and body["perTrade"] == 6 and body["visible"] is True
-    # per_trade=1 is not sent (not a bulk order)
+    # 0.8.3: per_trade=1 is sent explicitly (arcanes are bulk-tradable, our orders are per-unit).
     acc, session = _write_account(tmp_path / "b", [FakeResponse(201, {"data": {"id": "o"}})])
     acc.create_sell_order("i1", 8, 1, per_trade=1)
-    assert "perTrade" not in session.calls[0]["json"]
+    assert session.calls[0]["json"] == {
+        "itemId": "i1", "type": "sell", "platinum": 8, "quantity": 1,
+        "visible": True, "perTrade": 1,
+    }
+    # without per_trade the key is absent (old callers unchanged).
+    acc, session = _write_account(tmp_path / "c", [FakeResponse(201, {"data": {"id": "o"}})])
+    acc.create_sell_order("i1", 8, 1)
+    assert session.calls[0]["json"] == {
+        "itemId": "i1", "type": "sell", "platinum": 8, "quantity": 1, "visible": True,
+    }
+
+
+def test_create_sell_order_arcane_rank_per_trade_one(tmp_path):
+    """0.8.3: arcane order — rank + perTrade:1 in one POST body; rank-only/rankless stay valid."""
+    acc, session = _write_account(tmp_path, [FakeResponse(201, {"data": {"id": "o"}})])
+    acc.create_sell_order("i1", 90, 1, rank=5, per_trade=1)
+    assert session.calls[0]["json"] == {
+        "itemId": "i1", "type": "sell", "platinum": 90, "quantity": 1,
+        "visible": True, "rank": 5, "perTrade": 1,
+    }
+    acc, session = _write_account(tmp_path / "b", [FakeResponse(201, {"data": {"id": "o"}})])
+    acc.create_sell_order("i1", 8, 1, rank=0)
+    body = session.calls[0]["json"]
+    assert body["rank"] == 0 and "perTrade" not in body
+
+
+def test_create_sell_order_quantity_not_divisible(tmp_path):
+    """0.8.3: per_trade>1 validates quantity BEFORE any POST; divisible quantity passes."""
+    acc, session = _write_account(tmp_path / "bad", [])
+    with pytest.raises(MarketAccountError) as ei:
+        acc.create_sell_order("i1", 60, 5, per_trade=6)
+    assert str(ei.value) == "Количество должно делиться на размер пачки."
+    assert ei.value.code == "app.form.quantityShouldBeDivisibleByPerTrade"
+    assert session.calls == []  # no HTTP call on validation error
+
+    acc, session = _write_account(tmp_path / "ok", [FakeResponse(201, {"data": {"id": "o"}})])
+    acc.create_sell_order("i1", 60, 12, rank=5, per_trade=6)
+    body = session.calls[0]["json"]
+    assert body["quantity"] == 12 and body["perTrade"] == 6 and body["rank"] == 5
 
 
 def test_create_sell_order_errors_are_mapped(tmp_path):
@@ -283,6 +321,15 @@ def test_create_sell_order_errors_are_mapped(tmp_path):
     with pytest.raises(MarketAccountError) as ei:
         acc.create_sell_order("i1", 8, 1)
     assert "Сессия истекла" in str(ei.value)
+
+    # 0.8.3: unsupported field value (e.g. bad arcane rank) is mapped to a human message.
+    acc, _s = _write_account(
+        tmp_path / "e",
+        [FakeResponse(400, {"error": {"inputs": {"rank": "app.field.unsupportedValue"}}})],
+    )
+    with pytest.raises(MarketAccountError) as ei:
+        acc.create_sell_order("i1", 8, 1, rank=99, per_trade=1)
+    assert "Недопустимое значение поля." in str(ei.value)
 
 
 def test_create_sell_order_requires_login(tmp_path):

@@ -704,30 +704,49 @@ def test_inventory_arcanes_sort_options_and_rank_badge(new_window):
 
     page._all_rows = _arcane_rows()
     page._rebuild()
+    # 0.8.3: арканы — отдельные ячейки (item, rank); «По количеству» сортирует по сумме копий
+    # предмета (a2=11, a1=5, a3=4, a4=2), внутри предмета — старший ранг первым.
     assert [r["ru_name"] for r in page._rows] == [
-        "Мистический Темп", "Мистический Удар", "Вспышка Каскадии", "Основное Ослабление",
+        "Мистический Темп",
+        "Мистический Удар", "Мистический Удар",
+        "Вспышка Каскадии", "Вспышка Каскадии",
+        "Основное Ослабление",
     ]
-    # rank badge in the list rows
+    assert [(r["ru_name"], r["rank"], r["count"]) for r in page._rows] == [
+        ("Мистический Темп", 0, 11),
+        ("Мистический Удар", 5, 1), ("Мистический Удар", 0, 4),
+        ("Вспышка Каскадии", 4, 1), ("Вспышка Каскадии", 0, 3),
+        ("Основное Ослабление", 3, 2),
+    ]
+    # rank badge in the list rows (0.8.3 r2: short «макс. · 5 ур.» / «N ур.»)
     holder = page._scroll.widget()
     from PySide6.QtWidgets import QLabel
 
     texts = [lab.text() for lab in holder.findChildren(QLabel)]
-    assert "ур. 5 (+4)" in texts and "ур. 0" in texts and "ур. 4 (+3)" in texts
+    assert "макс. · 5 ур." in texts
+    assert "0 ур." in texts and "4 ур." in texts and "3 ур." in texts
+    assert "ур. 5 (+4)" not in texts and "ур. 4 (+3)" not in texts
+    # Legacy aggregate rows (no `is_maxed`) keep the old wording in _rank_text.
     assert page._rank_text({"ranks": {5: 1, 0: 4}}) == "ур. 5 (+4)"
     assert page._rank_text({"ranks": {0: 11}}) == "ур. 0"
     assert page._rank_text({"ranks": {3: 2}}) == "ур. 3"
     assert page._rank_text({}) == "" and page._rank_text({"ranks": {}}) == ""
 
-    # sort by rank: highest first, ties by copies
+    # sort by rank: highest first, ties by total copies; every (item, rank) cell is a row.
     page._sort_box.setCurrentIndex(page._sort_box.findData("rank"))
     assert page._sort == "rank"
-    assert [r["ru_name"] for r in page._rows] == [
-        "Мистический Удар", "Вспышка Каскадии", "Основное Ослабление", "Мистический Темп",
+    assert [(r["ru_name"], r["rank"]) for r in page._rows] == [
+        ("Мистический Удар", 5),
+        ("Вспышка Каскадии", 4),
+        ("Основное Ослабление", 3),
+        ("Мистический Темп", 0),
+        ("Мистический Удар", 0),
+        ("Вспышка Каскадии", 0),
     ]
     # rank badge is shown on cards too
     page._size_sel.set_value("large", emit=True)
     texts = [lab.text() for lab in holder.findChildren(QLabel)]
-    assert "ур. 5 (+4)" in texts and "ур. 4 (+3)" in texts
+    assert "макс. · 5 ур." in texts and "4 ур." in texts
 
     # switching to another tab drops the arcane rank sort (not valid there)
     page.set_tab("mods")
@@ -1089,6 +1108,141 @@ def test_sell_dialog_delete_needs_second_click(new_window):
         dlg.close()
 
 
+def test_sell_dialog_selects_requested_arcane_order(new_window):
+    """0.8.3: order= выбирает конкретный ордер (r0/r5 одного item_id не путаются); без order — первый видимый."""
+    from havvframe.ui.sell_dialog import SellDialog
+
+    w = new_window
+    ctrl = w._controller
+    o0 = {"id": "o0", "itemId": "i1", "type": "sell", "platinum": 8,
+          "quantity": 4, "visible": False, "rank": 0}
+    o5 = {"id": "o5", "itemId": "i1", "type": "sell", "platinum": 90,
+          "quantity": 1, "visible": True, "rank": 5}
+    ctrl.my_sell_orders_for = lambda item_id: [dict(o0), dict(o5)]
+    updates = []
+    ctrl.market_update_order = lambda oid, **kw: updates.append((oid, kw))
+    row5 = {"id": "i1", "ru_name": "Мистический Удар", "count": 1, "rank": 5}
+    row0 = {"id": "i1", "ru_name": "Мистический Удар", "count": 5, "rank": 0}
+
+    dlg5 = SellDialog(ctrl, row5, price=90, parent=w, order=dict(o5))
+    try:
+        assert dlg5._order["id"] == "o5" and dlg5._rank == 5
+        assert dlg5._kicker == "Мистификаторы"
+        assert dlg5._price_spin.value() == 90 and dlg5._qty_spin.value() == 1
+        assert dlg5._subtitle_text() == (
+            "Мистификаторы · ранг 5 · в наличии ×1 · наша цена: 90 пл."
+        )
+        assert dlg5._summary.text() == (
+            "Ордер: продажа 90 пл. ×1 шт. · всего 90 пл. · ранг 5 · видимый"
+        )
+        texts = [lab.text() for lab in dlg5.findChildren(type(dlg5._summary))]
+        assert any("Твой ордер уже есть" in s and "ранг 5" in s for s in texts)
+        # PATCH — прежние поля, без rank/perTrade.
+        dlg5._price_spin.setValue(100)
+        dlg5._btn_primary.click()
+        assert updates[-1] == ("o5", {"platinum": 100, "quantity": 1, "visible": True})
+        dlg5._on_action("update", True, "")
+    finally:
+        dlg5.close()
+
+    # Явный скрытый o0 выбирается по id, хотя первым видимым в списке идёт o5.
+    dlg0 = SellDialog(ctrl, row0, price=8, parent=w, order=dict(o0))
+    try:
+        assert dlg0._order["id"] == "o0" and dlg0._rank == 0
+        assert dlg0._kicker == "Мистификаторы"
+        assert dlg0._price_spin.value() == 8 and dlg0._qty_spin.value() == 4
+        assert "ранг 0" in dlg0._subtitle_text() and "ранг 0" in dlg0._summary.text()
+        assert dlg0._visible_cb.isChecked() is False
+    finally:
+        dlg0.close()
+
+    # Без order — прежний первый видимый (o5), а не первый в списке.
+    dlg_auto = SellDialog(ctrl, row5, parent=w)
+    try:
+        assert dlg_auto._order["id"] == "o5" and dlg_auto._rank == 5
+    finally:
+        dlg_auto.close()
+
+    # order отсутствует в списке WFM → используется сам переданный order.
+    missing = {"id": "missing", "itemId": "i1", "type": "sell", "platinum": 77,
+               "quantity": 2, "visible": True, "rank": 3}
+    dlg_m = SellDialog(ctrl, {"id": "i1", "ru_name": "Мистический Удар", "count": 5},
+                       parent=w, order=missing)
+    try:
+        assert dlg_m._order["id"] == "missing" and dlg_m._rank == 3
+        assert dlg_m._price_spin.value() == 77 and dlg_m._qty_spin.value() == 2
+    finally:
+        dlg_m.close()
+
+
+def test_sell_dialog_arcane_create_and_price_refresh(new_window):
+    """0.8.3: создание арканы шлёт rank+per_trade=1; «Обновить цену» — цена ранга (half-up)."""
+    from havvframe.core.models import PriceQuote
+    from havvframe.ui.sell_dialog import SellDialog
+
+    w = new_window
+    ctrl = w._controller
+    ctrl.my_sell_orders_for = lambda item_id: []
+    creates = []
+
+    def _create(*args, **kw):
+        creates.append((args, kw))
+
+    ctrl.market_create_sell_order = _create
+    refreshes: list[str] = []
+    ctrl.market_refresh_item_price = lambda item_id: refreshes.append(item_id)
+    row5 = {"id": "i1", "ru_name": "Мистический Удар", "count": 3, "rank": 5}
+    row0 = {"id": "i1", "ru_name": "Мистический Удар", "count": 5, "rank": 0}
+
+    # Новая аркан-строка: rank=5, per_trade=1; не-арканский 4-арг путь не затронут.
+    dlg = SellDialog(ctrl, row5, price=90, parent=w)
+    try:
+        assert dlg._order is None and dlg._rank == 5
+        assert dlg._kicker == "Мистификаторы"
+        assert dlg._subtitle_text() == (
+            "Мистификаторы · ранг 5 · в наличии ×3 · наша цена: 90 пл."
+        )
+        assert dlg._summary.text() == (
+            "Будет выставлен ордер: продажа 90 пл. ×1 шт. · всего 90 пл. · ранг 5 · видимый"
+        )
+        dlg._qty_spin.setValue(2)
+        dlg._btn_primary.click()
+        assert creates == [(("i1", 90, 2), {"visible": True, "rank": 5, "per_trade": 1})]
+        assert dlg._busy is True
+        dlg._on_action("create", True, "")
+        assert int(dlg.result()) == 1
+    finally:
+        dlg.close()
+
+    quote = PriceQuote(
+        item_id="i1", available=True, arcane=True, max_rank=5,
+        rank0_unit=7.5, max_unit=112.5, unit_price=7.5, platinum=8, per_trade=1,
+    )
+    # r5: max_unit 112.5 → 113 (half-up), note 90 → 113; «ранг 5» в summary.
+    dlg5 = SellDialog(ctrl, row5, price=90, parent=w)
+    try:
+        dlg5._btn_refresh_price.click()
+        assert refreshes == ["i1"]
+        dlg5._on_price_updated("i1", quote)
+        assert dlg5._price_spin.value() == 113
+        assert "Цена обновлена: 90 → 113 пл." in dlg5._price_note.text()
+        assert "всего 113 пл." in dlg5._summary.text() and "ранг 5" in dlg5._summary.text()
+    finally:
+        dlg5.close()
+
+    # r0: rank0_unit 7.5 → 8 (half-up), note 5 → 8.
+    dlg0 = SellDialog(ctrl, row0, price=5, parent=w)
+    try:
+        assert dlg0._rank == 0 and dlg0._subtitle_text().startswith("Мистификаторы · ранг 0")
+        dlg0._btn_refresh_price.click()
+        dlg0._on_price_updated("i1", quote)
+        assert dlg0._price_spin.value() == 8
+        assert "Цена обновлена: 5 → 8 пл." in dlg0._price_note.text()
+    finally:
+        dlg0.close()
+    assert refreshes == ["i1", "i1"]
+
+
 # --------------------------------------------------------------------------- 0.4.6: selection + bulk sell
 def test_inventory_selection_bar_and_sell(new_window):
     from PySide6.QtWidgets import QPushButton
@@ -1380,6 +1534,180 @@ def test_batch_sell_dialog_skips_items_already_on_sale(new_window):
         dlg.close()
 
 
+def test_batch_sell_dialog_arcane_listed_by_rank_and_labels(new_window):
+    """0.8.3: аркан-ячейки — key/rank, «Мистификаторы», listed по тому же рангу, подписи с рангом."""
+    from PySide6.QtWidgets import QLabel
+
+    from havvframe.ui.batch_sell_dialog import BatchSellDialog
+
+    w = new_window
+    ctrl = w._controller
+    orders = {
+        "i1": [{"id": "o5", "itemId": "i1", "type": "sell", "platinum": 90,
+                "quantity": 1, "visible": True, "rank": 5}],
+        # ордер без rank не должен блокировать аркан-ячейку (старый/неполный ответ WFM).
+        "i3": [{"id": "onorank", "itemId": "i3", "type": "sell", "platinum": 8,
+                "quantity": 1, "visible": True}],
+    }
+    ctrl.my_sell_orders_for = lambda iid: [dict(o) for o in orders.get(iid, [])]
+    ctrl.my_sell_orders = lambda: [dict(o) for lst in orders.values() for o in lst]
+    calls = []
+    ctrl.market_batch_sell = lambda items: calls.append(items)
+    items = [
+        {"item_id": "i1", "key": "i1:5", "rank": 5, "per_trade": 1,
+         "name": "Мистический Удар", "count": 1, "price": 90,
+         "is_maxed": True, "rank_label": "макс. · 5 ур."},
+        {"item_id": "i1", "key": "i1:0", "rank": 0, "per_trade": 1,
+         "name": "Мистический Удар", "count": 3, "price": 8,
+         "is_maxed": False, "rank_label": "0 ур."},
+        {"item_id": "i2", "key": "i2:0", "rank": 0, "per_trade": 1,
+         "name": "Мистическая Точность", "count": 4, "price": 8,
+         "is_maxed": False, "rank_label": "0 ур."},
+        {"item_id": "i3", "rank": 0, "per_trade": 1,
+         "name": "Охота Эксодии", "count": 1, "price": 8, "is_maxed": False},
+    ]
+    dlg = BatchSellDialog(ctrl, items, parent=w)
+    try:
+        assert dlg._kicker == "Мистификаторы"
+        by_key = {it["key"]: it for it in dlg._items}
+        # key по умолчанию = item_id; rank_label fallback = «N ур.»; поля ячейки сохранены.
+        assert "i3" in by_key and by_key["i3"]["rank_label"] == "0 ур."
+        assert by_key["i1:5"]["is_maxed"] is True
+        assert by_key["i1:5"]["rank_label"] == "макс. · 5 ур."
+        assert by_key["i1:5"]["per_trade"] == 1
+        # listed: точное совпадение item_id + rank (r5 блокирует r5, но не r0;
+        # ордер без rank не блокирует аркан).
+        assert dlg._listed == {"i1:5"}
+        assert [it["key"] for it in dlg._pending()] == ["i1:0", "i2:0", "i3"]
+        assert len(dlg._spins) == 3
+
+        texts = [lab.text() for lab in dlg.findChildren(QLabel)]
+        assert "×1 шт. · макс. · 5 ур. · уже выставлен — пропустить" in texts
+        assert [sub.text() for _it, _spin, sub in dlg._qty_spins] == [
+            "×3 шт. · 0 ур.", "×4 шт. · 0 ур.", "×1 шт. · 0 ур.",
+        ]
+        assert dlg._stat_copies.text() == "8"  # 3 + 4 + 1 (listed r5 не считается)
+        assert dlg._stat_new.text() == "3"
+        assert dlg._stat_total.text() == "5"  # 2 существующих + 3 новых
+
+        # qty < count у аркан-ячейки: «останется K шт.» после ранга.
+        dlg._qty_spins[1][1].setValue(2)  # i2:0: 4 → 2
+        assert dlg._qty_spins[1][2].text() == "×4 шт. · 0 ур. · останется 2 шт."
+        assert dlg._qty_hint.isHidden() is False
+        assert "Останется в инвентаре: 2 шт." in dlg._qty_hint.text()
+        assert dlg._stat_copies.text() == "6"  # 3 + 2 + 1
+
+        dlg._btn_sell.click()
+        assert calls == [[
+            {"item_id": "i1", "name": "Мистический Удар", "platinum": 8, "quantity": 3,
+             "visible": True, "key": "i1:0", "rank": 0, "per_trade": 1},
+            {"item_id": "i2", "name": "Мистическая Точность", "platinum": 8, "quantity": 2,
+             "visible": True, "key": "i2:0", "rank": 0, "per_trade": 1},
+            {"item_id": "i3", "name": "Охота Эксодии", "platinum": 8, "quantity": 1,
+             "visible": True, "key": "i3", "rank": 0, "per_trade": 1},
+        ]]
+    finally:
+        dlg.close()
+
+    # Без rank — прежний «Прайм хлам».
+    plain = BatchSellDialog(ctrl, [{"item_id": "p1", "name": "A", "count": 1, "price": 4}], parent=w)
+    try:
+        assert plain._kicker == "Прайм хлам"
+    finally:
+        plain.close()
+
+
+def test_batch_sell_dialog_arcane_prices_and_payload(new_window):
+    """0.8.3: refresh по уникальным item_id; цена ранга (half-up) во все строки; payload с key/rank/per_trade."""
+    from types import SimpleNamespace
+
+    from havvframe.core.models import PriceQuote
+    from havvframe.ui.batch_sell_dialog import BatchSellDialog
+
+    w = new_window
+    ctrl = w._controller
+    ctrl.my_sell_orders_for = lambda item_id: []
+    ctrl.my_sell_orders = lambda: []
+    refreshes: list[list[str]] = []
+    ctrl.market_refresh_prices = lambda ids: refreshes.append(list(ids))
+    calls = []
+    ctrl.market_batch_sell = lambda items: calls.append(items)
+    items = [
+        {"item_id": "i1", "key": "i1:5", "rank": 5, "per_trade": 1,
+         "name": "Мистический Удар", "count": 1, "price": 1,
+         "is_maxed": True, "rank_label": "макс. · 5 ур."},
+        {"item_id": "i1", "key": "i1:0", "rank": 0, "per_trade": 1,
+         "name": "Мистический Удар", "count": 4, "price": 1,
+         "is_maxed": False, "rank_label": "0 ур."},
+        {"item_id": "i2", "key": "i2:1", "rank": 1, "per_trade": 1,
+         "name": "Мистическая Точность", "count": 1, "price": 1,
+         "is_maxed": False, "rank_label": "1 ур."},
+        {"item_id": "p2", "name": "Бёрстон Прайм: Приёмник", "count": 2, "price": 5},
+    ]
+    dlg = BatchSellDialog(ctrl, items, parent=w)
+    try:
+        assert dlg._kicker == "Мистификаторы"
+        assert [sub.text() for _it, _spin, sub in dlg._qty_spins] == [
+            "×1 шт. · макс. · 5 ур.",
+            "×4 шт. · 0 ур.",
+            "×1 шт. · 1 ур. · ≈ 1 (оценка)",  # r1..max−1 без unit → оценка, unit=price
+            "×2 шт.",
+        ]
+        assert [s.value() for _it, s, _l in dlg._spins] == [1, 1, 1, 5]
+
+        # «Проверить цены» шлёт уникальные item_id pending в порядке появления (i1 — один раз).
+        dlg._btn_refresh.click()
+        assert refreshes == [["i1", "i2", "p2"]]
+        assert dlg._price_busy is True and dlg._price_wait == {"i1", "i2", "p2"}
+
+        quote = PriceQuote(
+            item_id="i1", available=True, arcane=True, max_rank=5,
+            rank0_unit=7.5, max_unit=90.0, unit_price=7.5, platinum=8, per_trade=1,
+        )
+        dlg._on_price_updated("i1", quote)
+        # одна строка item_id = один ответ: r5=90, r0=7.5→8 (half-up), r2=22.5→23.
+        assert [s.value() for _it, s, _l in dlg._spins] == [90, 8, 1, 5]
+        assert dlg._price_ok == 1 and dlg._price_busy is True
+        assert "133" in dlg._total.text()  # 90×1 + 8×4 + 1×1 + 5×2
+        assert [sub.text() for _it, _spin, sub in dlg._qty_spins] == [
+            "×1 шт. · макс. · 5 ур.",
+            "×4 шт. · 0 ур.\n7,5 → 8 при продаже",  # рыночный r0 с дробным unit — без «≈»
+            "×1 шт. · 1 ур. · ≈ 1 (оценка)",
+            "×2 шт.",
+        ]
+
+        dlg._on_price_updated("i2", quote)  # rank 1: rank0_unit × 3 = 22.5 → 23
+        assert [s.value() for _it, s, _l in dlg._spins] == [90, 8, 23, 5]
+        assert dlg._price_ok == 2 and dlg._price_busy is True
+        assert "155" in dlg._total.text()
+        assert [sub.text() for _it, _spin, sub in dlg._qty_spins] == [
+            "×1 шт. · макс. · 5 ур.",
+            "×4 шт. · 0 ур.\n7,5 → 8 при продаже",
+            "×1 шт. · 1 ур. · ≈ 22,5 (оценка)\n22,5 → 23 при продаже",
+            "×2 шт.",
+        ]
+
+        dlg._on_price_updated("p2", SimpleNamespace(unit_price=6.0, platinum=6, per_trade=1))
+        assert [s.value() for _it, s, _l in dlg._spins] == [90, 8, 23, 6]
+        assert dlg._price_ok == 3 and dlg._price_busy is False
+        assert "157" in dlg._total.text()  # 90 + 32 + 23 + 12
+        assert dlg._btn_refresh.text() == "Проверить цены"
+
+        dlg._btn_sell.click()
+        assert calls == [[
+            {"item_id": "i1", "name": "Мистический Удар", "platinum": 90, "quantity": 1,
+             "visible": True, "key": "i1:5", "rank": 5, "per_trade": 1},
+            {"item_id": "i1", "name": "Мистический Удар", "platinum": 8, "quantity": 4,
+             "visible": True, "key": "i1:0", "rank": 0, "per_trade": 1},
+            {"item_id": "i2", "name": "Мистическая Точность", "platinum": 23, "quantity": 1,
+             "visible": True, "key": "i2:1", "rank": 1, "per_trade": 1},
+            {"item_id": "p2", "name": "Бёрстон Прайм: Приёмник", "platinum": 6, "quantity": 2,
+             "visible": True},
+        ]]
+    finally:
+        dlg.close()
+
+
 # --------------------------------------------------------------------------- 0.4.4: «Мои ордера» rows
 def test_market_orders_tab_rows_and_actions(new_window):
     from PySide6.QtWidgets import QLabel, QPushButton
@@ -1496,6 +1824,59 @@ def _set_up_market_orders(w, orders, items):
     page = w._market_page
     page.refresh_account_ui()
     return page
+
+
+def test_market_orders_edit_opens_matching_arcane_order(new_window):
+    """0.8.3: «Изменить» в каждой строке аркан-предмета открывает SellDialog своего ордера (r0/r5)."""
+    from PySide6.QtWidgets import QPushButton
+
+    w = new_window
+    items = {"i1": {"ru_name": "Мистический Удар", "category": "other"}}
+    orders = [
+        {"id": "o5", "itemId": "i1", "type": "sell", "platinum": 90,
+         "quantity": 1, "visible": True, "rank": 5},
+        {"id": "o0", "itemId": "i1", "type": "sell", "platinum": 8,
+         "quantity": 4, "visible": True, "rank": 0},
+    ]
+    page = _set_up_market_orders(w, orders, items)
+    ctrl = w._controller
+    updates = []
+    ctrl.market_update_order = lambda oid, **kw: updates.append((oid, kw))
+    assert [r.property("orderId") for r in page._order_rows] == ["o5", "o0"]
+
+    # Строка r5 → диалог именно o5 (цена/кол-во/ранг из него), PATCH на o5.
+    row5 = page._order_rows[0]
+    next(b for b in row5.findChildren(QPushButton) if b.text() == "Изменить").click()
+    dlg5 = page._sell_dialog
+    assert dlg5 is not None
+    try:
+        assert dlg5._order["id"] == "o5" and dlg5._rank == 5
+        assert dlg5._price_spin.value() == 90 and dlg5._qty_spin.value() == 1
+        assert "ранг 5" in dlg5._summary.text()
+        dlg5._price_spin.setValue(95)
+        dlg5._btn_primary.click()
+        assert updates[-1] == ("o5", {"platinum": 95, "quantity": 1, "visible": True})
+        dlg5._on_action("update", True, "")
+    finally:
+        dlg5.close()
+        page._sell_dialog = None
+
+    # Строка r0 (тот же item_id!) → диалог o0, а не снова первый видимый o5; PATCH на o0.
+    row0 = page._order_rows[1]
+    next(b for b in row0.findChildren(QPushButton) if b.text() == "Изменить").click()
+    dlg0 = page._sell_dialog
+    assert dlg0 is not None
+    try:
+        assert dlg0._order["id"] == "o0" and dlg0._rank == 0
+        assert dlg0._price_spin.value() == 8 and dlg0._qty_spin.value() == 4
+        assert "ранг 0" in dlg0._summary.text()
+        dlg0._price_spin.setValue(9)
+        dlg0._qty_spin.setValue(3)
+        dlg0._btn_primary.click()
+        assert updates[-1] == ("o0", {"platinum": 9, "quantity": 3, "visible": True})
+    finally:
+        dlg0.close()
+        page._sell_dialog = None
 
 
 def test_market_orders_search_ru_en_and_yo(new_window):

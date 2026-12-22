@@ -19,7 +19,7 @@
 | `assets/fixtures/` — **обезличенные** инвентарь, 3 кадра наград, `ocr_live_ref_cells.json` | `docs/research/` — отчёты разведки |
 | `README.md`, `LICENSE`, `CHANGELOG.md`, `CREDITS.md`, `THIRD_PARTY.md` | `docs/NEXT.md` — внутренний бэклог (в нём упоминаются ники) |
 | `docs/SAFETY.md`, `docs/architecture.md`, `docs/ACCEPTANCE.md`, `docs/PUBLISHING.md` | `live/` — живые кадры/логи прогонов |
-| `docs/screenshots/` — обезличенные кадры HUD и UI 0.8.2 (`hud_*`, `main_window.png`, `ui_*.png`) | `tests/_tmp/`, `build/`, `build_new/`, `dist/`, `installer/Output/`, `.venv/` |
+| `docs/screenshots/` — обезличенные кадры HUD и UI 0.8.3 (`hud_*`, `main_window.png`, `ui_*.png`) | `tests/_tmp/`, `build/`, `build_new/`, `dist/`, `installer/Output/`, `.venv/` |
 | `scripts/`, `installer/HavvFrame.iss`, `.github/workflows/ci.yml`, `build.ps1`, `HavvFrame.spec`, `requirements*.txt`, `pyproject.toml`, `run_havvframe.cmd` | `*.local.*`, `.env*`, ключи/сертификаты, `*.log`, `*.exe`, `*.zip` |
 
 Почему так:
@@ -28,7 +28,7 @@
   игроков, session-id/ники в `EE.log`, внутренние пути и ссылки на приватные артефакты.
 - **`docs/ACCEPTANCE.md`** — оставлен в публичном репо, но очищен: локальные пути (`<диск>:\...`,
   `live/...`, `tests/_tmp/...`) заменены текстом, ссылки на скриншоты ведут в `docs/screenshots/`.
-  Это исторический отчёт о приёмке (v0.1.0 → v0.8.2); актуальные изменения — в `CHANGELOG.md`.
+  Это исторический отчёт о приёмке (v0.1.0 → v0.8.3); актуальные изменения — в `CHANGELOG.md`.
 - **`assets/fixtures/reward_*.png|jpg`** — обезличенные версии (нижняя полоса с никами, левый
   оверлей отряда и вкладки чата заблюрены); зона OCR y 540–622 не тронута, поэтому OCR-тесты
   остаются 4/4.
@@ -90,7 +90,7 @@ git branch -M main
 git add -A
 git status --short                 # просмотреть список файлов глазами
 # --- чек-лист PII ниже ---
-git commit -m "HavvFrame 0.8.2"
+git commit -m "HavvFrame 0.8.3"
 git remote add origin https://github.com/<USER>/HavvFrame.git
 git push -u origin main
 ```
@@ -140,24 +140,24 @@ Get-ChildItem -Recurse -File -Include *.md,*.py,*.ps1,*.iss,*.yml,*.json,*.txt |
 
 ## 6. Тег и GitHub Release
 
-Версия в `CHANGELOG.md` — `[0.8.2] — 2026-12-22`; `src/havvframe/__init__.py` и `pyproject.toml`
-должны быть `0.8.2` (это делает `scripts/release.ps1 -Version 0.8.2`).
+Версия в `CHANGELOG.md` — `[0.8.3] — 2026-12-22`; `src/havvframe/__init__.py` и `pyproject.toml`
+должны быть `0.8.3` (это делает `scripts/release.ps1 -Version 0.8.3`).
 
 ```powershell
 git add -A
-git commit -m "Release 0.8.2"
-git tag -a v0.8.2 -m "HavvFrame 0.8.2"
+git commit -m "Release 0.8.3"
+git tag -a v0.8.3 -m "HavvFrame 0.8.3"
 git push origin main
-git push origin v0.8.2
+git push origin v0.8.3
 ```
 
-На GitHub: **Releases → Draft a new release** → tag `v0.8.2`, title `HavvFrame 0.8.2`, описание —
-секция `[0.8.2]` из `CHANGELOG.md`. Прикрепить ассеты из `dist/`:
+На GitHub: **Releases → Draft a new release** → tag `v0.8.3`, title `HavvFrame 0.8.3`, описание —
+секция `[0.8.3]` из `CHANGELOG.md`. Прикрепить ассеты из `dist/`:
 
 | Ассет | Что это |
 |---|---|
-| `HavvFrame-0.8.2-portable.zip` | портативная сборка: `HavvFrame.exe` + `_internal/` + публичные docs/скриншоты |
-| `HavvFrame-0.8.2-setup.exe` | установщик Inno Setup (per-user, ярлыки, деинсталляция) — если собран |
+| `HavvFrame-0.8.3-portable.zip` | портативная сборка: `HavvFrame.exe` + `_internal/` + публичные docs/скриншоты |
+| `HavvFrame-0.8.3-setup.exe` | установщик Inno Setup (per-user, ярлыки, деинсталляция) — если собран |
 | `SHA256SUMS.txt` | SHA-256 zip и setup (проверка: `Get-FileHash <файл> -Algorithm SHA256`) |
 
 GitHub сам добавит Source code (zip/tar.gz) — отдельный `-src.zip` не нужен. `dist/` в git не
@@ -183,7 +183,7 @@ winget install --id JRSoftware.InnoSetup --exact --silent
 zip → installer → SHA256):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.8.2
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.8.3
 ```
 
 Что делает `scripts/release.ps1`:
@@ -197,8 +197,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version
    пересобирается из публичных документов (`SAFETY.md`, `ACCEPTANCE.md`, `PUBLISHING.md`,
    `docs/screenshots/*`), а `docs/dev`, `research`, `live`, `tests` удаляются, даже если старый
    `build.ps1` их туда положил. Staging проверяется `check_release.py --scan-dir`.
-6. `dist\HavvFrame-0.8.2-portable.zip` (если не `-SkipZip`).
-7. `dist\HavvFrame-0.8.2-setup.exe` через ISCC (если найден и не `-SkipInstaller`; ищет
+6. `dist\HavvFrame-0.8.3-portable.zip` (если не `-SkipZip`).
+7. `dist\HavvFrame-0.8.3-setup.exe` через ISCC (если найден и не `-SkipInstaller`; ищет
    `ISCC.exe` в `%LOCALAPPDATA%\Programs\Inno Setup 6`, `Program Files`, `PATH` или `$env:ISCC_PATH`).
 8. `dist\SHA256SUMS.txt` и итоговая сводка.
 
@@ -207,7 +207,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -ChecksOnly                              # только аудит PII/фикстур
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -SkipTests -SkipBuild -SkipInstaller    # пересобрать staging+zip из готового dist
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.8.2 -SkipBuild -SkipInstaller # пересобрать zip/setup из уже собранного exe
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.8.3 -SkipBuild -SkipInstaller # пересобрать zip/setup из уже собранного exe
 ```
 
 Замечания:
@@ -254,7 +254,7 @@ pytest 9.2.0, winrt-* 4.2.1/4!10.0.28000.3231 и т.д.).
 - Ручная сборка (если нужно без `release.ps1`): сначала подготовить staging (см. шаг 5 выше), затем
   ```powershell
   & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" `
-    /DMyAppVersion=0.8.2 /DMyAppVersionNumeric=0.8.2.0 `
+    /DMyAppVersion=0.8.3 /DMyAppVersionNumeric=0.8.3.0 `
     /DStageDir="$PWD\build\release_stage\HavvFrame" installer\HavvFrame.iss
   ```
   `-DStageDir` должен быть абсолютным путём; по умолчанию `.iss` берёт `..\dist\HavvFrame`.
@@ -266,7 +266,7 @@ per-user способом (ярлыки + запись в «Приложения
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1                                  # последний dist\HavvFrame-*-portable.zip
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -ZipPath dist\HavvFrame-0.8.2-portable.zip -NoLaunch
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -ZipPath dist\HavvFrame-0.8.3-portable.zip -NoLaunch
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -Uninstall                       # снять установку (данные в %LOCALAPPDATA%\HavvFrame остаются)
 ```
 
@@ -286,16 +286,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -Uninsta
 - Тесты, которым нужен приватный `research/vision/live/ee-live.log`, на CI пропускаются
   (`pytest.skip`), это ожидаемо.
 - CI не собирает exe/установщик. Сборка — локально `scripts/release.ps1`.
-- Локальный полный прогон на момент подготовки релиза: **754 passed, 1 skipped** (collected 755;
+- Локальный полный прогон на момент подготовки релиза: **795 passed, 1 skipped** (collected 796;
   skipped — opt-in live Market); `tests/core`, `tests/vision`, `tests/market`, `tests/app` — все
-  зелёные; HUD vision — 174 passed.
+  зелёные; HUD vision — 174 passed; +41 новый тест 0.8.3 (24 — `tests/market/test_arcane_client.py`,
+  9 — `tests/app/test_arcane_ui.py`, остальные — Batch/Sell/account/app/AI-ledger).
 
 ## 10. Что осталось сделать вручную (владельцу)
 
 1. Проверить `README.md` (ссылки на `docs/screenshots/*` и публичные docs).
-2. Прогнать `scripts\release.ps1 -Version 0.8.2` на финальном коде (после всех правок), проверить
-   `dist\HavvFrame-0.8.2-portable.zip`, `dist\HavvFrame-0.8.2-setup.exe`, `dist\SHA256SUMS.txt`.
-3. `git init` → `git add -A` → чек-лист PII → commit → push; тег `v0.8.2`; GitHub Release с
+2. Прогнать `scripts\release.ps1 -Version 0.8.3` на финальном коде (после всех правок), проверить
+   `dist\HavvFrame-0.8.3-portable.zip`, `dist\HavvFrame-0.8.3-setup.exe`, `dist\SHA256SUMS.txt`.
+3. `git init` → `git add -A` → чек-лист PII → commit → push; тег `v0.8.3`; GitHub Release с
    ассетами.
 4. По желанию: проверить установщик на чистом ПК/друге (SmartScreen, ярлыки, деинсталляция),
    прогнать `pytest` из свежего клона.

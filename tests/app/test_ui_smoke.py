@@ -298,12 +298,15 @@ def test_about_button_opens_about_dialog(window, qapp):
     assert f"версия {__version__}" in dlg.version_text
     # 0.8.0 (B7/S12): канон «Что нового» — текущий выпуск, один список с About-страницей.
     assert f"v{__version__}" in dlg.changelog_text
-    # 0.8.2: заголовок версии динамический — привязан к __version__, не к «v0.8.0».
+    # 0.8.3: заголовок версии динамический — привязан к __version__, не к «v0.8.0».
     assert f"ЧТО НОВОГО В v{__version__}" in dlg.changelog_text
-    assert "v0.8.2" in dlg.changelog_text
-    assert "Настройки: табы и шапка остаются на месте" in dlg.changelog_text
-    assert "Реликвии: при сортировке по золоту/серебру/бронзе" in dlg.changelog_text
-    assert "Мои ордера: поиск по русскому и английскому названию" in dlg.changelog_text
+    assert "v0.8.3" in dlg.changelog_text
+    assert "Мистификаторы: цены по рангу" in dlg.changelog_text
+    assert "Максимальные и немаксимальные мистификаторы" in dlg.changelog_text
+    assert "Продажа мистиков: в ордер уходят ранг" in dlg.changelog_text
+    assert "Настройки: табы и шапка остаются на месте" not in dlg.changelog_text
+    assert "Реликвии: при сортировке по золоту/серебру/бронзе" not in dlg.changelog_text
+    assert "Мои ордера: поиск по русскому и английскому названию" not in dlg.changelog_text
     assert "Приветствие: без системной рамки" not in dlg.changelog_text
     assert "Вместо «Демо HUD» — проверка AlecaFrame" not in dlg.changelog_text
     assert "HUD и демо перерисованы в новом стиле" not in dlg.changelog_text

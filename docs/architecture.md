@@ -122,7 +122,11 @@ reward_user_0324.png`) → те же marks/цены → HUD на 15 с; `_last_l
 
 **Модели** (`core/models.py`): `PriceQuote`, `ItemMarks`, `RewardCard` (index 0..3, raw_text,
 item_id, slug, ru_name, status `ok|ambiguous|unknown`, score, margin, quote, marks,
-is_local_player, candidates), `InventorySnapshot`.
+is_local_player, candidates), `InventorySnapshot`. 0.8.3: `ARCANE_NEED = (1, 3, 6, 10, 15,
+21)` / `arcane_need(r)`; `PriceQuote` + `arcane, max_rank, rank0_unit, max_unit,
+arcane_slices`, `arcane_unit(rank)` (maxed → `max_unit`; r0 → `rank0_unit`; r=1..max−1 →
+`rank0_unit × need[r]`; fallback max→`rank0×need[max]`, r0→`max×need[r]/need[max]`) и
+`arcane_estimated(rank)`.
 
 **Пути** (`core/paths.py`): `app_data_dir()` → `%LOCALAPPDATA%\HavvFrame` (override
 `HAVVFRAME_DATA_DIR`), `database_path()`, `assets_dir()` (работает в PyInstaller `_MEIPASS`),
@@ -226,6 +230,20 @@ M» (MF3: база «ордеров на продажу: N · видимых: �
 разбор в tooltip; 1000×660 / 1130×780 без обрезки); без аккаунта — «МОДУЛЬ АККАУНТА
 НЕДОСТУПЕН».
 
+**Мистификаторы (0.8.3)** (`market/client.py`, `ui/data.py`): `get_quote(item, force=False,
+*, ranks=None)`; для аркан (`game_ref` содержит `CosmeticEnhancers`, `category != 'mod'`)
+запрашивает срезы `GET /v2/orders/item/{slug}/top?rank=0` и/или `?rank=max_rank`
+(`max_rank` из каталога, `None`→5; 5 — 157 обычных, 3 — 26 Exodia/Pax/Residual/Virtuos);
+`400` на срезе — не ошибка (пустой срез); unit = `platinum / perTrade` (дробные 7,5/22,5/
+112,5); `raw_json["arcane"]` = `{max_rank, slices, sell0, sell_max, errors}`; `arcane_slices`
+— полнота срезов (старые кэши 0.8.2 перезапрашиваются); prefetch с `ranks` (49×r0 + 7×max =
+56 запросов на живой БД, ~19 с); не-арканы — прежний один `/top`. `ui/data.py::arcane_cells`
+разворачивает агрегат в ячейки (предмет, ранг): `key="id:rank"`, `count` = копии ранга,
+`is_maxed`, `total_count`, `all_ranks`. `account.create_sell_order(per_trade=…)` шлёт
+`perTrade` при явном значении (вкл. 1) и валидирует делимость; `app.market_batch_sell`
+пропускает `key`, `rank`, `per_trade` (payload: `itemId, type, platinum, quantity, visible,
+rank, perTrade: 1`; `key` — только для UI).
+
 **Single-instance** (`single_instance.py`): канал `HavvFrame-<sha1(username)[:10]>` (override
 `HAVVFRAME_INSTANCE_NAME`); `acquire()`, `bind_window(window)` (запрос `show` до привязки
 запоминается), `close()`, сигнал `show_requested`.
@@ -255,6 +273,15 @@ Warframe / `steamapps\common` / путь к `Warframe.x64.exe`; `WarframeAlready
   профиль-поповер (`ProfilePopup`), Ctrl+Shift+A → `open_admin_panel()`.
 - `ui/pages_inventory.py` — «Инвентарь»: вкладки Прайм хлам / Моды / Мистификаторы / Предметы,
   поиск, сортировка по количеству/цене/названию; цены из `MarketClient.cached_quote()` + prefetch.
+  С 0.8.3 вкладка «Мистификаторы» — ячейки (предмет, ранг): бейджи «МАКС. · N УР.» / «N УР.» /
+  «0 УР.», ×N = копии ячейки; оценки с «≈»; сортировки «По количеству» (ячейки предмета
+  рядом, maxed первой), «По цене» (сначала maxed-группа, затем немакс), «По уровню прокачки»,
+  «По названию»; выбор по ключам (обе ячейки), рейл «2 ПОЗИЦИИ · 5 ШТ.» и «≈ ВСЕГО» по
+  half-up цене (7,5→8; `_sell_unit`); компактный список при viewport <560, 1130×821 large —
+  3 колонки. `batch_sell_dialog.py` — kicker «Мистификаторы», строки по `key`, qty = копии
+  ячейки, «уже на продаже» по `(item_id, rank)`, оценки «≈ 30 (оценка)», half-up «7,5 → 8 при
+  продаже», F1 (без цены — disabled/не в payload); `sell_dialog.py` — `order=` для нужного
+  ранга, «(оценка)» в note/subtitle/summary/подписи, PATCH без `rank`/`perTrade`.
 - `ui/pages_relics.py` — «Реликвии»: по умолчанию **«Мои реликвии»** и вид **«Средний»** (0.8.1;
   «Все реликвии» рядом, выбор живёт в сессии); эры (Акси/Нео/Мезо/Лит/Реквием/Вангард),
   сортировки По умолчанию/Золото/Серебро/Бронза/Среднее (цены наград из кэша Market); пустые
@@ -302,9 +329,9 @@ Warframe / `steamapps\common` / путь к `Warframe.x64.exe`; `WarframeAlready
 фикстурах); `tests/vision` — EE.log, DBWIN, state machine, OCR/матчинг, раскладки 1080p/4K/16:10/
 21:9/UI scale/1–4 карточки, capture, HUD; `tests/market` — Market-клиент (мок HTTP) + opt-in live;
 `tests/app` — конфиг, single-instance, selfcheck, UI smoke, лаунчер, layout propagation.
-Итог v0.8.2 (локально, с research-фикстурами и Tesseract): **754 passed, 1 skipped**
-(collected 755); HUD vision — **174 passed**; чистый клон без `research/` и `assets/tesseract`
-— см. `docs/ACCEPTANCE.md` §63 (live-тесты и Tesseract-тесты пропускаются; перепроверено перед
+Итог v0.8.3 (локально, с research-фикстурами и Tesseract): **795 passed, 1 skipped**
+(collected 796); HUD vision — **174 passed**; чистый клон без `research/` и `assets/tesseract`
+— см. `docs/ACCEPTANCE.md` §64 (live-тесты и Tesseract-тесты пропускаются; перепроверено перед
 релизом).
 CI: `.github/workflows/ci.yml`
 (core+market — обязательные; vision+app — advisory: ru-RU OCR не гарантирован на windows-latest).

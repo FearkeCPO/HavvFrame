@@ -22,6 +22,27 @@ qty < count — «останется K шт.»; в ``market_batch_sell()`` ух�
 ``quantity`` (он же передаётся в ``account.create_sell_order``).  Тексты,
 зафиксированные тестами («Продать», «Закрыть», «Проверить цены», «Проверяю цены…»,
 подписи плиток в нижнем регистре), не меняются — визуально CAPS делает ``_caps_display``.
+
+0.8.3 (мистификаторы): строки идентифицируются по ``key`` (``"id:rank"``), а не по
+``item_id`` — две ячейки одного предмета (максed r5 и r0) могут продаваться вместе.
+``_fetch_listed`` для аркан учитывает только ордера того же ранга; ``count``/qty —
+копии ячейки; в подписи строки добавляется ``rank_label``; «Проверить цены» ставит
+цену ранга (``quote.arcane_unit(rank)`` → half-up); в payload аркан-строк уходят
+``key``/``rank``/``per_trade=1`` (не-аркан payload — прежний словарь из 5 полей).
+Новый необязательный ``kicker=`` (``"Мистификаторы"`` / ``"Прайм хлам"``).
+
+0.8.3, раунд 5 (UX/верификация):
+  * оценки: для аркан-ячеек с ``is_estimated`` (r1..max−1 / fallback; из inventory)
+    в подписи — «≈ 30 (оценка)», а для дробного ``unit`` (7,5 / 22,5 / 112,5) —
+    «7,5 → 8 при продаже» (спин/сумма/итог — half-up, как и раньше); рыночные
+    r0/maxed (``is_estimated=False``) — без «≈».  ``unit``/``is_estimated`` приходят
+    в item из ``InventoryPage._on_sell_selected``; без них оценкой считается r1..max−1,
+    ``unit`` = price (int).
+  * F1: строка с неизвестной ценой (``price is None``) — спин цены disabled/0 («—»),
+    qty disabled, подпись «цена не загружена», сумма «—»; в плитках/итоге и payload
+    она не участвует; primary disabled, пока нет ни одной строки с ценой; подсказка
+    «Цены ещё не загружены — нажми «Проверить цены».» (или «Без цены: N шт. — не войдут
+    в ордера…»).  После ``_on_price_updated`` строка становится доступной.
 """
 from __future__ import annotations
 
@@ -76,6 +97,73 @@ def _quote_unit(quote: Any) -> Optional[float]:
         return None
 
 
+def _quote_unit_for(quote: Any, rank: Optional[int] = None) -> Optional[float]:
+    """0.8.3: цена за 1 шт. для ранга (арканы) или прежний unit (не-арканы).
+
+    ``quote.arcane_unit(rank)`` — из ``PriceQuote`` (0.8.3); для старых/не-аркан
+    котировок — прежний путь ``unit_price`` / ``platinum / per_trade``.
+
+    0.8.3 r6 (edge): для rank-строки НЕ-арканная котировка — это не цена ранга.
+    Старый кэш 0.8.2 + сбой force-refresh даёт ``available=True, arcane=False,
+    stale=True, unit_price=7.0, error="HTTP 500"`` — старое unit подставлять нельзя
+    (иначе спин 7 и «цены обновлены: 1»): возвращаем None → строка остаётся
+    unknown/disabled, а refresh — «не удалось получить цену».
+    """
+    if quote is None:
+        return None
+    if rank is not None:
+        if not bool(getattr(quote, "arcane", False)):
+            return None
+        fn = getattr(quote, "arcane_unit", None)
+        if callable(fn):
+            try:
+                return fn(int(rank))
+            except Exception:  # noqa: BLE001
+                return None
+        return None
+    return _quote_unit(quote)
+
+
+def _price_for_row(unit: Optional[float], rank: Optional[int] = None) -> Optional[int]:
+    """0.8.3: целая цена для спина: арканы — half-up (7,5→8; 22,5→23), прочие — как раньше."""
+    if unit is None:
+        return None
+    try:
+        value = float(unit)
+    except (TypeError, ValueError):
+        return None
+    if value != value or value <= 0:  # NaN / <= 0
+        return None
+    if rank is not None:
+        return max(1, int(value + 0.5))
+    return max(1, int(round(value)))
+
+
+def _fmt_unit(value: Optional[float]) -> str:
+    """0.8.3 r5: цена за шт. для подписи: 7.5 → «7,5», 30.0 → «30», 112.5 → «112,5»."""
+    if value is None:
+        return "—"
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    if v != v:
+        return "—"
+    if abs(v - round(v)) < 1e-9:
+        return str(int(round(v)))
+    return f"{v:.1f}".replace(".", ",")
+
+
+def _is_fractional(value: Optional[float]) -> bool:
+    if value is None:
+        return False
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return False
+    return v == v and abs(v - round(v)) > 1e-9
+
+
 class _FlowArrow(QWidget):
     """0.8.0 (W6): тонкая 1 px line-стрелка между стат-плитками (вместо юникод-«→»)."""
 
@@ -109,11 +197,15 @@ class BatchSellDialog(QDialog):
         items: list[dict[str, Any]],
         *,
         parent: Optional[Any] = None,
+        kicker: Optional[str] = None,
     ) -> None:
         super().__init__(parent)
         self._controller = controller
         self._items: list[dict[str, Any]] = []
+        has_rank = False
         for it in items or []:
+            if not isinstance(it, dict):
+                continue
             iid = str(it.get("item_id") or "")
             if not iid:
                 continue
@@ -126,15 +218,73 @@ class BatchSellDialog(QDialog):
                 price = int(raw_price) if raw_price is not None else None
             except (TypeError, ValueError):
                 price = None
+            # --- 0.8.3: аркан-ячейка (key/rank/per_trade/is_maxed/rank_label)
+            raw_rank = it.get("rank")
+            try:
+                rank: Optional[int] = int(raw_rank) if raw_rank is not None else None
+            except (TypeError, ValueError):
+                rank = None
+            raw_pt = it.get("per_trade")
+            try:
+                per_trade: Optional[int] = int(raw_pt) if raw_pt is not None else None
+            except (TypeError, ValueError):
+                per_trade = None
+            key = str(it.get("key") or iid)
+            is_maxed = bool(it.get("is_maxed"))
+            rank_label = str(it.get("rank_label") or "")
+            if rank is not None:
+                has_rank = True
+                if not rank_label:
+                    rank_label = f"{rank} ур."
+            # --- 0.8.3 r5: оценка/дробная цена.
+            # ``unit`` — точная цена за 1 шт. до округления (7.5 / 112.5); ``is_estimated`` —
+            # True для r1..max−1 и fallback-оценок (из inventory: quote.arcane_estimated(rank)).
+            raw_unit = it.get("unit", it.get("unit_price"))
+            unit: Optional[float] = None
+            if raw_unit is not None:
+                try:
+                    unit = float(raw_unit)
+                except (TypeError, ValueError):
+                    unit = None
+            if unit is not None and (unit != unit or unit <= 0):
+                unit = None
+            if unit is None and price is not None and price > 0:
+                unit = float(price)
+            if price is None and unit is not None:
+                # unit есть, а округлённой цены нет — посчитаем half-up
+                price = _price_for_row(unit, rank)
+            raw_est = it.get("is_estimated", it.get("estimated"))
+            if raw_est is None:
+                # без явного флага: формула владельца для r1..max−1 — всегда оценка;
+                # r0/max — рыночные (fallback-оценку помечает inventory через is_estimated).
+                estimated = bool(rank is not None and not is_maxed and 0 < int(rank))
+            else:
+                estimated = bool(raw_est)
             self._items.append(
                 {
                     "item_id": iid,
+                    "key": key,
                     "name": str(it.get("name") or iid),
                     "count": cnt,
                     "price": price,
                     "icon": str(it.get("icon") or ""),
+                    "rank": rank,
+                    "per_trade": per_trade,
+                    "is_maxed": is_maxed,
+                    "rank_label": rank_label,
+                    "unit": unit,
+                    "is_estimated": estimated,
                 }
             )
+        #: 0.8.3: подпись категории над заголовком; для аркан-ячеек — «Мистификаторы»
+        self._kicker = str(kicker or ("Мистификаторы" if has_rank else "Прайм хлам"))
+        #: 0.8.3 r5 (F1): ключи строк с известной ценой.  Строки без цены (None) —
+        #: спин disabled/0, в payload не входят, пока цена не придёт/не будет введена.
+        self._price_known: set[str] = {
+            str(it["key"])
+            for it in self._items
+            if it.get("price") is not None and int(it["price"]) > 0
+        }
         self._listed: set[str] = self._fetch_listed()
         self._existing_orders: int = self._fetch_existing_count()
         #: (item, price spin, "= сумма") — ценовые поля; структура закреплена тестами.
@@ -178,18 +328,37 @@ class BatchSellDialog(QDialog):
 
     # ------------------------------------------------------------------ data
     def _fetch_listed(self) -> set[str]:
-        """Items that already have a sell order (they are skipped, not duplicated)."""
+        """0.8.3: ключи ячеек, на которые уже есть ордер (пропускаются, не дублируются).
+
+        Для аркан (rank задан) учитывается только ордер ТОГО ЖЕ ранга; для остальных
+        предметов — как раньше (любой ордер по item_id).  Возвращаются ``key``.
+        """
         fn = getattr(self._controller, "my_sell_orders_for", None)
         out: set[str] = set()
         if not callable(fn):
             return out
         for it in self._items:
+            key = str(it.get("key") or it["item_id"])
+            rank = it.get("rank")
             try:
                 orders = fn(it["item_id"])
             except Exception:  # noqa: BLE001
                 orders = []
-            if orders:
-                out.add(it["item_id"])
+            orders = list(orders or [])
+            if not orders:
+                continue
+            if rank is None:
+                out.add(key)
+                continue
+            for order in orders:
+                if not isinstance(order, dict) or order.get("rank") is None:
+                    continue
+                try:
+                    if int(order.get("rank")) == int(rank):
+                        out.add(key)
+                        break
+                except (TypeError, ValueError):
+                    continue
         return out
 
     def _fetch_existing_count(self) -> int:
@@ -209,7 +378,7 @@ class BatchSellDialog(QDialog):
         return 0
 
     def _pending(self) -> list[dict[str, Any]]:
-        return [it for it in self._items if it["item_id"] not in self._listed]
+        return [it for it in self._items if it["key"] not in self._listed]
 
     # ------------------------------------------------------------------ build
     def _build(self) -> None:
@@ -217,7 +386,7 @@ class BatchSellDialog(QDialog):
         root.setContentsMargins(24, 20, 24, 20)
         root.setSpacing(10)
 
-        root.addWidget(_kicker("Прайм хлам"))
+        root.addWidget(_kicker(self._kicker))
         title = QLabel(theme.caps("Продать выбранное"))
         title.setObjectName("dialogTitle")
         root.addWidget(title)
@@ -348,9 +517,16 @@ class BatchSellDialog(QDialog):
     _UNIT_W = 24
 
     def _fit_height(self) -> None:
-        """0.8.0 (W10): высота по числу позиций — без ~190 px пустоты при 2–3 строках."""
+        """0.8.0 (W10): высота по числу позиций — без ~190 px пустоты при 2–3 строках.
+
+        0.8.3 r5: строки с дробным unit (вторая строка «7,5 → 8 при продаже») выше на ~16 px.
+        """
         n = len(self._items)
-        self.resize(640, min(624, max(472, 404 + 46 * n)))
+        extra = 0
+        for it in self._items:
+            if it.get("rank") is not None and _is_fractional(it.get("unit")):
+                extra += 16
+        self.resize(640, min(660, max(472, 404 + 46 * n + extra)))
 
     def _col_caption(
         self,
@@ -459,8 +635,81 @@ class BatchSellDialog(QDialog):
             except Exception:  # noqa: BLE001
                 pass
 
+    def _estimate_bits(self, it: dict[str, Any]) -> tuple[list[str], str]:
+        """0.8.3 r5: «≈ 30 (оценка)» + «7,5 → 8 при продаже» для оценённых аркан-ячеек.
+
+        Возвращает ``(inline-биты, rounding-строка)``.  ``≈``/«оценка» — только когда
+        ``is_estimated`` (r1..max−1 или fallback-оценка); для рыночных r0/maxed —
+        не ставится.  Дробный unit (7,5 / 22,5 / 112,5) даёт пояснение про half-up
+        цену ордера (выносится на вторую строку подписи).  Не-арканы — пусто.
+        """
+        if it.get("rank") is None:
+            return [], ""
+        inline: list[str] = []
+        rounding = ""
+        unit = it.get("unit")
+        try:
+            u: Optional[float] = float(unit) if unit is not None else None
+        except (TypeError, ValueError):
+            u = None
+        if it.get("is_estimated"):
+            inline.append(f"≈ {_fmt_unit(u)} (оценка)" if u is not None else "≈ оценка")
+        if _is_fractional(u) and u is not None:
+            try:
+                price = int(it["price"]) if it.get("price") is not None else None
+            except (TypeError, ValueError):
+                price = None
+            if price is None:
+                price = _price_for_row(u, it.get("rank"))
+            if price is not None:
+                rounding = f"{_fmt_unit(u)} → {int(price)} при продаже"
+        return inline, rounding
+
+    def _row_sub_text(
+        self, it: dict[str, Any], qty: Optional[int] = None, *, listed: bool = False
+    ) -> str:
+        """0.8.3: подпись строки.
+
+        ``×N шт.`` [``· <ранг>`` для аркан] [``· ≈ N (оценка)`` | ``· цена не загружена``]
+        [``· уже выставлен — пропустить``] [``· останется K шт.``].  Для дробного unit
+        (7,5 / 22,5 / 112,5) вторая строка — «7,5 → 8 при продаже» (+ хвост).
+        Для не-аркан — ровно прежний текст.
+        """
+        cnt = int(it["count"])
+        head_bits = [f"×{cnt} шт."]
+        rank = it.get("rank")
+        if rank is not None:
+            label = str(it.get("rank_label") or f"{int(rank)} ур.")
+            if label:
+                head_bits.append(label)
+        tail_bits: list[str] = []
+        rounding = ""
+        key = str(it.get("key") or it["item_id"])
+        if key not in self._price_known:
+            head_bits.append("цена не загружена")
+        else:
+            inline, rounding = self._estimate_bits(it)
+            head_bits.extend(inline)
+        if listed:
+            tail_bits.append("уже выставлен — пропустить")
+        else:
+            try:
+                q = cnt if qty is None else int(qty)
+            except (TypeError, ValueError):
+                q = cnt
+            q = max(1, min(cnt, q))
+            if q < cnt:
+                tail_bits.append(f"останется {cnt - q} шт.")
+        line1 = " · ".join(head_bits)
+        if rounding:
+            # дробная цена → «7,5 → 8 при продаже» отдельной второй строкой
+            return line1 + "\n" + " · ".join([rounding] + tail_bits)
+        if tail_bits:
+            return line1 + " · " + " · ".join(tail_bits)
+        return line1
+
     def _make_row(self, it: dict[str, Any]) -> QFrame:
-        listed = it["item_id"] in self._listed
+        listed = it["key"] in self._listed
         row = QFrame()
         row.setObjectName("orderRow")
         row.setProperty("state", "hidden" if listed else "visible")
@@ -478,11 +727,11 @@ class BatchSellDialog(QDialog):
             name.setStyleSheet(f"color: {theme.TEXT_MUTED};")
         texts.addWidget(name)
         cnt = int(it["count"])
-        sub_bits = [f"×{cnt} {_plural(cnt, 'шт.', 'шт.', 'шт.')}"]
-        if listed:
-            sub_bits.append("уже выставлен — пропустить")
-        sub = QLabel(" · ".join(sub_bits))
+        sub = QLabel(self._row_sub_text(it, listed=listed))
         sub.setObjectName("rowHint")
+        # 0.8.3 r5: длинные подписи (≈/оценка/«7,5 → 8 при продаже») переносятся,
+        # а не распирают строку и не сжимают спины цены/количества.
+        sub.setWordWrap(True)
         texts.addWidget(sub)
         lay.addLayout(texts, 1)
 
@@ -492,12 +741,26 @@ class BatchSellDialog(QDialog):
             badge.setProperty("tone", "listed")
             lay.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
         else:
+            key = str(it.get("key") or it["item_id"])
+            known = key in self._price_known
             price = QSpinBox()
             price.setObjectName("rowSpin")
-            price.setRange(1, 900000)
-            price.setValue(max(1, int(it["price"] if it["price"] is not None else 1)))
+            if known:
+                price.setRange(1, 900000)
+                price.setValue(max(1, int(it["price"] if it["price"] is not None else 1)))
+            else:
+                # 0.8.3 r5 (F1): цена неизвестна → спин disabled/0 («—»), не продаём за 1 пл.
+                price.setRange(0, 900000)
+                price.setValue(0)
+                price.setSpecialValueText("—")
+                price.setEnabled(False)
             price.setFixedWidth(self._PRICE_W)
-            price.setToolTip("Цена за одну штуку (наша реалистичная цена по умолчанию)")
+            if not known:
+                price.setToolTip("Цена не загружена — нажми «Проверить цены»")
+            elif it.get("rank") is not None:
+                price.setToolTip("Цена за одну штуку (оценка по рангу; можно поправить)")
+            else:
+                price.setToolTip("Цена за одну штуку (наша реалистичная цена по умолчанию)")
             lay.addWidget(price)
             lay.addWidget(self._plat_icon(14))
             # 0.8.0 (B2): сколько штук выставить — 1..count, по умолчанию все копии
@@ -507,6 +770,8 @@ class BatchSellDialog(QDialog):
             qty.setValue(cnt)
             qty.setFixedWidth(self._QTY_W)
             qty.setToolTip(f"Сколько штук выставить (в наличии {cnt})")
+            if not known:
+                qty.setEnabled(False)  # строка без цены не продаётся, пока цена не придёт
             lay.addWidget(qty)
             unit = QLabel("шт.")
             unit.setObjectName("rowHint")
@@ -526,23 +791,28 @@ class BatchSellDialog(QDialog):
         return row
 
     # ------------------------------------------------------------------ summary
-    def _qty_by_id(self) -> dict[str, int]:
-        """0.8.0 (B2): выбранное количество по item_id (1..count); без поля — все копии."""
+    def _qty_by_key(self) -> dict[str, int]:
+        """0.8.3: выбранное количество по key ячейки (1..count); без поля — все копии."""
         out: dict[str, int] = {}
         for it, spin, _sub in self._qty_spins:
             try:
                 q = int(spin.value())
             except Exception:  # noqa: BLE001
                 q = int(it["count"])
-            out[it["item_id"]] = max(1, min(int(it["count"]), q))
+            out[str(it.get("key") or it["item_id"])] = max(1, min(int(it["count"]), q))
         return out
 
     def _refresh_summary(self, *_args: Any) -> None:
         pending = self._pending()
-        qty_by_id = self._qty_by_id()
+        qty_by_key = self._qty_by_key()
+        known = self._price_known
+        # 0.8.3 r5 (F1): строки без цены (price None) не попадают в ордера — не считаем
+        # их ни в плитках, ни в payload; после refresh/ручной цены они станут доступны.
+        sellers = [it for it in pending if str(it.get("key") or it["item_id"]) in known]
+        unknown = [it for it in pending if str(it.get("key") or it["item_id"]) not in known]
         # «N шт. к продаже» = сколько ШТУК попадёт в новые ордера (выбранное кол-во)
-        copies = sum(qty_by_id.get(it["item_id"], int(it["count"])) for it in pending)
-        x_new = len(pending)
+        copies = sum(qty_by_key.get(it["key"], int(it["count"])) for it in sellers)
+        x_new = len(sellers)
         z_total = self._existing_orders + x_new
 
         # 0.4.8/0.8.0: tiles — «4 шт. к продаже → 2 новых ордера → 9 ордеров всего»
@@ -559,9 +829,20 @@ class BatchSellDialog(QDialog):
             f"{x_new} {_plural(x_new, 'новый', 'новых', 'новых')} + "
             f"{self._existing_orders} уже на продаже"
         )
+        sub_parts: list[str] = []
         if self._listed:
             n_skip = len(self._listed)
-            self._sub.setText(f"Уже на продаже — пропуск: {n_skip} шт.")
+            sub_parts.append(f"Уже на продаже — пропуск: {n_skip} шт.")
+        if unknown:
+            if not sellers:
+                sub_parts.append("Цены ещё не загружены — нажми «Проверить цены».")
+            else:
+                sub_parts.append(
+                    f"Без цены: {len(unknown)} шт. — не войдут в ордера. "
+                    "Нажми «Проверить цены»."
+                )
+        if sub_parts:
+            self._sub.setText(" · ".join(sub_parts))
             self._sub.setVisible(True)
         else:
             self._sub.setVisible(False)
@@ -570,12 +851,10 @@ class BatchSellDialog(QDialog):
         left = 0
         for it, _qspin, sub in self._qty_spins:
             cnt = int(it["count"])
-            q = qty_by_id.get(it["item_id"], cnt)
+            q = qty_by_key.get(it["key"], cnt)
             if q < cnt:
                 left += cnt - q
-                sub.setText(f"×{cnt} шт. · останется {cnt - q} шт.")
-            else:
-                sub.setText(f"×{cnt} шт.")
+            sub.setText(self._row_sub_text(it, q))
         if left > 0:
             self._qty_hint.setText(
                 f"Останется в инвентаре: {left} {_plural(left, 'шт.', 'шт.', 'шт.')} — "
@@ -587,8 +866,15 @@ class BatchSellDialog(QDialog):
 
         total = 0
         for it, spin, lbl in self._spins:
+            key = str(it.get("key") or it["item_id"])
+            if key not in known:
+                try:
+                    lbl.setText("—")
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
             try:
-                q = qty_by_id.get(it["item_id"], int(it["count"]))
+                q = qty_by_key.get(it["key"], int(it["count"]))
                 v = int(spin.value()) * q
             except Exception:  # noqa: BLE001
                 v = 0
@@ -603,17 +889,25 @@ class BatchSellDialog(QDialog):
         except Exception:  # noqa: BLE001
             pass
         if not self._busy and not self._done:
-            self._btn_sell.setEnabled(x_new > 0 and not self._price_busy)
-            self._btn_sell.setText("Продать" if x_new else "Выставлять нечего")
+            self._btn_sell.setEnabled(bool(sellers) and not self._price_busy)
+            if sellers or pending:
+                # есть строки без цены → кнопка disabled, причина в _sub («Цены ещё не загружены…»)
+                self._btn_sell.setText("Продать")
+            else:
+                self._btn_sell.setText("Выставлять нечего")
             if not self._price_busy:
-                self._btn_refresh.setEnabled(x_new > 0)
+                self._btn_refresh.setEnabled(bool(pending))
 
     # ------------------------------------------------------------------ price refresh (0.4.8)
     def _refresh_prices(self) -> None:
         """«Проверить цены» — refresh quotes only for the items being sold."""
         if self._busy or self._done or self._price_busy:
             return
-        ids = [it["item_id"] for it in self._pending()]
+        ids: list[str] = []
+        for it in self._pending():
+            iid = str(it["item_id"])
+            if iid not in ids:
+                ids.append(iid)
         if not ids:
             return
         fn = getattr(self._controller, "market_refresh_prices", None)
@@ -641,29 +935,82 @@ class BatchSellDialog(QDialog):
             self._show_error(str(exc) or type(exc).__name__)
 
     def _on_price_updated(self, item_id: str, quote: Any) -> None:
-        """``controller.item_price_updated`` → put the fresh price into that row's spin box."""
+        """``controller.item_price_updated`` → свежая цена ранга во все строки этого item_id.
+
+        0.8.3: у одного предмета может быть несколько ячеек (r5/r0) — обновляем КАЖДУЮ
+        строку с этим ``item_id`` по её рангу: ``quote.arcane_unit(rank)`` (half-up);
+        для не-аркан — прежний unit и прежнее округление.
+        """
         if not self._price_busy:
             return
         iid = str(item_id or "")
         if iid not in self._price_wait:
             return
         self._price_wait.discard(iid)
-        unit = _quote_unit(quote)
         updated = False
-        if unit is not None and unit > 0:
-            new_price = max(1, int(round(unit)))
-            for it, spin, _lbl in self._spins:
-                if it["item_id"] == iid:
+        for it, spin, _lbl in self._spins:
+            if str(it["item_id"]) != iid:
+                continue
+            rank = it.get("rank")
+            unit = _quote_unit_for(quote, rank)
+            new_price = _price_for_row(unit, rank)
+            if new_price is None:
+                continue
+            key = str(it.get("key") or it["item_id"])
+            was_known = key in self._price_known
+            # цена/оценка для подписи: «≈ 30 (оценка)», «7,5 → 8 при продаже»
+            it["price"] = int(new_price)
+            if unit is not None:
+                try:
+                    it["unit"] = float(unit)
+                except (TypeError, ValueError):
+                    pass
+            if rank is not None:
+                est_fn = getattr(quote, "arcane_estimated", None)
+                if callable(est_fn):
                     try:
-                        spin.setValue(new_price)
+                        it["is_estimated"] = bool(est_fn(int(rank)))
                     except Exception:  # noqa: BLE001
                         pass
-                    updated = True
-                    break
+            try:
+                spin.blockSignals(True)
+                if not was_known:
+                    # строка была без цены (F1): снимаем «—», включаем спин и qty
+                    spin.setSpecialValueText("")
+                    spin.setRange(1, 900000)
+                spin.setValue(int(new_price))
+                spin.setEnabled(True)
+                spin.blockSignals(False)
+            except Exception:  # noqa: BLE001
+                try:
+                    spin.blockSignals(False)
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
+            self._price_known.add(key)
+            if not was_known:
+                for qit, qspin, _qsub in self._qty_spins:
+                    if str(qit.get("key") or qit["item_id"]) == key:
+                        try:
+                            qspin.setEnabled(True)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        break
+                try:
+                    spin.setToolTip(
+                        "Цена за одну штуку (оценка по рангу; можно поправить)"
+                        if rank is not None
+                        else "Цена за одну штуку (наша реалистичная цена по умолчанию)"
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            updated = True
         if updated:
             self._price_ok += 1
         else:
             self._price_fail += 1
+        self._refresh_summary()
+        self._fit_height()  # оценка/дробная цена могли добавить вторую строку подписи
         if self._price_wait:
             return
         self._price_busy = False
@@ -690,20 +1037,34 @@ class BatchSellDialog(QDialog):
         if not callable(fn):
             self._show_error("Массовая продажа недоступна в этой сборке.")
             return
-        qty_by_id = self._qty_by_id()
+        qty_by_key = self._qty_by_key()
         items: list[dict[str, Any]] = []
         for it, spin, _lbl in self._spins:
-            items.append(
-                {
-                    "item_id": it["item_id"],
-                    "name": it["name"],
-                    "platinum": int(spin.value()),
-                    # 0.8.0 (B2): в ордер идёт выбранное количество, а не все копии;
-                    # market_batch_sell() передаёт quantity в account.create_sell_order()
-                    "quantity": int(qty_by_id.get(it["item_id"], int(it["count"]))),
-                    "visible": True,
-                }
-            )
+            key = str(it.get("key") or it["item_id"])
+            # 0.8.3 r5 (F1): строки без цены не отправляем (и не продаём за 1 пл.)
+            if key not in self._price_known:
+                continue
+            try:
+                platinum = int(spin.value())
+            except Exception:  # noqa: BLE001
+                platinum = 0
+            if platinum <= 0:
+                continue
+            entry: dict[str, Any] = {
+                "item_id": it["item_id"],
+                "name": it["name"],
+                "platinum": platinum,
+                # 0.8.0 (B2): в ордер идёт выбранное количество, а не все копии;
+                # market_batch_sell() передаёт quantity в account.create_sell_order()
+                "quantity": int(qty_by_key.get(it["key"], int(it["count"]))),
+                "visible": True,
+            }
+            # 0.8.3: аркан-ячейка → key/rank/per_trade=1; не-арканы — ровно прежний словарь
+            if it.get("rank") is not None:
+                entry["key"] = str(it.get("key") or it["item_id"])
+                entry["rank"] = int(it["rank"])
+                entry["per_trade"] = int(it.get("per_trade") or 1)
+            items.append(entry)
         if not items:
             return
         self._error.setVisible(False)
@@ -724,9 +1085,10 @@ class BatchSellDialog(QDialog):
             self._busy = False
             self._btn_cancel.setEnabled(True)
             for _it, spin, _lbl in self._spins:
-                spin.setEnabled(True)
+                # строки без цены остаются disabled (F1)
+                spin.setEnabled(str(_it.get("key") or _it["item_id"]) in self._price_known)
             for _it, qspin, _sub in self._qty_spins:
-                qspin.setEnabled(True)
+                qspin.setEnabled(str(_it.get("key") or _it["item_id"]) in self._price_known)
             self._show_error(str(exc) or type(exc).__name__)
 
     def _show_error(self, message: str) -> None:

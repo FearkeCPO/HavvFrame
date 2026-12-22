@@ -483,12 +483,14 @@ def _quote_from_row(item_id: str, row: Any) -> PriceQuote:
     available = min_price is not None
     fetched = int(fetched_at) if fetched_at is not None else None
     stale_flag = bool(stale)
-    if available:
-        # 0.3.15: re-derive the realistic price from the stored top sell list, so rows
-        # cached by an older version already show the new price (no refetch needed).
-        replayed = _quote_from_raw_sell(item_id, _raw_json)
-        if replayed is not None:
-            return replace(replayed, fetched_at=fetched, stale=stale_flag, error=error)
+    # 0.3.15: re-derive the realistic price from the stored top sell list, so rows
+    # cached by an older version already show the new price (no refetch needed).
+    # 0.8.3: also replay when unavailable — a persisted arcane negative cache
+    # (available=False, raw_json["arcane"]) must keep its arcane flags/slices so
+    # that ``_slices_ok`` treats it as fresh until the TTL expires.
+    replayed = _quote_from_raw_sell(item_id, _raw_json)
+    if replayed is not None:
+        return replace(replayed, fetched_at=fetched, stale=stale_flag, error=error)
     return PriceQuote(
         item_id=item_id,
         available=available,
@@ -519,6 +521,10 @@ def _quote_from_raw_sell(item_id: str, raw_json: Any) -> Optional[PriceQuote]:
         return None
     if not isinstance(raw, Mapping):
         return None
+    # 0.8.3: rank-aware arcane replay (raw_json["arcane"] written by _fetch_arcane).
+    arcane_raw = raw.get("arcane")
+    if isinstance(arcane_raw, Mapping):
+        return _quote_from_raw_arcane(item_id, arcane_raw)
     sell = raw.get("sell")
     if not isinstance(sell, Sequence) or isinstance(sell, (str, bytes)) or not sell:
         return None
@@ -546,6 +552,77 @@ def _quote_from_raw_sell(item_id: str, raw_json: Any) -> Optional[PriceQuote]:
         fetched_at=None,
         stale=False,
         error=None,
+    )
+
+
+def _quote_from_raw_arcane(item_id: str, arcane_raw: Mapping[str, Any]) -> PriceQuote:
+    """0.8.3: rebuild an arcane rank quote from ``raw_json["arcane"]``.
+
+    Units are re-derived from the stored slim order lists with the same
+    :func:`realistic_order_index` as a fresh fetch (not trusted from numbers).
+    Empty both slices -> a valid negative-cache arcane quote (available=False,
+    ``arcane=True`` and the fetched ``arcane_slices``).
+    """
+    mr_raw = arcane_raw.get("max_rank")
+    try:
+        mr = int(mr_raw) if mr_raw is not None else 5
+    except (TypeError, ValueError):
+        mr = 5
+    if mr < 0:
+        mr = 5
+    slices: list[int] = []
+    for value in arcane_raw.get("slices") or ():
+        try:
+            slices.append(int(value))
+        except (TypeError, ValueError):
+            continue
+    sl = tuple(sorted(set(slices)))
+
+    def _pick(orders: Any) -> tuple[Optional[float], Optional[Mapping[str, Any]]]:
+        parsed = [o for o in (orders or ()) if isinstance(o, Mapping)]
+        if not parsed:
+            return None, None
+        idx = realistic_order_index(parsed)
+        order = parsed[idx] if 0 <= idx < len(parsed) else parsed[0]
+        got = _order_unit(order)
+        if got is None:
+            return None, None
+        return got[0] / got[1], order
+
+    r0_unit, r0_order = _pick(arcane_raw.get("sell0"))
+    mx_unit, mx_order = _pick(arcane_raw.get("sell_max"))
+    base = r0_order or mx_order
+    if base is None:
+        return PriceQuote(
+            item_id=item_id,
+            available=False,
+            arcane=True,
+            max_rank=mr,
+            arcane_slices=sl,
+        )
+    got = _order_unit(base) or (0, 1)
+    platinum, per_trade = got
+    try:
+        qty = int(base["quantity"]) if base.get("quantity") is not None else None
+    except (TypeError, ValueError):
+        qty = None
+    status = base.get("status")
+    return PriceQuote(
+        item_id=item_id,
+        available=True,
+        platinum=platinum,
+        per_trade=per_trade,
+        unit_price=platinum / per_trade,
+        seller_status=str(status) if status is not None else None,
+        quantity=qty,
+        fetched_at=None,
+        stale=False,
+        error=None,
+        arcane=True,
+        max_rank=mr,
+        rank0_unit=r0_unit,
+        max_unit=mx_unit,
+        arcane_slices=sl,
     )
 
 
@@ -660,8 +737,10 @@ class MarketClient:
         self._mem: dict[tuple[str, str, int], _Entry] = {}
         self._flights: dict[tuple[str, str, int], _Flight] = {}
         self._failures: dict[tuple[str, str, int], tuple[float, str]] = {}
+        # 0.8.3: item_id -> (is_arcane, max_rank); filled lazily from the catalog.
+        self._meta_cache: dict[str, tuple[bool, int]] = {}
 
-        self._queue: "queue.Queue[Optional[tuple[tuple[str, str, int], str, str, bool]]]" = queue.Queue()
+        self._queue: "queue.Queue[Optional[tuple[tuple[str, str, int], str, str, bool, Optional[tuple[int, ...]]]]]" = queue.Queue()
         self._queued: set[tuple[str, str, int]] = set()
         self._worker: Optional[threading.Thread] = None
         self._worker_lock = threading.Lock()
@@ -710,6 +789,7 @@ class MarketClient:
         with self._state_lock:
             self._mem.clear()
             self._failures.clear()
+            self._meta_cache.clear()
 
     # -- item resolution ---------------------------------------------------
     def _catalog_lookup(self, *, item_id: Optional[str] = None, slug: Optional[str] = None) -> dict[str, Any]:
@@ -774,8 +854,26 @@ class MarketClient:
                 return (None, None)
         return (item_id or None, slug or None)
 
+    # -- arcane metadata ---------------------------------------------------
+    def _arcane_meta(self, item_id: str) -> tuple[bool, int]:
+        """0.8.3: ``(is_arcane, max_rank)`` for an item id, cached per client.
+
+        Arcane = catalog row whose ``game_ref`` contains ``CosmeticEnhancers``
+        and whose ``category`` is not ``mod``.  No catalog / unknown item ->
+        ``(False, 5)``: the ordinary (non-arcane) path, unchanged since 0.8.2.
+        """
+        with self._state_lock:
+            hit = self._meta_cache.get(item_id)
+        if hit is not None:
+            return hit
+        row = self._catalog_lookup(item_id=item_id)
+        out = (is_arcane_row(row), arcane_max_rank(row)) if row else (False, 5)
+        with self._state_lock:
+            self._meta_cache[item_id] = out
+        return out
+
     # -- quoting -----------------------------------------------------------
-    def get_quote(self, item: Any, force: bool = False) -> PriceQuote:
+    def get_quote(self, item: Any, force: bool = False, *, ranks: Optional[Iterable[Any]] = None) -> PriceQuote:
         """Return the cheapest online sell-order quote for ``item``.
 
         ``item`` is a catalog dict (``id``/``slug``), an item id or a slug.
@@ -783,6 +881,11 @@ class MarketClient:
         (but still coalesces with an in-flight request for the same key).
         Errors never raise: they produce a stale cached quote when possible, or
         an unavailable quote with ``error`` set.
+
+        0.8.3: for arcane items ``ranks`` selects which ``?rank=`` slices are
+        needed for the displayed copies (``None`` = both rank 0 and max rank).
+        A fresh cached quote missing a needed slice is refetched, so 0.8.2 rows
+        (``raw_json`` without ``"arcane"``) are transparently re-queried.
         """
         item_id, slug = self._resolve_item(item)
         if not item_id:
@@ -802,11 +905,14 @@ class MarketClient:
 
         key = (item_id, self.platform, 1 if self.crossplay else 0)
         now_wall = self._wall()
+        is_arc, max_rank = self._arcane_meta(item_id)
+        needed: tuple[int, ...] = _needed_slices(ranks, max_rank) if is_arc else ()
 
         with self._state_lock:
             entry = self._mem.get(key)
             if entry is not None and entry.expires_at > now_wall and not force:
-                return replace(entry.quote)
+                if not is_arc or _slices_ok(entry.quote, needed):
+                    return replace(entry.quote)
             if not force:
                 failure = self._failures.get(key)
                 if failure is not None and failure[0] > now_wall:
@@ -831,7 +937,10 @@ class MarketClient:
 
         quote: Optional[PriceQuote] = None
         try:
-            quote, raw = self._fetch(slug, item_id)
+            if is_arc:
+                quote, raw = self._fetch_arcane(slug, item_id, max_rank, needed)
+            else:
+                quote, raw = self._fetch(slug, item_id)
         except Exception as exc:  # noqa: BLE001 - public API must not raise
             err = _format_error(exc)
             log.info("quote failed for %s: %s", slug, err)
@@ -955,28 +1064,69 @@ class MarketClient:
         Items already fresh in cache, already queued, or currently being
         fetched are skipped. The worker uses the same rate limiter as
         :meth:`get_quote`, so total request throughput stays <= rate_limit_rps.
+
+        0.8.3: an item may carry ``"ranks": [0, 5, ...]`` (the ranks of the
+        inventory copies shown); only the needed ``?rank=`` slices are fetched.
+        Without ``ranks`` an arcane fetches both slices (rank 0 and max rank).
+        Duplicate item ids in one call are merged (union of their ranks).
         """
         if self._closed:
             return 0
         queued = 0
         now_wall = self._wall()
-        for item in items or ():
-            item_id, slug = self._resolve_item(item)
-            if not item_id or not slug:
-                continue
+        merged = self._merge_prefetch_items(items)
+        for item_id, slug, ranks in merged:
+            is_arc, max_rank = self._arcane_meta(item_id)
+            needed: Optional[tuple[int, ...]] = _needed_slices(ranks, max_rank) if is_arc else None
             key = (item_id, self.platform, 1 if self.crossplay else 0)
             with self._state_lock:
                 entry = self._mem.get(key)
                 if not force and entry is not None and entry.expires_at > now_wall:
-                    continue
+                    if not is_arc or _slices_ok(entry.quote, needed or ()):
+                        continue
                 if key in self._queued or key in self._flights:
                     continue
                 self._queued.add(key)
-            self._queue.put((key, slug, item_id, force))
+            self._queue.put((key, slug, item_id, force, needed))
             queued += 1
         if queued:
             self._ensure_worker()
         return queued
+
+    def _merge_prefetch_items(self, items: Iterable[Any]) -> list[tuple[str, str, Optional[list[Any]]]]:
+        """Resolve prefetch entries and merge duplicate item ids (0.8.3).
+
+        Returns ``(item_id, slug, ranks)`` in first-seen order; ``ranks`` is
+        ``None`` when any occurrence had no ``ranks`` (= all needed slices).
+        """
+        merged: dict[str, tuple[str, Optional[list[Any]]]] = {}
+        order: list[str] = []
+        for item in items or ():
+            item_id, slug = self._resolve_item(item)
+            if not item_id or not slug:
+                continue
+            raw_ranks = item.get("ranks") if isinstance(item, Mapping) else None
+            if raw_ranks is None:
+                ranks: Optional[list[Any]] = None
+            elif isinstance(raw_ranks, (str, bytes)):
+                ranks = [raw_ranks]
+            else:
+                try:
+                    ranks = list(raw_ranks)
+                except TypeError:
+                    ranks = [raw_ranks]
+            cur = merged.get(item_id)
+            if cur is None:
+                merged[item_id] = (slug, ranks)
+                order.append(item_id)
+                continue
+            prev_slug, prev_ranks = cur
+            if prev_ranks is None or ranks is None:
+                new_ranks: Optional[list[Any]] = None
+            else:
+                new_ranks = prev_ranks + ranks
+            merged[item_id] = (slug or prev_slug, new_ranks)
+        return [(item_id, merged[item_id][0], merged[item_id][1]) for item_id in order]
 
     def wait_prefetch(self, timeout: Optional[float] = None) -> bool:
         """Block until the prefetch queue is drained. Returns False on timeout."""
@@ -1012,11 +1162,11 @@ class MarketClient:
             try:
                 if task is None:
                     return
-                key, slug, item_id, force = task
+                key, slug, item_id, force, ranks = task
                 with self._state_lock:
                     self._queued.discard(key)
                 try:
-                    self.get_quote({"id": item_id, "slug": slug}, force=force)
+                    self.get_quote({"id": item_id, "slug": slug}, force=force, ranks=ranks)
                 except Exception as exc:  # pragma: no cover - defensive
                     log.debug("prefetch failed for %s: %s", slug, _format_error(exc))
             finally:
@@ -1063,7 +1213,19 @@ class MarketClient:
         }
 
     def _fetch(self, slug: str, item_id: str) -> tuple[PriceQuote, dict[str, Any]]:
+        """Non-arcane path (unchanged since 0.8.2): one GET of the plain ``/top``."""
         url = f"{self.base_url}{TOP_PATH.format(slug=urlquote(slug, safe=''))}"
+        return self._fetch_json(url, slug, lambda payload: self._parse_top(payload, item_id))
+
+    def _fetch_json(self, url: str, slug: str, parse: Callable[[Any], Any]) -> Any:
+        """Shared HTTP loop: limiter -> GET -> 200: parse -> retry/backoff.
+
+        0.8.3: extracted from the former ``_fetch`` without changing its
+        behaviour: the same limiter / ``_http_lock`` / headers / retries
+        (including a malformed 200 payload being retried) / backoff, and the
+        same non-retryable ``MarketHttpError`` raise.  ``parse(payload)`` may
+        raise :class:`MarketResponseError` to trigger a retry.
+        """
         headers = self._headers()
         attempts = self.max_retries + 1
         last_error: Optional[BaseException] = None
@@ -1087,7 +1249,7 @@ class MarketClient:
                         _ = exc
                     else:
                         try:
-                            return self._parse_top(payload, item_id)
+                            return parse(payload)
                         except MarketResponseError as exc:
                             # Truncated/mangled responses are transient too: retry with backoff.
                             last_error = exc
@@ -1107,6 +1269,119 @@ class MarketClient:
         if last_error is None:  # pragma: no cover - loop always sets it
             last_error = MarketError("request failed")
         raise last_error
+
+    def _parse_slice(self, payload: Any) -> tuple[Optional[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        """0.8.3: parse a ``/top?rank=N`` response: ``(chosen | None, slim_sell, slim_buy)``."""
+        if not isinstance(payload, Mapping):
+            raise MarketResponseError("payload is not an object")
+        if payload.get("error"):
+            raise MarketResponseError("API error")
+        data = payload.get("data")
+        if not isinstance(data, Mapping):
+            raise MarketResponseError("missing data")
+        if "sell" not in data:
+            raise MarketResponseError("missing sell list")
+        sell = data.get("sell") or []
+        if not isinstance(sell, Sequence) or isinstance(sell, (str, bytes)):
+            raise MarketResponseError("malformed sell list")
+        chosen, slim = _slice_choice(sell)
+        buy = data.get("buy")
+        if not isinstance(buy, Sequence) or isinstance(buy, (str, bytes)):
+            buy = []
+        buy_slim = [_slim_order(o) for o in buy[:5] if isinstance(o, Mapping)]
+        return chosen, slim, buy_slim
+
+    def _fetch_arcane(
+        self,
+        slug: str,
+        item_id: str,
+        max_rank: int,
+        slices: Sequence[int],
+    ) -> tuple[PriceQuote, dict[str, Any]]:
+        """0.8.3: rank-aware arcane quote from one or two ``/top?rank=`` requests.
+
+        Every slice goes through :meth:`_fetch_json` (same limiter/lock/retries).
+        An empty ``sell`` with 200 is a valid empty slice; a 400 for a slice
+        (``app.field.unsupportedValue``, e.g. stale ``max_rank``) is treated as
+        an empty slice too.  Other slice errors are recorded in
+        ``raw["arcane"]["errors"]``; only when every slice failed is the last
+        error raised (so ``get_quote`` can fall back to stale / error).
+        """
+        now = int(self._wall())
+        base = f"{self.base_url}{TOP_PATH.format(slug=urlquote(slug, safe=''))}"
+        chosen: dict[int, Optional[dict[str, Any]]] = {}
+        slims: dict[int, list[dict[str, Any]]] = {}
+        buys: list[dict[str, Any]] = []
+        errors: dict[str, Optional[str]] = {}
+        any_ok = False
+        last_error: Optional[BaseException] = None
+        for raw_rank in slices:
+            r = int(raw_rank)
+            url = base + f"?rank={r}"
+            try:
+                ch, slim, buy_slim = self._fetch_json(
+                    url, slug, lambda payload: self._parse_slice(payload)
+                )
+            except MarketHttpError as exc:
+                errors[str(r)] = f"HTTP {exc.status}"
+                if exc.status == 400:
+                    # app.field.unsupportedValue: no such rank for this item.
+                    any_ok = True
+                    log.info("arcane slice rank=%s unsupported for %s (HTTP 400)", r, slug)
+                    continue
+                last_error = exc
+                log.info("arcane slice rank=%s failed for %s: HTTP %s", r, slug, exc.status)
+                continue
+            except Exception as exc:  # network / bad payload after retries
+                errors[str(r)] = _format_error(exc)
+                last_error = exc
+                log.info("arcane slice rank=%s failed for %s: %s", r, slug, errors[str(r)])
+                continue
+            any_ok = True
+            errors[str(r)] = None
+            chosen[r] = ch
+            slims[r] = slim
+            if r == 0:
+                buys = buy_slim
+        if not any_ok and last_error is not None:
+            raise last_error
+        r0 = chosen.get(0)
+        mx = chosen.get(max_rank) if max_rank != 0 else r0
+        base_ch = r0 or mx
+        slice_tuple = tuple(sorted(int(x) for x in slices))
+        quote = PriceQuote(
+            item_id=item_id,
+            available=bool(base_ch),
+            platinum=(base_ch or {}).get("platinum"),
+            per_trade=(base_ch or {}).get("per_trade", 1),
+            unit_price=(base_ch or {}).get("unit"),
+            seller_status=(base_ch or {}).get("status"),
+            quantity=(base_ch or {}).get("quantity"),
+            fetched_at=now,
+            stale=False,
+            error=None,
+            arcane=True,
+            max_rank=max_rank,
+            rank0_unit=(r0 or {}).get("unit"),
+            max_unit=(mx or {}).get("unit"),
+            arcane_slices=slice_tuple,
+        )
+        raw = {
+            "platform": self.platform,
+            "crossplay": self.crossplay,
+            "fetched_at": now,
+            "sell": slims.get(0, []),
+            "buy": buys,
+            "order": {},
+            "arcane": {
+                "max_rank": max_rank,
+                "slices": list(slice_tuple),
+                "sell0": slims.get(0, []),
+                "sell_max": slims.get(max_rank, []),
+                "errors": errors,
+            },
+        }
+        return quote, raw
 
     def _parse_top(self, payload: Any, item_id: str) -> tuple[PriceQuote, dict[str, Any]]:
         if not isinstance(payload, Mapping):
@@ -1275,11 +1550,95 @@ def _slim_order(order: Mapping[str, Any]) -> dict[str, Any]:
         "platinum": order.get("platinum"),
         "perTrade": order.get("perTrade"),
         "quantity": order.get("quantity"),
+        "rank": order.get("rank"),  # 0.8.3: needed to replay rank-aware arcane quotes
         "updatedAt": order.get("updatedAt"),
         "status": user.get("status"),
         "platform": user.get("platform"),
         "crossplay": user.get("crossplay"),
     }
+
+
+def is_arcane_row(row: Mapping[str, Any]) -> bool:
+    """0.8.3: an arcane catalog row (same predicate as ui/data.py ``_ARCANES_WHERE``)."""
+    return (
+        "CosmeticEnhancers" in str(row.get("game_ref") or "")
+        and str(row.get("category") or "") != "mod"
+    )
+
+
+def arcane_max_rank(row: Mapping[str, Any]) -> int:
+    """0.8.3: arcane max rank from the catalog row; ``None``/bad -> 5 (safe default)."""
+    try:
+        mr = row.get("max_rank")
+        return int(mr) if mr is not None else 5
+    except (TypeError, ValueError):
+        return 5
+
+
+def _slice_choice(
+    sell: Sequence[Any],
+) -> tuple[Optional[dict[str, Any]], list[dict[str, Any]]]:
+    """0.8.3: pick the typical order of one ``?rank=`` sell slice.
+
+    Returns ``(chosen | None, slim_orders)``: ``chosen`` is the base order
+    dict (platinum / per_trade / unit / quantity / status), ``None`` when the
+    slice is empty or has no parsable order.  ``realistic_order_index`` sees
+    only orders of this one rank (the caller fetched ``?rank=N``).
+    """
+    orders = [o for o in (sell or ()) if isinstance(o, Mapping)]
+    slim = [_slim_order(o) for o in orders[:5]]
+    if not orders:
+        return None, slim
+    idx = realistic_order_index(orders)
+    order = orders[idx] if 0 <= idx < len(orders) else orders[0]
+    got = _order_unit(order)
+    if got is None:
+        return None, slim
+    platinum, per_trade = got
+    user = order.get("user") if isinstance(order.get("user"), Mapping) else {}
+    try:
+        qty: Optional[int] = int(order["quantity"]) if order.get("quantity") is not None else None
+    except (TypeError, ValueError):
+        qty = None
+    status = user.get("status")
+    return (
+        {
+            "platinum": platinum,
+            "per_trade": per_trade,
+            "unit": platinum / per_trade,
+            "quantity": qty,
+            "status": str(status) if status is not None else None,
+        },
+        slim,
+    )
+
+
+def _needed_slices(ranks: Any, max_rank: int) -> tuple[int, ...]:
+    """0.8.3: which ``?rank=`` slices are needed for the displayed copy ranks.
+
+    ``None`` -> both (0 and max_rank); ``[0]`` -> (0,); ``[5]`` on a max_rank=5
+    item -> (5,); ``[0, 5]`` -> (0, 5); intermediate ranks map to rank 0
+    (their price is the owner's formula ``rank0 * need[r]``); empty -> (0,).
+    """
+    if ranks is None:
+        return tuple(sorted({0, max_rank})) if max_rank > 0 else (0,)
+    if isinstance(ranks, (str, bytes)) or not isinstance(ranks, Iterable):
+        ranks = (ranks,)
+    out: set[int] = set()
+    for raw in ranks:
+        try:
+            r = int(raw)
+        except (TypeError, ValueError):
+            continue
+        out.add(max_rank if r >= max_rank else 0)
+    return tuple(sorted(out)) or (0,)
+
+
+def _slices_ok(q: Any, needed: Sequence[int]) -> bool:
+    """0.8.3: True when ``q`` is an arcane quote that already has all needed slices."""
+    return bool(getattr(q, "arcane", False)) and set(needed) <= set(
+        getattr(q, "arcane_slices", ()) or ()
+    )
 
 
 def _parse_retry_after(headers: Any) -> Optional[float]:

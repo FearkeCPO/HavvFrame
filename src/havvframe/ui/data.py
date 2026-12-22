@@ -139,6 +139,90 @@ def _attach_arcane_ranks(db: Any, rows: list[dict[str, Any]]) -> None:
         row["max_rank"] = int(mr) if mr is not None else None
 
 
+# --------------------------------------------------------------------------- 0.8.3: arcane cells
+def arcane_cell_key(item_id: Any, rank: int) -> str:
+    """Identity of one (item, rank) cell: ``"{id}:{rank}"`` (0.8.3)."""
+    return f"{item_id}:{int(rank)}"
+
+
+def arcane_cells(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """0.8.3: turn aggregated arcane rows «item» into cells «(item, rank)».
+
+    ``inventory_rows("arcanes")`` keeps its contract (one row per item with
+    ``ranks={lvl: copies}``); the page expands it into separate cells so that the
+    maxed copy and the unmaxed copies are priced/labelled independently:
+
+    * one cell per rank with ``count > 0``; ``count`` = copies of exactly that rank;
+    * ``max_rank`` comes from ``items.max_rank``; ``None`` → 5 (same default the
+      pricing layer uses); ``rank >= max_rank`` → ``is_maxed``;
+    * ``ranks`` empty (old DB without upgrade levels) → one cell: ``rank=0``,
+      ``is_maxed=False``, ``key=id``, ``count=row["count"]``;
+    * ``total_count`` = copies of the whole item (for «По количеству» grouping);
+    * ``all_ranks`` = the original ``{rank: copies}`` (for the «Копии: …» tooltip);
+    * every other field of the source row (``ru_name``, ``id``, ``slug``, ``icon``,
+      ``category``, ``game_ref`` …) is copied as is.
+
+    Idempotent: a row that already carries ``is_maxed`` is returned unchanged.
+    """
+    out: list[dict[str, Any]] = []
+    for row in rows or []:
+        if "is_maxed" in row and "key" in row:
+            out.append(row)
+            continue
+        mr_raw = row.get("max_rank")
+        try:
+            mr = int(mr_raw) if mr_raw is not None else 5
+        except (TypeError, ValueError):
+            mr = 5
+        ranks: dict[int, int] = {}
+        try:
+            for k, v in (row.get("ranks") or {}).items():
+                try:
+                    cnt = int(v)
+                    lvl = int(k)
+                except (TypeError, ValueError):
+                    continue
+                if cnt > 0:
+                    ranks[lvl] = ranks.get(lvl, 0) + cnt
+        except Exception:  # noqa: BLE001
+            ranks = {}
+        total = int(row.get("count") or 0)
+        if not ranks:
+            cell = dict(row)
+            cell.update(
+                {
+                    "key": str(row.get("id") or ""),
+                    "rank": 0,
+                    "is_maxed": False,
+                    "max_rank": mr,
+                    "total_count": total,
+                    "all_ranks": {},
+                    "ranks": {},
+                }
+            )
+            out.append(cell)
+            continue
+        if total <= 0:
+            total = sum(ranks.values())
+        all_ranks = dict(sorted(ranks.items(), reverse=True))
+        for lvl in sorted(ranks, reverse=True):  # maxed first, then descending rank
+            cell = dict(row)
+            cell.update(
+                {
+                    "key": arcane_cell_key(row.get("id"), lvl),
+                    "rank": int(lvl),
+                    "is_maxed": int(lvl) >= mr,
+                    "max_rank": mr,
+                    "count": int(ranks[lvl]),
+                    "total_count": int(total),
+                    "ranks": {int(lvl): int(ranks[lvl])},
+                    "all_ranks": dict(all_ranks),
+                }
+            )
+            out.append(cell)
+    return out
+
+
 def relic_data(db: Any) -> list[dict[str, Any]]:
     """All base relics (840) with their rewards (item id, rarity, chance).
 

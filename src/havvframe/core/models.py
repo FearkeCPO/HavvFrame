@@ -9,6 +9,21 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 
+#: 0.8.3: how many rank-0 arcane copies a given rank needs (index = rank).
+ARCANE_NEED: tuple[int, ...] = (1, 3, 6, 10, 15, 21)
+
+
+def arcane_need(rank: int) -> int:
+    """Copies of a rank-0 arcane needed for ``rank`` (clamped to the table)."""
+    try:
+        r = int(rank)
+    except (TypeError, ValueError):
+        return 1
+    if r <= 0:
+        return 1
+    return ARCANE_NEED[min(r, len(ARCANE_NEED) - 1)]
+
+
 @dataclass
 class PriceQuote:
     """Cheapest *currently available* online sell order on Warframe.Market."""
@@ -23,6 +38,67 @@ class PriceQuote:
     fetched_at: Optional[int] = None       # unix seconds (UTC)
     stale: bool = False
     error: Optional[str] = None
+    # --- 0.8.3: arcane rank-aware pricing; defaults for all other items -------
+    arcane: bool = False                    # True = rank-aware arcane quote
+    max_rank: Optional[int] = None          # max rank from the catalog (None -> 5)
+    rank0_unit: Optional[float] = None      # typical unit (per item) price of rank-0 orders
+    max_unit: Optional[float] = None        # typical unit price of max-rank orders
+    arcane_slices: tuple[int, ...] = ()     # which ?rank= slices were fetched (0 and/or max_rank)
+
+    def _arcane_max(self) -> int:
+        try:
+            return max(0, int(self.max_rank if self.max_rank is not None else 5))
+        except (TypeError, ValueError):
+            return 5
+
+    @staticmethod
+    def _arcane_rank(rank: Any) -> int:
+        try:
+            return max(0, int(rank or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def arcane_unit(self, rank: int) -> Optional[float]:
+        """Price per 1 item for an arcane of ``rank`` (0.8.3); None = no price.
+
+        For non-arcanes returns ``unit_price`` (tolerant to accidental calls).
+        Market: max rank <- ``max_unit``, rank 0 <- ``rank0_unit``; other ranks
+        are the owner's formula ``rank0_unit * need[rank]``; when the base slice
+        is missing, the inverse estimate from the other slice is used.
+        """
+        if not self.arcane:
+            return self.unit_price
+        r = self._arcane_rank(rank)
+        mr = self._arcane_max()
+        r = min(r, mr)
+        if r >= mr:
+            if self.max_unit and self.max_unit > 0:
+                return float(self.max_unit)
+            if self.rank0_unit and self.rank0_unit > 0:
+                return float(self.rank0_unit) * arcane_need(mr)
+            return None
+        if self.rank0_unit and self.rank0_unit > 0:
+            return float(self.rank0_unit) * arcane_need(r)
+        if self.max_unit and self.max_unit > 0:
+            return float(self.max_unit) * arcane_need(r) / max(1, arcane_need(mr))
+        return None
+
+    def arcane_estimated(self, rank: int) -> bool:
+        """True when the rank price is a formula estimate, not a market order.
+
+        Per SPEC §3.2 table: the max rank is market-backed only by ``max_unit``,
+        rank 0 only by ``rank0_unit``, and every intermediate rank 1..max-1 is
+        always an estimate (``rank0_unit * need[r]`` or the inverse formula).
+        """
+        if not self.arcane:
+            return False
+        mr = self._arcane_max()
+        r = min(self._arcane_rank(rank), mr)
+        if r >= mr:
+            return not (self.max_unit and self.max_unit > 0)
+        if r == 0:
+            return not (self.rank0_unit and self.rank0_unit > 0)
+        return True
 
 
 @dataclass
