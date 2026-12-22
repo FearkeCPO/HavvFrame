@@ -1817,9 +1817,9 @@ vs поле «выкл»; «выполнено» строчными; «СЕГО�
   `test_palette_is_cold_graphite_with_restrained_gold`; обновлены `test_welcome_dialog_steps`,
   сверка About-диалога с `ABOUT_CHANGELOG` и HUD-тесты (палитра = токены, radius 0, 1 px рамка,
   2 px бар).
-- Чистый клон — _TBD (заполняет lead)_ (ожидается 728 passed, 11 skipped).
+- Чистый клон — 729 passed, 11 skipped (1 warning).
 - Артефакты 0.8.1 (`HavvFrame-0.8.1-setup.exe`, `HavvFrame-0.8.1-portable.zip`,
-  `SHA256SUMS.txt`) — _TBD (lead)_.
+  `SHA256SUMS.txt`) — собрано `release.ps1 -Version 0.8.1`: `HavvFrame-0.8.1-portable.zip` (174,42 МБ, SHA-256 `0cb1be555896895b4129ba45bfdc35e57729fdd21a93635683220e619a40df53`), `HavvFrame-0.8.1-setup.exe` (128,26 МБ, SHA-256 `2e4c70d2ead28de3d651f4c21f125b9673b2084d147a4cfccafe9a8b273afca5`); stage-аудит OK; 0.8.0-ассеты → `research/archive/0.8.0/`; тег `v0.8.1`.
 
 ### Риски / must-fix
 
