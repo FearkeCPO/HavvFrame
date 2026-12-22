@@ -304,13 +304,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -Uninsta
 - Тесты, которым нужен приватный `research/vision/live/ee-live.log`, на CI пропускаются
   (`pytest.skip`), это ожидаемо.
 - CI не собирает exe/установщик. Сборка — локально `scripts/release.ps1`.
-- Локальный полный прогон после релизных правок 0.9.0-beta.1: **808 passed, 1 skipped**,
-  collected **809** (JUnit 809, errors=0; skipped — opt-in live Market); `tests/core`,
+- Локальный полный прогон после релизных правок 0.9.0-beta.1: **809 passed, 1 skipped**,
+  collected **810** (JUnit 810, errors=0; skipped — opt-in live Market); `tests/core`,
   `tests/vision`, `tests/market`, `tests/app` — все зелёные; HUD vision — 174 passed;
   `tests/market` — 108 passed, 1 skipped; `tests/app/test_ui_new.py` + `test_ui_smoke.py` — 99
-  passed; **+13** после 0.8.3 (795/796): 6 — F3 (`tests/market/test_arcane_client.py`), 5 — M1
+  passed; **+14** после 0.8.3 (795/796): 6 — F3 (`tests/market/test_arcane_client.py`), 5 — M1
   (`tests/app/test_ui_new.py` — 4, `test_ui_smoke.py` — 1), 1 — #chip (`test_ui_new.py`),
-  1 — тест версии/«Что нового» (`test_beta_version_and_about_changelog_are_pinned`).
+  1 — тест версии/«Что нового» (`test_beta_version_and_about_changelog_are_pinned`), 1 —
+  регресс `AlecaFrameWatcher` (`test_watcher_retries_after_error_even_with_same_signature`).
   Чистый клон — на релизном шаге (`docs/ACCEPTANCE.md` §65, `_TBD`).
 
 ## 10. Что осталось сделать вручную (владельцу)

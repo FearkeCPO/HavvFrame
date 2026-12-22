@@ -73,9 +73,9 @@ Latest.
 
 ### Тесты и проверки
 
-- Локально после релизных правок: **808 passed, 1 skipped**, collected **809** (JUnit 809,
-  errors=0; skipped — opt-in live Market); **+13** после 0.8.3: 6 — F3, 5 — M1, 1 — #chip,
-  1 — тест версии/«Что нового».
+- Локально после релизных правок: **809 passed, 1 skipped**, collected **810** (JUnit 810,
+  errors=0; skipped — opt-in live Market); **+14** после 0.8.3: 6 — F3, 5 — M1, 1 — #chip,
+  2 — тесты версии и устойчивости `AlecaFrameWatcher`.
 - HUD vision — **174 passed**; `tests/market` — 108 passed, 1 skipped.
 - `sanitize_fixtures.py --check`, `check_release.py` — PASS; финальный полный прогон после
   всех релизных правок, чистый клон и артефакты — `docs/ACCEPTANCE.md` §65.
@@ -88,7 +88,10 @@ Latest.
   OCR-зависимые тесты `test_reward_ocr.py` без ru-RU OCR/Tesseract теперь корректно skip
   (остальные vision/app-тесты идут; порядок `tests/app`, затем `tests/vision` — после vision
   QApplication уничтожает шрифты, и app-layout тесты в обратном порядке падали);
-  `pytest==9.2.0` запинен в `requirements-dev.txt`.
+  `pytest==9.2.0` запинен в `requirements-dev.txt`. Повторный запуск выявил ещё один краевой
+  случай: после ошибки чтения `AlecaFrameWatcher` сохранял старую `(mtime_ns, size)`-сигнатуру,
+  и исправленный файл с той же сигнатурой пропускался; теперь при ошибке чтения сигнатура
+  сбрасывается (`inventory/alecaframe.py`), добавлен детерминированный регресс-тест.
 
 ### Прочее
 

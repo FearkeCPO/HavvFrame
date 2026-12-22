@@ -2126,7 +2126,7 @@ Release `v0.9.0-beta.1`), в `pyproject.toml` — PEP 440 **`0.9.0b1`**; пла�
 `!assets/havvframe_catalog.sqlite`); история очищена от старых версий скриншотов/каталога
 (`git filter-repo`), pack 32.87 MiB. В UI «Что нового» не входит.
 
-**6. CI GitHub Actions — исправлены падение `core + market` и зависание `vision + app`; перезапуск на GitHub — `_TBD (lead)_`.**
+**6. CI GitHub Actions — исправлены падение `core + market` и зависание `vision + app`; run #4 подтвердил зелёный UI-job, после watcher-фикса перезапуск — `_TBD (lead)_`.**
 - `core-tests` падал на одном тесте
   `tests/core/test_settings_tools.py::test_autostart_registry_roundtrip`:
   на GitHub-раннере значение реестра — `hostedtoolcache\windows\Python\3.11.9\x64\python.exe`
@@ -2144,10 +2144,17 @@ Release `v0.9.0-beta.1`), в `pyproject.toml` — PEP 440 **`0.9.0b1`**; пла�
   OCR-зависимые тесты `test_reward_ocr.py` (13) получили runtime-проверку и пропускаются без
   ru-RU OCR/Tesseract, остальные (pure matching/preprocess/apply_local) выполняются. Порядок в job изменён на
   `pytest tests/app tests/vision -q`: vision-first ломал app-layout тест после teardown
-  QApplication (`theme._FONTS_LOADED` оставался True без шрифтов). Сам workflow на GitHub
-  после фикса не перезапускался — `_TBD (lead)_`.
+  QApplication (`theme._FONTS_LOADED` оставался True без шрифтов). Первый повторный запуск
+  на GitHub (run #4) подтвердил зелёный `vision + app` — 442 passed, 25 skipped (см. ниже).
 - `requirements-dev.txt`: `pytest==9.2.0` (как в CI и локальном `.venv`). `docs/PUBLISHING.md` §9 и
   `CHANGELOG.md` (`[0.9.0-beta.1]` → «Тесты и проверки») обновлены под фактическое поведение.
+- Повторный запуск на GitHub (run #4, `65c8f26`): `vision + app tests` — **success** (442 passed,
+  25 skipped); `core + market` упал на `tests/core/test_alecaframe.py::test_watcher_poll_cycle_handles_missing_new_corrupt_and_fixed`
+  (после ошибки чтения watcher сохранял прежнюю signature, и исправленный файл с теми же
+  `(mtime_ns, size)` пропускался — `poll_once` возвращал False). Фикс: в
+  `AlecaFrameWatcher.poll_once` при `AlecaFrameError/OSError` после чтения `_signature = None`;
+  `write_dat` в тесте теперь детерминированно монотонен; добавлен
+  `test_watcher_retries_after_error_even_with_same_signature`. Следующий запуск — `_TBD (lead)_`.
 
 ### Ревью
 
@@ -2169,17 +2176,20 @@ Release `v0.9.0-beta.1`), в `pyproject.toml` — PEP 440 **`0.9.0b1`**; пла�
   (`tests/market/test_arcane_client.py`), 5 — M1 (`test_ui_new.py` — 4, `test_ui_smoke.py` — 1),
   1 — #chip (`test_ui_new.py`).
 - HUD vision — **174 passed**; `tests/market` — **108 passed, 1 skipped**.
-- После обновления версии/«Что нового» обновлены pinned-ожидания и добавлен
-  `test_beta_version_and_about_changelog_are_pinned` (`tests/app/test_ui_new.py`) — **итог
-  808 passed, 1 skipped, collected 809** (JUnit tests=809, errors=0); UI-файлы `test_ui_new.py`
-  + `test_ui_smoke.py` — **99 passed**. Полный локальный прогон после всех правок — PASS.
+- После обновления версии/«Что нового» обновлены pinned-ожидания и добавлены
+  `test_beta_version_and_about_changelog_are_pinned` (`tests/app/test_ui_new.py`) и
+  `test_watcher_retries_after_error_even_with_same_signature` (`tests/core/test_alecaframe.py`)
+  — **итог 809 passed, 1 skipped, collected 810** (JUnit tests=810, errors=0); UI-файлы
+  `test_ui_new.py` + `test_ui_smoke.py` — **99 passed**. Полный локальный прогон после всех
+  правок — PASS.
 - Чистый клон — `_TBD (lead)_` (для v0.8.3 было 785 passed, 11 skipped).
 - `sanitize_fixtures.py --check` — PASS; `check_release.py` — PASS (в т.ч. после правок
   доков); повторный прогон на релизном шаге (чистый клон) — `_TBD (lead)_`.
 - CI-фикс: `git diff --check` — PASS; `.github/workflows/ci.yml` — валидный YAML (структурная
   проверка, шаг OCR удалён без висящих `steps:`); устаревшая «best-effort установка русского OCR»
-  из `docs/PUBLISHING.md` убрана. Сам workflow на GitHub после фикса не перезапускался —
-  `_TBD (lead)_`.
+  из `docs/PUBLISHING.md` убрана. Повторный запуск run #4 на `65c8f26`: `vision + app` —
+  success; `core + market` выявил watcher-край (см. выше); после его исправления следующий
+  запуск — `_TBD (lead)_`.
 
 ### Артефакты 0.9.0-beta.1
 

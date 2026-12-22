@@ -215,8 +215,9 @@ class AlecaFrameWatcher:
 
     * missing file -> waiting, no error, no callback; the existing state is kept;
     * read/decrypt/parse failure -> ``on_error(exc)`` is called, ``last_error`` holds
-      the exception class name, the file signature is NOT advanced so the next poll
-      retries;
+      the exception class name, and the stored signature is reset so the next poll
+      retries even if the repaired file has the same ``(mtime_ns, size)`` as the last
+      successfully delivered one;
     * callback exception -> reported through ``on_error``; the watcher keeps running;
     * starting with an existing file delivers it immediately (first poll);
     * ``poll_once()`` runs one synchronous poll (handy for tests / manual triggers).
@@ -325,6 +326,10 @@ class AlecaFrameWatcher:
                 self._signature = None
                 return False
             except (AlecaFrameError, OSError) as exc:
+                # Reset so a repaired file is retried even when its (mtime_ns, size)
+                # matches the last successfully delivered signature (fast rewrite or
+                # coarse mtime granularity).  The next poll re-reads the file.
+                self._signature = None
                 self._note_error(exc)
                 return False
             # Signature committed before the callback: a failing callback must not

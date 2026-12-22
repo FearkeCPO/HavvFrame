@@ -75,11 +75,27 @@ def encrypt(obj) -> bytes:
     return AES.new(ALECAFRAME_KEY, AES.MODE_CBC, ALECAFRAME_IV).encrypt(pad(data, 16))
 
 
+#: Last mtime_ns assigned by :func:`write_dat` per path.  Successive writes are ordered
+#: from this counter instead of the filesystem clock, so ``write_dat`` keeps producing a
+#: strictly increasing mtime even on filesystems with coarse timestamp granularity or
+#: after a raw write (e.g. a corrupt payload) moved the file's mtime backwards.
+_LAST_WRITTEN_MTIME_NS: dict[Path, int] = {}
+
+
 def write_dat(path: Path, obj, *, bump_ns: int = 1_000_000) -> None:
-    """Write an encrypted .dat file and make sure its mtime visibly changes."""
+    """Write an encrypted .dat file with a deterministically increasing mtime_ns."""
     path.write_bytes(encrypt(obj))
     stat = path.stat()
-    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + bump_ns))
+    previous_ns = _LAST_WRITTEN_MTIME_NS.get(path, stat.st_mtime_ns)
+    mtime_ns = max(stat.st_mtime_ns, previous_ns) + bump_ns
+    os.utime(path, ns=(stat.st_atime_ns, mtime_ns))
+    _LAST_WRITTEN_MTIME_NS[path] = mtime_ns
+
+
+def file_signature(path: Path) -> tuple[int, int]:
+    """The ``(mtime_ns, size)`` pair the watcher uses to detect file changes."""
+    stat = path.stat()
+    return (stat.st_mtime_ns, stat.st_size)
 
 
 def wait_until(predicate, timeout: float = 4.0, interval: float = 0.01) -> bool:
@@ -207,7 +223,8 @@ def test_watcher_poll_cycle_handles_missing_new_corrupt_and_fixed(tmp_path: Path
     assert received[-1]["MiscItems"][0]["ItemCount"] == 9
     assert watcher.delivered == 2
 
-    # corrupt file -> error recorded, signature not advanced, nothing delivered
+    # corrupt file -> error recorded, nothing delivered; the stored signature is reset
+    # so the next poll re-reads the repaired file (see the collision test below)
     path.write_bytes(b"this is not a valid encrypted payload")
     assert watcher.poll_once() is False
     assert watcher.last_error == "AlecaFrameReadError"
@@ -224,6 +241,47 @@ def test_watcher_poll_cycle_handles_missing_new_corrupt_and_fixed(tmp_path: Path
     assert status["file"] == "lastData.dat" and status["exists"] is True
     assert status["delivered"] == 3 and status["last_error"] is None
     assert str(tmp_path) not in json.dumps(status, ensure_ascii=False)
+
+
+def test_watcher_retries_after_error_even_with_same_signature(tmp_path: Path):
+    """CI regression: a repaired file must be retried even when its (mtime_ns, size)
+    equals the last successfully delivered signature (fast rewrite / coarse clock)."""
+    path = tmp_path / "lastData.dat"
+    received: list[int] = []
+    watcher = AlecaFrameWatcher(
+        path,
+        lambda payload: received.append(payload["MiscItems"][0]["ItemCount"]),
+        poll_interval=1.0,
+        retries=1,
+        retry_delay=0,
+    )
+
+    write_dat(path, make_payload(kuva=9))
+    assert watcher.poll_once() is True
+    assert received == [9] and watcher.delivered == 1 and watcher.last_error is None
+    delivered_signature = file_signature(path)
+
+    # A corrupt write with a *different* signature, so the poll really tries to read it.
+    path.write_bytes(b"this is not a valid encrypted payload")
+    corrupt_mtime_ns = delivered_signature[0] + 1_000_000
+    os.utime(path, ns=(corrupt_mtime_ns, corrupt_mtime_ns))
+    assert file_signature(path) != delivered_signature
+    assert watcher.poll_once() is False
+    assert watcher.last_error == "AlecaFrameReadError"
+    assert received == [9] and watcher.delivered == 1
+
+    # Repaired payload: same byte size as kuva=9 and forced to the very same mtime_ns,
+    # i.e. the exact signature that was delivered before the corrupt file appeared.
+    repaired_raw = encrypt(make_payload(kuva=11))
+    assert len(repaired_raw) == delivered_signature[1]
+    path.write_bytes(repaired_raw)
+    os.utime(path, ns=(delivered_signature[0], delivered_signature[0]))
+    assert file_signature(path) == delivered_signature
+
+    # Signature comparison alone says "unchanged"; retry-after-error must still deliver.
+    assert watcher.poll_once() is True
+    assert received == [9, 11]
+    assert watcher.delivered == 2 and watcher.last_error is None
 
 
 def test_watcher_on_error_receives_exceptions(tmp_path: Path):
