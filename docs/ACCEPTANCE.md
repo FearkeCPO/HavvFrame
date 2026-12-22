@@ -1943,9 +1943,9 @@ vs поле «выкл»; «выполнено» строчными; «СЕГО�
   `test_market_bulk_orders_handles_empty_and_no_account`,
   `test_ledger_journal_fallback_names_for_resources_and_refs`,
   `test_settings_reconcile_fallback_names`; обновлены About-сверка и UI-тесты.
-- Чистый клон — `_TBD (lead)`.
-- Артефакты 0.8.2 (`HavvFrame-0.8.2-setup.exe`, `HavvFrame-0.8.2-portable.zip`,
-  `SHA256SUMS.txt`) — `_TBD (lead)`.
+- **Чистый клон** — 744 passed, 11 skipped (1 warning; без research/ и Tesseract); полный локальный
+  прогон — 754 passed, 1 skipped (collected 755); HUD vision — 174 passed.
+- **Артефакты 0.8.2**: `HavvFrame-0.8.2-portable.zip` (176,86 МБ, SHA-256 `ec7f0193fc1be90ed814676f229de454b20150cb70f1cf4613cf01bc426fcc11`); `HavvFrame-0.8.2-setup.exe` (130,04 МБ, SHA-256 `da0a8b3fcf9fa56dd24f5a26356d684413e69352ba175679e8bf8ac626b31994`); `dist/SHA256SUMS.txt`; stage-аудит `check_release.py --scan-dir build/release_stage/HavvFrame` — OK; `release.ps1 -Version 0.8.2` — успешно; 0.8.1-ассеты → `research/archive/0.8.1/`; тег `v0.8.2`.
 
 ### Риски / must-fix
 
