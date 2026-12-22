@@ -6,10 +6,16 @@ arcane), per-trade unit prices, adaptive slices + cache, old 0.8.2 cache rows
 being refetched, raw_json["arcane"] replay + PII, negative cache, missing
 max/rank-0 fallbacks (empty and 400), max_rank=3, partial/total failures,
 non-arcane behaviour unchanged and prefetch rank merging.
+
+F3: single-flight and prefetch keys include the needed arcane slice set, a
+follower with other ranks fetches its own full quote, and a late narrow fetch
+does not downgrade a fresh full quote.
 """
 from __future__ import annotations
 
 import json
+import threading
+import time
 
 import pytest
 
@@ -749,3 +755,288 @@ def test_arcane_catalog_max_rank_none_defaults_to_5(make_client):
     assert [_rank_of(c) for c in session.calls] == ["0", "5"]  # None -> default max_rank 5
     assert q.arcane is True and q.max_rank == 5
     assert q.rank0_unit == 5.0 and q.max_unit == 90.0
+
+
+# --------------------------------------------------------------------------- F3: slice-set-scoped flights / prefetch
+def _wait_for_flights(client, count: int, timeout: float = 3.0) -> bool:
+    """Poll until ``client`` tracks ``count`` in-flight quote fetches."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with client._state_lock:
+            if len(client._flights) >= count:
+                return True
+        time.sleep(0.005)
+    return False
+
+
+def _assert_full_strike_quote(quote) -> None:
+    """The [0,5] quote must carry both real market slices (not rank0 * need)."""
+    assert quote is not None and quote.arcane is True and quote.max_rank == 5
+    assert quote.arcane_slices == (0, 5)
+    assert quote.rank0_unit == 5.0 and quote.max_unit == 90.0
+    assert quote.arcane_unit(5) == 90.0  # not the formula 5.0 * 21 == 105.0
+    assert quote.arcane_estimated(0) is False and quote.arcane_estimated(5) is False
+
+
+@pytest.mark.parametrize(
+    "leader_ranks, leader_payload, follower_payloads, expected_ranks",
+    [
+        ([0], _strike_r0, [_strike_r0, _strike_r5], ["0", "0", "5"]),
+        ([5], _strike_r5, [_strike_r0, _strike_r5], ["5", "0", "5"]),
+    ],
+    ids=["leader-rank0", "leader-rank5"],
+)
+def test_get_quote_follower_with_other_ranks_gets_its_own_slices(
+    make_client, db, leader_ranks, leader_payload, follower_payloads, expected_ranks
+):
+    """F3-A: a [0,5] caller must not join a [0]- or [5]-only flight."""
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_leader(url, headers, timeout):
+        started.set()
+        assert release.wait(5.0)
+        return FakeResponse(200, top_payload(sell=leader_payload()))
+
+    session = FakeSession(
+        [slow_leader]
+        + [FakeResponse(200, top_payload(sell=sell())) for sell in follower_payloads]
+    )
+    client = make_client(session, max_retries=0)
+    leader_out: list = []
+    follower_out: list = []
+    errors: list = []
+
+    def leader_call():
+        try:
+            leader_out.append(client.get_quote(STRIKE, ranks=leader_ranks))
+        except Exception as exc:  # pragma: no cover - defensive
+            errors.append(exc)
+
+    def follower_call():
+        try:
+            follower_out.append(client.get_quote(STRIKE, ranks=[0, 5]))
+        except Exception as exc:  # pragma: no cover - defensive
+            errors.append(exc)
+
+    leader = threading.Thread(target=leader_call, name="f3-leader")
+    follower = threading.Thread(target=follower_call, name="f3-follower")
+    leader.start()
+    try:
+        assert started.wait(2.0), "the leader never reached the slow HTTP call"
+        follower.start()
+        # The follower must register its own fetch instead of waiting on the
+        # leader's flight (the old key ignored the needed slice set).
+        assert _wait_for_flights(client, 2), "the follower joined the leader's flight"
+    finally:
+        release.set()
+        leader.join(5.0)
+        follower.join(5.0)
+
+    assert not leader.is_alive() and not follower.is_alive()
+    assert not errors
+    assert len(leader_out) == 1 and len(follower_out) == 1
+    lead, full = leader_out[0], follower_out[0]
+
+    # The leader still gets exactly the narrow slice set it asked for.
+    assert lead.arcane_slices == tuple(leader_ranks)
+    _assert_full_strike_quote(full)
+    # Both follower slices were fetched, after the leader's own single request.
+    assert [_rank_of(c) for c in session.calls] == expected_ranks
+    # The shared cache ends with the fuller quote, whichever commit lands first.
+    for cached in (client.peek_quote("id-strike"), client.cached_quote("id-strike")):
+        _assert_full_strike_quote(cached)
+    assert _raw_for(db, "id-strike")["arcane"]["slices"] == [0, 5]
+    # ... so a later wide call is a cache hit: no downgrade and no extra HTTP.
+    _assert_full_strike_quote(client.get_quote(STRIKE, ranks=[0, 5]))
+    assert len(session.calls) == 3
+
+
+def test_narrow_get_quote_finishing_after_wide_does_not_downgrade_cache(make_client, db, fake_time):
+    """F3-A: a [0] result landing after a [0,5] one must not replace the full quote."""
+    narrow_started = threading.Event()
+    wide_done = threading.Event()
+    release_narrow = threading.Event()
+    narrow_thread: list = []
+    real_sleep = fake_time.sleep
+
+    def gated_sleep(seconds):
+        # Hold the narrow caller in its retry backoff (outside the HTTP lock),
+        # so the wide caller can finish first. Only the narrow thread blocks.
+        if narrow_thread and threading.current_thread() is narrow_thread[0] and not release_narrow.is_set():
+            narrow_started.set()
+            assert release_narrow.wait(5.0)
+            return
+        real_sleep(seconds)
+
+    session = FakeSession(
+        [
+            FakeResponse(500),  # narrow attempt 1 -> retry backoff (gated)
+            FakeResponse(200, top_payload(sell=_strike_r0())),  # wide rank 0
+            FakeResponse(200, top_payload(sell=_strike_r5())),  # wide rank 5
+            FakeResponse(200, top_payload(sell=_strike_r0())),  # narrow retry
+        ]
+    )
+    client = make_client(session, max_retries=1, backoff_base=1.0, sleep=gated_sleep)
+    narrow_out: list = []
+    wide_out: list = []
+    errors: list = []
+
+    def narrow_call():
+        narrow_thread.append(threading.current_thread())
+        try:
+            narrow_out.append(client.get_quote(STRIKE, ranks=[0]))
+        except Exception as exc:  # pragma: no cover - defensive
+            errors.append(exc)
+
+    def wide_call():
+        try:
+            wide_out.append(client.get_quote(STRIKE, ranks=[0, 5]))
+        except Exception as exc:  # pragma: no cover - defensive
+            errors.append(exc)
+        finally:
+            wide_done.set()
+
+    narrow = threading.Thread(target=narrow_call, name="f3-narrow")
+    narrow.start()
+    wide = None
+    wide_finished_first = False
+    try:
+        assert narrow_started.wait(2.0), "the narrow caller never reached the retry backoff"
+        wide = threading.Thread(target=wide_call, name="f3-wide")
+        wide.start()
+        # New code: [0,5] does not join the [0] flight, so it finishes while the
+        # narrow caller is still held in its retry backoff.
+        wide_finished_first = wide_done.wait(2.0)
+    finally:
+        release_narrow.set()
+        narrow.join(5.0)
+        if wide is not None:
+            wide.join(5.0)
+
+    assert not narrow.is_alive() and (wide is None or not wide.is_alive())
+    assert not errors and len(narrow_out) == 1 and len(wide_out) == 1
+    assert wide_finished_first, "the wide caller waited on the narrow flight instead of fetching its own slices"
+    _assert_full_strike_quote(wide_out[0])
+    assert narrow_out[0].arcane_slices == (0,)  # the narrow caller keeps its own result
+    for cached in (client.peek_quote("id-strike"), client.cached_quote("id-strike")):
+        _assert_full_strike_quote(cached)
+    assert _raw_for(db, "id-strike")["arcane"]["slices"] == [0, 5]
+    assert [_rank_of(c) for c in session.calls] == ["0", "0", "5", "0"]
+    # The fresh full quote served the next wide call from cache (no HTTP at all).
+    _assert_full_strike_quote(client.get_quote(STRIKE, ranks=[0, 5]))
+    assert len(session.calls) == 4
+
+
+def test_narrow_get_quote_does_not_downgrade_fresh_full_quote_in_db(make_client, db):
+    """F3-A: with cold memory, a narrow fetch must not overwrite a fresh full row."""
+    session = FakeSession(
+        [
+            FakeResponse(200, top_payload(sell=_strike_r0())),
+            FakeResponse(200, top_payload(sell=_strike_r5())),
+        ]
+    )
+    client = make_client(session)
+    _assert_full_strike_quote(client.get_quote(STRIKE, ranks=[0, 5]))
+
+    client.clear_cache()  # memory only: the fresh full quote stays in price_cache
+    assert client.peek_quote("id-strike") is None
+    session.queue(FakeResponse(200, top_payload(sell=_strike_r0())))
+    narrow = client.get_quote(STRIKE, ranks=[0])
+
+    assert narrow.arcane_slices == (0,)  # the caller still gets what it asked for
+    assert len(session.calls) == 3
+    for cached in (client.peek_quote("id-strike"), client.cached_quote("id-strike")):
+        _assert_full_strike_quote(cached)
+    assert _raw_for(db, "id-strike")["arcane"]["slices"] == [0, 5]
+    # The full quote is back in memory and serves the next wide call without HTTP.
+    _assert_full_strike_quote(client.get_quote(STRIKE, ranks=[0, 5]))
+    assert len(session.calls) == 3
+
+
+def test_prefetch_wide_slices_not_skipped_while_narrow_get_quote_in_flight(make_client, db):
+    """F3-B: [0,5] prefetch is queued even though a [0] get_quote is flying."""
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_r0(url, headers, timeout):
+        started.set()
+        assert release.wait(5.0)
+        return FakeResponse(200, top_payload(sell=_strike_r0()))
+
+    session = FakeSession(
+        [
+            slow_r0,
+            FakeResponse(200, top_payload(sell=_strike_r0())),
+            FakeResponse(200, top_payload(sell=_strike_r5())),
+        ]
+    )
+    client = make_client(session, max_retries=0)
+    narrow_out: list = []
+    errors: list = []
+
+    def narrow_call():
+        try:
+            narrow_out.append(client.get_quote(STRIKE, ranks=[0]))
+        except Exception as exc:  # pragma: no cover - defensive
+            errors.append(exc)
+
+    narrow = threading.Thread(target=narrow_call, name="f3-narrow")
+    narrow.start()
+    queued = 0
+    wait_ok = False
+    try:
+        assert started.wait(2.0), "the narrow get_quote never reached the slow HTTP call"
+        queued = client.prefetch([{"id": "id-strike", "slug": "arcane_strike", "ranks": [0, 5]}])
+    finally:
+        release.set()
+        narrow.join(5.0)
+        wait_ok = client.wait_prefetch(timeout=5.0)
+        client.close()
+
+    assert not narrow.is_alive()
+    assert not errors and len(narrow_out) == 1
+    assert queued == 1, "the [0,5] prefetch was swallowed by the in-flight [0] get_quote"
+    assert wait_ok is True
+    assert [_rank_of(c) for c in session.calls] == ["0", "0", "5"]
+    assert narrow_out[0].arcane_slices == (0,)
+    for cached in (client.peek_quote("id-strike"), client.cached_quote("id-strike")):
+        _assert_full_strike_quote(cached)
+    assert _raw_for(db, "id-strike")["arcane"]["slices"] == [0, 5]
+
+
+def test_prefetch_wide_slices_queued_while_narrow_prefetch_is_pending(make_client, db):
+    """F3-B: a pending [0] prefetch must not swallow a later [0,5] prefetch."""
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_r0(url, headers, timeout):
+        started.set()
+        assert release.wait(5.0)
+        return FakeResponse(200, top_payload(sell=_strike_r0()))
+
+    session = FakeSession(
+        [
+            slow_r0,
+            FakeResponse(200, top_payload(sell=_strike_r0())),
+            FakeResponse(200, top_payload(sell=_strike_r5())),
+        ]
+    )
+    client = make_client(session, max_retries=0)
+    first = second = 0
+    wait_ok = False
+    try:
+        first = client.prefetch([{"id": "id-strike", "slug": "arcane_strike", "ranks": [0]}])
+        assert started.wait(2.0), "the narrow prefetch never reached the slow HTTP call"
+        second = client.prefetch([{"id": "id-strike", "slug": "arcane_strike", "ranks": [0, 5]}])
+    finally:
+        release.set()
+        wait_ok = client.wait_prefetch(timeout=5.0)
+        client.close()
+
+    assert first == 1 and second == 1, "the [0,5] prefetch was swallowed by the queued [0] task"
+    assert wait_ok is True
+    assert [_rank_of(c) for c in session.calls] == ["0", "0", "5"]
+    for cached in (client.peek_quote("id-strike"), client.cached_quote("id-strike")):
+        _assert_full_strike_quote(cached)
+    assert _raw_for(db, "id-strike")["arcane"]["slices"] == [0, 5]

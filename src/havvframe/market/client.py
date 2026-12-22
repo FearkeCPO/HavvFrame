@@ -644,6 +644,11 @@ class _Flight:
         self.error: Optional[BaseException] = None
 
 
+#: F3: a flight / queued task is keyed by the cache key plus the needed arcane
+#: slices, so callers needing different ``?rank=`` sets never share a result.
+_FlightKey = tuple[tuple[str, str, int], tuple[int, ...]]
+
+
 def _format_error(exc: BaseException) -> str:
     if isinstance(exc, MarketHttpError):
         return f"HTTP {exc.status}"
@@ -683,7 +688,7 @@ class MarketClient:
 
     Thread-safety: all public methods may be called from any thread. HTTP calls
     are serialized; cache state is guarded by a lock; at most one fetch per
-    cache key is in flight (single-flight).
+    cache key (and, for arcanes, per needed slice set) is in flight.
     """
 
     def __init__(
@@ -731,17 +736,18 @@ class MarketClient:
         self._session = session if session is not None else requests.Session()
         self._own_session = session is None
         self._http_lock = threading.Lock()
+        self._write_lock = threading.Lock()  # F3: orders cache/DB quote writes
         self._store = _DbStore(db)
 
         self._state_lock = threading.RLock()
         self._mem: dict[tuple[str, str, int], _Entry] = {}
-        self._flights: dict[tuple[str, str, int], _Flight] = {}
+        self._flights: dict[_FlightKey, _Flight] = {}
         self._failures: dict[tuple[str, str, int], tuple[float, str]] = {}
         # 0.8.3: item_id -> (is_arcane, max_rank); filled lazily from the catalog.
         self._meta_cache: dict[str, tuple[bool, int]] = {}
 
-        self._queue: "queue.Queue[Optional[tuple[tuple[str, str, int], str, str, bool, Optional[tuple[int, ...]]]]]" = queue.Queue()
-        self._queued: set[tuple[str, str, int]] = set()
+        self._queue: "queue.Queue[Optional[tuple[_FlightKey, str, str, bool, Optional[tuple[int, ...]]]]]" = queue.Queue()
+        self._queued: set[_FlightKey] = set()
         self._worker: Optional[threading.Thread] = None
         self._worker_lock = threading.Lock()
         self._prefetch_workers = max(1, int(prefetch_workers))
@@ -878,7 +884,8 @@ class MarketClient:
 
         ``item`` is a catalog dict (``id``/``slug``), an item id or a slug.
         Fresh cache hits return immediately; ``force=True`` bypasses freshness
-        (but still coalesces with an in-flight request for the same key).
+        (but still coalesces with an in-flight request for the same key and, for
+        arcanes, the same needed slice set).
         Errors never raise: they produce a stale cached quote when possible, or
         an unavailable quote with ``error`` set.
 
@@ -886,6 +893,8 @@ class MarketClient:
         needed for the displayed copies (``None`` = both rank 0 and max rank).
         A fresh cached quote missing a needed slice is refetched, so 0.8.2 rows
         (``raw_json`` without ``"arcane"``) are transparently re-queried.
+        F3: a flight is keyed by the needed slice set too, so a caller never
+        waits on a fetch that lacks its slices; such a caller fetches its own.
         """
         item_id, slug = self._resolve_item(item)
         if not item_id:
@@ -907,6 +916,8 @@ class MarketClient:
         now_wall = self._wall()
         is_arc, max_rank = self._arcane_meta(item_id)
         needed: tuple[int, ...] = _needed_slices(ranks, max_rank) if is_arc else ()
+        # F3: only callers that need the same arcane slices may share a flight.
+        flight_key = (key, needed)
 
         with self._state_lock:
             entry = self._mem.get(key)
@@ -922,11 +933,11 @@ class MarketClient:
                     # No memory entry: fall back to the persisted last-good quote
                     # (or a plain error quote) without hitting the API again.
                     return self._stale_or_error(key, item_id, failure[1])
-            flight = self._flights.get(key)
+            flight = self._flights.get(flight_key)
             leader = flight is None
             if leader:
                 flight = _Flight()
-                self._flights[key] = flight
+                self._flights[flight_key] = flight
 
         if not leader:
             # Another thread is already fetching this key: wait for its result.
@@ -948,20 +959,61 @@ class MarketClient:
                 self._failures[key] = (self._wall() + self.failure_ttl, err)
             quote = self._stale_or_error(key, item_id, err)
         else:
+            self._commit_quote(key, quote, raw, is_arc)
+        finally:
+            with self._state_lock:
+                flight.quote = quote
+                flight.error = None
+                self._flights.pop(flight_key, None)
+                flight.event.set()
+        return replace(quote)
+
+    def _commit_quote(
+        self, key: tuple[str, str, int], quote: PriceQuote, raw: Mapping[str, Any], is_arc: bool
+    ) -> None:
+        """F3: cache + persist a fetched quote without downgrading a fuller one.
+
+        A narrow arcane fetch (e.g. ``ranks=[0]``) can finish after a wider one
+        (``ranks=[0, 5]``).  ``peek_quote``/``cached_quote`` do not know the
+        requested ranks, so replacing a fresh full quote with a partial one
+        would bring the formula estimate back.  Writers are serialized so the
+        in-memory entry and the persisted row keep the same (fuller) version.
+        """
+        with self._write_lock:
             with self._state_lock:
                 self._failures.pop(key, None)
+                entry = self._mem.get(key)
+                wider_in_memory = (
+                    entry is not None
+                    and entry.expires_at > self._wall()
+                    and _supersedes(entry.quote, quote)
+                )
+            if wider_in_memory:
+                return
+            if is_arc and not _is_full_arcane(quote):
+                # A fresh wider quote may exist only in the DB (cold memory).
+                persisted: Optional[PriceQuote] = None
+                try:
+                    persisted = self._store.load(key)
+                except Exception as exc:  # pragma: no cover - defensive
+                    log.debug("price_cache read failed: %s", type(exc).__name__)
+                if (
+                    persisted is not None
+                    and persisted.fetched_at is not None
+                    and persisted.fetched_at + self.ttl > self._wall()
+                    and _supersedes(persisted, quote)
+                ):
+                    with self._state_lock:
+                        self._mem[key] = _Entry(
+                            quote=persisted, expires_at=persisted.fetched_at + self.ttl
+                        )
+                    return
+            with self._state_lock:
                 self._mem[key] = _Entry(quote=quote, expires_at=self._wall() + self.ttl)
             try:
                 self._store.save(quote, key=key, raw=raw)
             except Exception as exc:  # pragma: no cover - defensive
                 log.debug("price_cache save failed: %s", type(exc).__name__)
-        finally:
-            with self._state_lock:
-                flight.quote = quote
-                flight.error = None
-                self._flights.pop(key, None)
-                flight.event.set()
-        return replace(quote)
 
     def peek_quote(self, item_id: str, *, crossplay: Optional[bool] = None) -> Optional[PriceQuote]:
         """Memory-only cache lookup: no DB, no network — for frequent UI polling.
@@ -1061,9 +1113,12 @@ class MarketClient:
     def prefetch(self, items: Iterable[Any], force: bool = False) -> int:
         """Queue background refreshes for ``items``; returns how many were queued.
 
-        Items already fresh in cache, already queued, or currently being
-        fetched are skipped. The worker uses the same rate limiter as
-        :meth:`get_quote`, so total request throughput stays <= rate_limit_rps.
+        Items already fresh in cache (for the needed slices), already queued, or
+        currently being fetched for the same needed slice set are skipped.  F3:
+        a queued/in-flight fetch for a different arcane slice set does not
+        swallow this request — it is queued separately under its own slice key.
+        The worker uses the same rate limiter as :meth:`get_quote`, so total
+        request throughput stays <= rate_limit_rps.
 
         0.8.3: an item may carry ``"ranks": [0, 5, ...]`` (the ranks of the
         inventory copies shown); only the needed ``?rank=`` slices are fetched.
@@ -1079,15 +1134,16 @@ class MarketClient:
             is_arc, max_rank = self._arcane_meta(item_id)
             needed: Optional[tuple[int, ...]] = _needed_slices(ranks, max_rank) if is_arc else None
             key = (item_id, self.platform, 1 if self.crossplay else 0)
+            flight_key = (key, needed or ())
             with self._state_lock:
                 entry = self._mem.get(key)
                 if not force and entry is not None and entry.expires_at > now_wall:
                     if not is_arc or _slices_ok(entry.quote, needed or ()):
                         continue
-                if key in self._queued or key in self._flights:
+                if flight_key in self._queued or flight_key in self._flights:
                     continue
-                self._queued.add(key)
-            self._queue.put((key, slug, item_id, force, needed))
+                self._queued.add(flight_key)
+            self._queue.put((flight_key, slug, item_id, force, needed))
             queued += 1
         if queued:
             self._ensure_worker()
@@ -1162,9 +1218,9 @@ class MarketClient:
             try:
                 if task is None:
                     return
-                key, slug, item_id, force, ranks = task
+                flight_key, slug, item_id, force, ranks = task
                 with self._state_lock:
-                    self._queued.discard(key)
+                    self._queued.discard(flight_key)
                 try:
                     self.get_quote({"id": item_id, "slug": slug}, force=force, ranks=ranks)
                 except Exception as exc:  # pragma: no cover - defensive
@@ -1639,6 +1695,31 @@ def _slices_ok(q: Any, needed: Sequence[int]) -> bool:
     return bool(getattr(q, "arcane", False)) and set(needed) <= set(
         getattr(q, "arcane_slices", ()) or ()
     )
+
+
+def _supersedes(old: Any, new: Any) -> bool:
+    """F3: True when ``old`` is an arcane quote with every slice of ``new`` plus more.
+
+    Both quotes must be arcane with the same ``max_rank``.  Used to keep a fresh
+    fuller cached quote from being replaced by a narrower in-flight result
+    (e.g. ``(0, 5)`` by ``(0,)``).
+    """
+    if not (getattr(old, "arcane", False) and getattr(new, "arcane", False)):
+        return False
+    if getattr(old, "max_rank", None) != getattr(new, "max_rank", None):
+        return False
+    old_slices = set(getattr(old, "arcane_slices", ()) or ())
+    new_slices = set(getattr(new, "arcane_slices", ()) or ())
+    return old_slices > new_slices
+
+
+def _is_full_arcane(q: Any) -> bool:
+    """F3: True when an arcane quote already covers both rank-0 and max-rank slices."""
+    if not getattr(q, "arcane", False):
+        return False
+    max_rank = getattr(q, "max_rank", None)
+    full = {0, int(max_rank) if max_rank is not None else 5}
+    return full <= set(getattr(q, "arcane_slices", ()) or ())
 
 
 def _parse_retry_after(headers: Any) -> Optional[float]:
