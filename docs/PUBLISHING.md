@@ -78,28 +78,26 @@
   (не в git). `scripts/check_release.py` читает его, если файл есть, и ищет термины в публичных
 текстах. В CI этого файла нет — там работают общие шаблоны (email, `%USERPROFILE%`-пути и т.п.).
 
-## 4. Первый push в GitHub (делает владелец)
+## 4. GitHub-репозиторий (уже опубликован)
 
-Репозиторий создаётся **пустым** (без README/.gitignore/LICENSE), например `HavvFrame` (public).
-Имя аккаунта/организации подставьте своё.
+Репозиторий создан и опубликован: [FearkeCPO/HavvFrame](https://github.com/FearkeCPO/HavvFrame).
+В рабочем клоне `origin` уже указывает на него; ветка `main` и 57 тегов запушены 2026-12-22.
+Первый push сделан — `git init`, `git remote add origin` и подстановка `<USER>` из старых
+инструкций больше не нужны.
+
+Для нового клона:
 
 ```powershell
+git clone https://github.com/FearkeCPO/HavvFrame.git
 cd HavvFrame
-git init
-git branch -M main
-git add -A
-git status --short                 # просмотреть список файлов глазами
-# --- чек-лист PII ниже ---
-git commit -m "HavvFrame 0.8.3"
-git remote add origin https://github.com/<USER>/HavvFrame.git
-git push -u origin main
 ```
 
 Если git ещё не настроен: `git config user.name "..."`, `git config user.email "..."`.
 
-После пуша в GitHub: Settings → General → Description: «Warframe relic reward HUD: min Market
-price, ducats, inventory marks. EE.log + Windows OCR + AlecaFrame cache.»; Topics: `warframe`,
-`overlay`, `ocr`, `pyside6`; License должен определиться как MIT из `LICENSE`.
+Перед каждым push — чек-лист PII из §5. Если в настройках репозитория на GitHub ещё не заполнены
+поля: Settings → General → Description: «Warframe relic reward HUD: min Market price, ducats,
+inventory marks. EE.log + Windows OCR + AlecaFrame cache.»; Topics: `warframe`, `overlay`, `ocr`,
+`pyside6`; License должен определиться как MIT из `LICENSE`.
 
 ## 5. Чек-лист «не залить PII» (перед каждым push/релизом)
 
@@ -296,7 +294,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -Uninsta
 1. Проверить `README.md` (ссылки на `docs/screenshots/*` и публичные docs).
 2. Прогнать `scripts\release.ps1 -Version 0.8.3` на финальном коде (после всех правок), проверить
    `dist\HavvFrame-0.8.3-portable.zip`, `dist\HavvFrame-0.8.3-setup.exe`, `dist\SHA256SUMS.txt`.
-3. `git init` → `git add -A` → чек-лист PII → commit → push; тег `v0.8.3`; GitHub Release с
-   ассетами.
+3. Репозиторий уже инициализирован и опубликован (origin настроен): чек-лист PII (§5) →
+   `git add -A` → `git commit` → `git tag -a v0.8.3 -m "HavvFrame 0.8.3"` →
+   `git push origin main --tags` → GitHub Release с ассетами из `dist/` (см. §6).
 4. По желанию: проверить установщик на чистом ПК/друге (SmartScreen, ярлыки, деинсталляция),
    прогнать `pytest` из свежего клона.

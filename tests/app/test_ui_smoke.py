@@ -354,3 +354,44 @@ def test_other_buttons_still_wired(window, fake_controller):
     window._overlay_cb.setChecked(False)
     assert ("set_crossplay", True) in fake_controller.calls
     assert ("set_overlay_enabled", False) in fake_controller.calls
+
+
+# --------------------------------------------------------------------------- M1: ссылка GitHub Releases
+def test_m1_about_dialog_releases_link(qapp, monkeypatch):
+    """M1: в AboutDialog появилась #linkBtn «GitHub Releases»; старые проверки целы."""
+    from PySide6.QtCore import QUrl
+    from PySide6.QtWidgets import QLabel
+
+    from havvframe.core.links import RELEASES_URL
+    from havvframe.ui import dialogs as dialogs_mod
+    from havvframe.ui.dialogs import AboutDialog
+
+    opened = []
+
+    class _FakeDesktopServices:
+        @staticmethod
+        def openUrl(url):  # noqa: N802 - имя API Qt
+            opened.append(url)
+            return True
+
+    monkeypatch.setattr(dialogs_mod, "QDesktopServices", _FakeDesktopServices)
+
+    dlg = AboutDialog()
+    try:
+        btn = dlg._btn_releases
+        assert btn.objectName() == "linkBtn"
+        assert btn.text() == "GitHub Releases"
+        assert btn.toolTip() == RELEASES_URL
+        btn.click()
+        assert [url.toString() for url in opened] == [QUrl(RELEASES_URL).toString()]
+        # старые проверки AboutDialog после добавления ссылки не сломаны
+        assert len(ABOUT_CHANGELOG) == 3
+        assert f"v{__version__}" in dlg.changelog_text
+        for item in ABOUT_CHANGELOG:
+            assert item in dlg.changelog_text
+        texts = "\n".join(label.text() for label in dlg.findChildren(QLabel))
+        assert ABOUT_SAFETY in texts
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        qapp.processEvents()

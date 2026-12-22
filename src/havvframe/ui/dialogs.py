@@ -4,8 +4,8 @@ Both dialogs are pure presentation over plain data:
 
 * :class:`SelfCheckDialog` listens to ``controller.selfcheck_done`` and renders
   the list of check dicts produced by :mod:`havvframe.core.selfcheck`;
-* :class:`AboutDialog` shows the version, a short changelog and the safety
-  statement (no network, no external links required).
+* :class:`AboutDialog` shows the version, a short changelog, the safety
+  statement and a clickable link to GitHub Releases.
 
 ``format_checks_html`` / ``format_summary`` are module-level helpers so they can
 be unit-tested without instantiating a widget.  All check text is HTML-escaped
@@ -28,8 +28,8 @@ import html
 from string import Template
 from typing import Any, Optional, Sequence
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__
+from ..core.links import RELEASES_URL
 from ..core.selfcheck import overall_level, summary_counts
 from . import theme
 from .icons import make_app_icon
@@ -416,7 +417,8 @@ class AboutDialog(QDialog):
         self.setWindowTitle("О программе — HavvFrame")
         self.setWindowIcon(make_app_icon(64))
         self.setModal(True)
-        self.resize(600, 500)
+        # M1: + строка ссылки GitHub Releases — высота с запасом, чтобы контент не обрезался.
+        self.resize(600, 560)
         self.setStyleSheet(_DIALOG_FULL_STYLE)
 
         root = QVBoxLayout(self)
@@ -481,6 +483,17 @@ class AboutDialog(QDialog):
         credits.setObjectName("hint")
         credits.setWordWrap(True)
         root.addWidget(credits)
+
+        # M1: кликабельная ссылка на релизы (стиль #linkBtn приходит из DIALOG_QSS).
+        self._btn_releases = QPushButton("GitHub Releases")
+        self._btn_releases.setObjectName("linkBtn")
+        self._btn_releases.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_releases.setToolTip(RELEASES_URL)
+        _caps_display(self._btn_releases)
+        self._btn_releases.clicked.connect(
+            lambda _=False: QDesktopServices.openUrl(QUrl(RELEASES_URL))
+        )
+        root.addWidget(self._btn_releases, 0, Qt.AlignmentFlag.AlignLeft)
 
         root.addStretch(1)
         root.addWidget(_rule(soft=True))

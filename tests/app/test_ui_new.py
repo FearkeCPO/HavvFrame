@@ -3738,3 +3738,126 @@ def test_chip_normal_bottom_border_visible(qapp):
         assert img.pixel(x, height - 1) == border
         assert img.pixel(x, height - 2) == border
     assert img.pixel(width // 2, 0) == border  # верхняя кромка — та же рамка
+
+
+# --------------------------------------------------------------------------- M1: ссылки GitHub Releases
+class _OpenUrlRecorder:
+    """Подмена QDesktopServices.openUrl: копит QUrl и не трогает браузер/сеть."""
+
+    def __init__(self) -> None:
+        self.urls: list = []
+
+    def openUrl(self, url) -> bool:  # noqa: N802 - имя API Qt
+        self.urls.append(url)
+        return True
+
+    def strings(self) -> list[str]:
+        return [url.toString() for url in self.urls]
+
+
+def test_m1_links_constants():
+    from havvframe.core.links import RELEASES_URL, REPO_URL
+
+    assert REPO_URL == "https://github.com/FearkeCPO/HavvFrame"
+    assert RELEASES_URL == REPO_URL + "/releases"
+    assert RELEASES_URL == "https://github.com/FearkeCPO/HavvFrame/releases"
+
+
+def test_m1_settings_system_releases_button(new_window, monkeypatch):
+    from PySide6.QtCore import QUrl
+
+    from havvframe.core.links import RELEASES_URL
+    from havvframe.ui import pages_misc
+
+    rec = _OpenUrlRecorder()
+    monkeypatch.setattr(pages_misc, "QDesktopServices", rec)
+
+    w = new_window
+    w.show_page("settings")
+    page = w._settings_page
+    page.set_tab("system")
+    page.refresh_system_status()
+
+    btn = page._btn_releases
+    assert btn is not None
+    assert btn.objectName() == "linkBtn"
+    assert btn.text() == "GitHub Releases"
+    assert btn.toolTip() == RELEASES_URL
+    assert page._panels["system"].isHidden() is False
+    assert btn.isHidden() is False
+    # pinned B4: фиктивной «проверки обновлений» нет, строка осталась plain-текстом
+    assert not hasattr(page, "_btn_updates")
+    assert "<" not in page._updates_label.text() and ">" not in page._updates_label.text()
+
+    btn.click()
+    assert rec.strings() == [QUrl(RELEASES_URL).toString()]
+
+
+def test_m1_about_page_releases_button(new_window, monkeypatch):
+    from PySide6.QtCore import QUrl
+    from PySide6.QtWidgets import QLabel, QPushButton
+
+    from havvframe.core.links import RELEASES_URL
+    from havvframe.ui import pages_misc
+
+    rec = _OpenUrlRecorder()
+    monkeypatch.setattr(pages_misc, "QDesktopServices", rec)
+
+    w = new_window
+    w.show_page("about")
+    page = w._about_page
+    btn = page._about_releases_btn
+    assert btn.objectName() == "linkBtn"
+    assert btn.text() == "GitHub Releases"
+    assert btn.toolTip() == RELEASES_URL
+    assert btn.isHidden() is False
+    # кнопка — в карточке «ОБНОВЛЕНИЯ»
+    upd = next(lab for lab in page.findChildren(QLabel) if lab.text() == "ОБНОВЛЕНИЯ")
+    assert btn in upd.parentWidget().findChildren(QPushButton)
+
+    btn.click()
+    assert rec.strings() == [QUrl(RELEASES_URL).toString()]
+    # pinned B4: статичная строка обновлений и отсутствие «проверки» не тронуты
+    assert not hasattr(page, "_btn_updates")
+
+
+def test_m1_about_links_block_buttons(new_window, monkeypatch):
+    from PySide6.QtCore import QUrl
+    from PySide6.QtWidgets import QLabel, QPushButton
+
+    from havvframe.core.links import RELEASES_URL
+    from havvframe.ui import pages_misc
+    from havvframe.ui.pages_misc import _ABOUT_LINKS
+
+    rec = _OpenUrlRecorder()
+    monkeypatch.setattr(pages_misc, "QDesktopServices", rec)
+
+    # M1: первой в блоке идёт ссылка на релизы, старые три — на месте.
+    assert _ABOUT_LINKS[0] == ("GITHUB RELEASES", RELEASES_URL)
+    for pair in (
+        ("WARFRAME.MARKET", "https://warframe.market"),
+        ("EULA WARFRAME", "https://www.warframe.com/en/eula"),
+        ("ALECAFRAME FAQ", "https://docs.alecaframe.com/faq"),
+    ):
+        assert pair in _ABOUT_LINKS
+
+    w = new_window
+    w.show_page("about")
+    page = w._about_page
+    section = next(
+        lab for lab in page.findChildren(QLabel) if lab.text() == "БЕЗОПАСНОСТЬ И ССЫЛКИ"
+    )
+    card = section.parentWidget()
+    link_btns = [b for b in card.findChildren(QPushButton) if b.objectName() == "linkBtn"]
+    by_text: dict[str, list[QPushButton]] = {}
+    for b in link_btns:
+        by_text.setdefault(b.text(), []).append(b)
+    assert set(by_text) == {title for title, _ in _ABOUT_LINKS}
+
+    for title, url in _ABOUT_LINKS:
+        matches = by_text[title]
+        assert len(matches) == 1, title
+        assert matches[0].toolTip() == url
+        rec.urls.clear()
+        matches[0].click()
+        assert rec.strings() == [QUrl(url).toString()], title

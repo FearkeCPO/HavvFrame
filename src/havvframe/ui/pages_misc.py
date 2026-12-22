@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
 
 from .. import __version__
 from ..core.config import HUD_OFFSET_MAX, HUD_OFFSET_MIN
+from ..core.links import RELEASES_URL
 from ..core.paths import app_data_dir, logs_dir
 from . import theme
 from .data import ERA_RU, prime_collection
@@ -206,6 +207,16 @@ def _updates_text() -> str:
         f"Установлена версия {__version__}. Обновления ставятся вручную — "
         "скачай новый выпуск с GitHub Releases."
     )
+
+
+def _link_button(title: str, url: str) -> QPushButton:
+    """Кнопка-ссылка ``#linkBtn``: GOLD CAPS, курсор-рука, открывает *url* в браузере."""
+    btn = _caps(QPushButton(title))
+    btn.setObjectName("linkBtn")
+    btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    btn.setToolTip(url)
+    btn.clicked.connect(lambda _=False, u=url: QDesktopServices.openUrl(QUrl(u)))
+    return btn
 
 
 def _plural(n: int, one: str, few: str, many: str) -> str:
@@ -898,6 +909,9 @@ class SettingsPage(QWidget):
         self._updates_label.setWordWrap(True)
         self._updates_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         lu.addWidget(self._updates_label)
+        # M1: «GitHub Releases» в строке — теперь кликабельная ссылка (не _btn_updates).
+        self._btn_releases = _link_button("GitHub Releases", RELEASES_URL)
+        lu.addWidget(self._btn_releases, 0, Qt.AlignmentFlag.AlignLeft)
         pl.addWidget(cu)
 
         # OCR / Tesseract
@@ -1970,6 +1984,7 @@ def controller_cfg(controller: Any) -> Any:
 
 # --------------------------------------------------------------------------- about page
 _ABOUT_LINKS = (
+    ("GITHUB RELEASES", RELEASES_URL),
     ("WARFRAME.MARKET", "https://warframe.market"),
     ("EULA WARFRAME", "https://www.warframe.com/en/eula"),
     ("ALECAFRAME FAQ", "https://docs.alecaframe.com/faq"),
@@ -2073,6 +2088,8 @@ class AboutPage(QWidget):
         self._updates_label.setWordWrap(True)
         self._updates_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         l3.addWidget(self._updates_label)
+        self._about_releases_btn = _link_button("GitHub Releases", RELEASES_URL)
+        l3.addWidget(self._about_releases_btn, 0, Qt.AlignmentFlag.AlignLeft)
         l3.addWidget(_hairline(theme.BORDER_SOFT))
         row2 = QHBoxLayout()
         row2.setSpacing(8)
@@ -2130,11 +2147,7 @@ class AboutPage(QWidget):
         links = QHBoxLayout()
         links.setSpacing(18)
         for title, url in _ABOUT_LINKS:
-            lb = QPushButton(title)
-            lb.setObjectName("linkBtn")
-            lb.setCursor(Qt.CursorShape.PointingHandCursor)
-            lb.clicked.connect(lambda _=False, u=url: QDesktopServices.openUrl(QUrl(u)))
-            links.addWidget(lb)
+            links.addWidget(_link_button(title, url))
         links.addStretch(1)
         ls.addLayout(links)
         lic = QLabel("Шрифты Forum, Exo 2 и Fira Sans распространяются по лицензии SIL Open Font License.")
