@@ -60,7 +60,8 @@ Latest.
 - Артефакты: `HavvFrame-0.9.0-beta.1-portable.zip`, `HavvFrame-0.9.0-beta.1-setup.exe`,
   `dist/SHA256SUMS.txt`; тег `v0.9.0-beta.1`, GitHub **Pre-release** (не Latest).
 - `docs/ACCEPTANCE.md` §65, `docs/DESIGN.md`, README и PUBLISHING обновлены под бету;
-  финальная сборка и чистый клон — на релизном шаге (см. §65, `_TBD`).
+  финальная сборка, чистый клон, аудит и публикация Pre-release выполнены — результаты в
+  `docs/ACCEPTANCE.md` §65.
 
 ### Бета-ограничения
 

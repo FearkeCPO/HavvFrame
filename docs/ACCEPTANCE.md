@@ -2067,6 +2067,8 @@ stale=True`) → для rank-строки unit=None.
 
 ## 65. v0.9.0-beta.1 (2026-12-22): первая публичная бета — M1 (ссылки GitHub Releases), F3 (гонка срезов мистификаторов), рамка неактивных чипов
 
+**Итог:** релизная сборка, чистый клон, аудит и публикация GitHub Pre-release `v0.9.0-beta.1` выполнены.
+
 Первая публичная бета после 0.8.3. Заморозка фич: новых фич нет — закрыты три пункта
 (кликабельные ссылки GitHub Releases, гонка срезов мистификаторов, рамка неактивных `#chip`)
 плюс релизная подготовка под prerelease. Решения шага: версия **`0.9.0-beta.1`** (тег и
@@ -2166,8 +2168,10 @@ Release `v0.9.0-beta.1`), в `pyproject.toml` — PEP 440 **`0.9.0b1`**; пла�
 - **#chip:** регресс-тест `test_chip_normal_bottom_border_visible`; must-fix не
   зафиксировано.
 - **Версия/сборка:** `release.ps1` принимает prerelease, numeric `0.9.0.0`; `MinVersion`
-  поднят до Win11; `install.ps1` понимает beta-имена — проверка на релизном шаге
-  `_TBD (lead)_`.
+  поднят до Win11; `install.ps1` понимает beta-имена — regex из `scripts/install.ps1`
+  успешно распознал `HavvFrame-0.9.0-beta.1-portable.zip` как версию `0.9.0-beta.1`.
+  Установщик Inno собран; numeric `0.9.0.0` и `MinVersion` Win11 подготовлены в коде и
+  проверены сборкой; установщик не запускался.
 
 ### Тесты
 
@@ -2183,9 +2187,19 @@ Release `v0.9.0-beta.1`), в `pyproject.toml` — PEP 440 **`0.9.0b1`**; пла�
   — **итог 809 passed, 1 skipped, collected 810** (JUnit tests=810, errors=0); UI-файлы
   `test_ui_new.py` + `test_ui_smoke.py` — **99 passed**. Полный локальный прогон после всех
   правок — PASS.
-- Чистый клон — `_TBD (lead)_` (для v0.8.3 было 785 passed, 11 skipped).
+- Чистый клон (`git clone --depth 1 --branch main https://github.com/FearkeCPO/HavvFrame.git`
+  во временный каталог, HEAD `df7e668411e0e711fcaa0f9a285698ffa2a5863e`; `PYTHONPATH=<клон>/src`):
+  `pytest tests -p no:cacheprovider -q` — **exit 0, 799 passed, 11 skipped, collected 810**.
+  В клоне без gitignored Tesseract/research было 11 skipped (локально 1); предупреждение —
+  DeprecationWarning invalid escape sequence в `app.py`, не ошибка. `git status` чистый,
+  аудит прошёл. Для v0.8.3 было 785 passed, 11 skipped.
 - `sanitize_fixtures.py --check` — PASS; `check_release.py` — PASS (в т.ч. после правок
-  доков); повторный прогон на релизном шаге (чистый клон) — `_TBD (lead)_`.
+  доков). После сборки: `check_release.py --scan-dir build/release_stage/HavvFrame` — PASS
+  (exit 0; 554 файла; только известные предупреждения hardcoded drive path — не блокеры),
+  `sanitize_fixtures.py --check` — PASS (exit 0), `check_release.py` — PASS (exit 0;
+  146 текстовых файлов, 18 локальных PII-термов).
+  Повторно в чистом клоне: `sanitize_fixtures.py --check` — PASS и `check_release.py` —
+  PASS (0 локальных PII-термов, release-аудит пройден).
 - CI-фикс: `git diff --check` — PASS; `.github/workflows/ci.yml` — валидный YAML (структурная
   проверка, шаг OCR удалён без висящих `steps:`); устаревшая «best-effort установка русского OCR»
   из `docs/PUBLISHING.md` убрана. Повторный запуск run #4 на `65c8f26`: `vision + app` —
@@ -2194,14 +2208,47 @@ Release `v0.9.0-beta.1`), в `pyproject.toml` — PEP 440 **`0.9.0b1`**; пла�
 
 ### Артефакты 0.9.0-beta.1
 
-- `dist/HavvFrame-0.9.0-beta.1-portable.zip` — размер и SHA-256: `_TBD (lead)_`.
-- `dist/HavvFrame-0.9.0-beta.1-setup.exe` — размер и SHA-256: `_TBD (lead)_`.
-- `dist/SHA256SUMS.txt` — `_TBD (lead)_`.
-- `release.ps1 -Version 0.9.0-beta.1` (сборка: numeric `0.9.0.0`, `MinVersion` Win11) — `_TBD (lead)_`.
-- Stage-аудит `check_release.py --scan-dir build/release_stage/HavvFrame` — `_TBD (lead)_`.
-- Чистый клон (pytest в клоне) — `_TBD (lead)_`.
-- Тег `v0.9.0-beta.1`, push `main --tags`, GitHub Release — **Pre-release, не Latest** — `_TBD (lead)_`.
-- Архивирование 0.8.3 в `research/archive/0.8.3/` — `_TBD (lead)_`.
+- `dist/HavvFrame-0.9.0-beta.1-portable.zip` — 187 770 219 байт, SHA-256
+  `3dbab027b7bf13b82ee71faf846463d97ffe586289ad12789d60e69023d7f1cf`.
+- `dist/HavvFrame-0.9.0-beta.1-setup.exe` — 138 457 801 байт, SHA-256
+  `efd9164063898dc7e1c7a3ef209ea9eda6f32ef830d5e5a2beb582aea6fc5721`.
+- `dist/SHA256SUMS.txt` — 201 байт, содержит обе строки выше; совпал с локальным и
+  скачанным с GitHub; SHA-256 обоих ассетов фактически совпал.
+- `release.ps1 -Version 0.9.0-beta.1` (сборка: numeric `0.9.0.0`, `MinVersion` Win11) —
+  **exit code 0**, ~23:16–23:22 MSK 2026-12-22. В логе: `[OK] fixture audit passed`,
+  `[OK] release audit passed`, `[+] PII/fixture audit passed`, `[+] pytest passed`,
+  `[+] HavvFrame 0.9.0-beta.1 release artifacts:`. Созданы/обновлены `dist/HavvFrame`
+  (распакованная 0.9.0-beta.1), portable zip, setup exe, `SHA256SUMS.txt`; версия в
+  `pyproject.toml` — `0.9.0b1`, `__version__` — `0.9.0-beta.1`.
+- Stage-аудит `check_release.py --scan-dir build/release_stage/HavvFrame` — PASS (exit 0;
+  554 файла; только известные предупреждения hardcoded drive path — не блокеры).
+- Чистый клон (pytest в клоне) — PASS: 799 passed, 11 skipped, 810 collected (`df7e668`);
+  см. «Тесты».
+- Тег `v0.9.0-beta.1` — annotated, tag object `c62d422dc01f3ac1d4c028af3ce2d091c0980dcb`,
+  указывает на `df7e668411e0e711fcaa0f9a285698ffa2a5863e`; `git push origin main --tags`
+  выполнен. GitHub Release создан и опубликован: id `493485304`, title
+  `HavvFrame 0.9.0-beta.1`, URL
+  https://github.com/FearkeCPO/HavvFrame/releases/tag/v0.9.0-beta.1, published_at
+  `2026-12-22T20:26:07Z` (23:26:07 MSK), `draft=false`, `prerelease=true`,
+  `make_latest=false`; `/releases/latest` вернул 404 — **Pre-release, не Latest**.
+  Загружены 3 ассета (asset id: zip `923763323`, setup `923774447`, SHA256SUMS
+  `923783116`), state `uploaded`, размеры совпадают. Скачанные с GitHub ассеты
+  побайтно/по SHA-256 совпали с локальными; release page HTTP 200, содержит tag и
+  Pre-release; скачанный `SHA256SUMS.txt` равен локальному. GitHub Release description —
+  из `CHANGELOG.md` с SHA/требованиями/ограничениями.
+- Smoke: `dist/HavvFrame/HavvFrame.exe --debug` в изолированном временном окружении через
+  `HAVVFRAME_DATA_DIR`/`HAVVFRAME_CAPTURE_DIR`/`LOCALAPPDATA`/`APPDATA`/
+  `HAVVFRAME_INSTANCE_NAME` (реальные данные пользователя не менялись): через 12 с процесс
+  жив, окно с заголовком HavvFrame; в логе single-instance guard active, EE.log watcher,
+  DBWIN listener, AlecaFrame watcher; затем процесс закрыт. Это не заменяет чистую
+  Windows 11 VM.
+- Архивирование 0.8.3: перед перемещением SHA-256 `dist/HavvFrame-0.8.3-portable.zip` и
+  `dist/HavvFrame-0.8.3-setup.exe` совпали с историческими
+  (`6af7ab0517473aa98526f34fa352f4abea6c7681677c62fe5965bd0cf1360691` и
+  `c97ce38ef2e7633037924f85e27836ab373880864da327671de2e8f0109d7ae1`); оба перенесены в
+  `research/archive/0.8.3/`, туда же записан `SHA256SUMS.txt` 0.8.3 (189 байт). Эти пути,
+  вероятно, gitignored; `git status` после перемещения чистый. В `dist` теперь только
+  `HavvFrame/` и артефакты 0.9.0-beta.1.
 
 ### Риски / must-fix
 
@@ -2217,5 +2264,7 @@ Release `v0.9.0-beta.1`), в `pyproject.toml` — PEP 440 **`0.9.0b1`**; пла�
 - **Бета-ограничения:** Windows 10 не тестировалась/не гарантируется; EXE не подписан
   (SmartScreen → «Подробнее → Выполнить в любом случае»); автообновления нет (вручную с
   GitHub Releases); нужен интернет; GitHub **Pre-release** (не Latest).
-- **Ещё не сделано (релизный шаг, `_TBD (lead)_`):** чистый клон, сборка/размеры/SHA,
-  stage-аудит, тег/Pre-release, архивирование 0.8.3.
+- **Релиз выполнен:** сборка, чистый клон, аудит, тег и GitHub Pre-release — см. выше.
+  **После релиза остаётся:** smoke на чистой Windows 11 VM, мониторинг Issues, при
+  необходимости `beta.2`. Живой POST `perTrade:1` на WFM по-прежнему не проверялся и не
+  разрешён без отдельного явного согласия владельца.

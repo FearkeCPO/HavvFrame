@@ -82,8 +82,9 @@
 ## 4. GitHub-репозиторий (уже опубликован)
 
 Репозиторий создан и опубликован: [FearkeCPO/HavvFrame](https://github.com/FearkeCPO/HavvFrame).
-В рабочем клоне `origin` уже указывает на него; ветка `main` и 57 тегов запушены 2026-12-22.
-Тег `v0.9.0-beta.1` добавляется на релизном шаге (`git push origin main --tags`).
+В рабочем клоне `origin` уже указывает на него; ветка `main` и 58 тегов запушены 2026-12-22.
+Тег `v0.9.0-beta.1` создан и отправлен — annotated, указывает на `df7e668`
+(`git push origin main --tags`).
 Первый push сделан — `git init`, `git remote add origin` и подстановка `<USER>` из старых
 инструкций больше не нужны.
 
@@ -312,20 +313,32 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -Uninsta
   (`tests/app/test_ui_new.py` — 4, `test_ui_smoke.py` — 1), 1 — #chip (`test_ui_new.py`),
   1 — тест версии/«Что нового» (`test_beta_version_and_about_changelog_are_pinned`), 1 —
   регресс `AlecaFrameWatcher` (`test_watcher_retries_after_error_even_with_same_signature`).
-  Чистый клон — на релизном шаге (`docs/ACCEPTANCE.md` §65, `_TBD`).
+  Чистый клон — PASS: **799 passed, 11 skipped**, collected **810** (`df7e668`);
+  см. `docs/ACCEPTANCE.md` §65.
 
-## 10. Что осталось сделать вручную (владельцу)
+## 10. Что осталось сделать вручную после релиза 0.9.0-beta.1
 
-1. Проверить `README.md` (ссылки на `docs/screenshots/*` и публичные docs).
-2. Прогнать `scripts\release.ps1 -Version 0.9.0-beta.1` на финальном коде (после всех правок),
-   проверить `dist\HavvFrame-0.9.0-beta.1-portable.zip`, `dist\HavvFrame-0.9.0-beta.1-setup.exe`,
-   `dist\SHA256SUMS.txt`; stage-аудит `check_release.py --scan-dir build/release_stage/HavvFrame`;
-   чистый клон и финальный `pytest`.
-3. Репозиторий уже инициализирован и опубликован (origin настроен): чек-лист PII (§5) →
-   `git add -A` → `git commit -m "Release 0.9.0-beta.1"` →
-   `git tag -a v0.9.0-beta.1 -m "HavvFrame 0.9.0-beta.1"` → `git push origin main --tags` →
-   GitHub Release с ассетами из `dist/`: **Pre-release, не Latest** (см. §6).
-4. Скачать ассеты с GitHub и сверить SHA-256 с `SHA256SUMS.txt`
-   (`Get-FileHash <файл> -Algorithm SHA256`); на Windows 11 проверить установщик (SmartScreen →
-   «Подробнее → Выполнить в любом случае», ярлыки, деинсталляция) и portable-сборку.
-5. Архивировать артефакты 0.8.3 в `research/archive/0.8.3/` (вне git).
+**Релиз выполнен:** сборка `scripts\release.ps1 -Version 0.9.0-beta.1` (exit code 0), чистый
+клон, аудиты, тег `v0.9.0-beta.1`, GitHub **Pre-release** (не Latest), проверка скачанных с
+GitHub ассетов по SHA-256 и архивирование 0.8.3 в `research/archive/0.8.3/` — сделаны; факты
+и артефакты — `docs/ACCEPTANCE.md` §65. Повторно собирать, тегировать или публиковать
+бету1 не нужно.
+
+Осталось вручную:
+
+1. **Smoke на чистой Windows 11 VM.** Установщик ещё не запускался: проверить установку
+   (SmartScreen → «Подробнее → Выполнить в любом случае»), ярлыки и деинсталляцию;
+   portable-сборку; онбординг/selfcheck/инвентарь/реликвии/WFM. Локальный smoke
+   `dist\HavvFrame\HavvFrame.exe --debug` в изолированном окружении (процесс жив 12 с, окно
+   HavvFrame) — не замена VM.
+2. **Мониторить GitHub Issues** после публикации; при необходимости выпустить `beta.2`.
+3. **Не-блокеры:** скриншоты README — историческая галерея 0.8.3, для беты не пересняты
+   (можно оставить как есть или переснять отдельно); проверить ссылки `README.md` при
+   следующем проходе по докам. Живой POST `perTrade:1` на WFM не проверялся и не разрешён
+   без отдельного явного согласия владельца; LedgerX не хранит ранг; остальные известные
+   ограничения — в `docs/ACCEPTANCE.md` §65 и бета-ограничениях README.
+
+**Для следующего релиза (beta.2 / 0.9.0 / 1.0):** чек-лист сборки, версии, установщика и
+аудитов — §7, тега и GitHub Release — §6; перед стартом подтвердить его у владельца простым
+языком. Артефакты прошлых версий не коммитить в git; старые версии — в
+`research/archive/<version>/`.
