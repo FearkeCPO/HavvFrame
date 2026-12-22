@@ -1,4 +1,4 @@
-"""Warframe.Market page (0.8.0 «Warframe UI», round 2): account strip + «Мои ордера».
+"""Warframe.Market page (0.8.0 «Warframe UI»; 0.8.2 — поиск, сортировка, массовые действия).
 
 Экран построен как строгая таблица на холодном графите (ANALYSIS §5.2 + ревью раунда 1):
   * шапка как у остальных экранов: ``chrome.kicker`` «ТОРГОВЛЯ · WARFRAME.MARKET» →
@@ -22,6 +22,62 @@
     двухстрочные строки по схеме ANALYSIS (имя во всю ширину, meta-строка под ним)
     и компактная шапка «ПРЕДМЕТ … ДЕЙСТВИЯ», чтобы имя не сжималось до пары букв.
 
+0.8.2 (фидбек владельца) — тулбар над таблицей, виден только при входе и наличии ордеров:
+  * поиск ``#search`` (QLineEdit с clear-button): подстрока по всем словам запроса в
+    ru_name + en_name + slug/item_id; casefold, «ё»→«е», пунктуация/«_»/«-» = пробел.
+    Например «arg»/«bronco» находят русские строки через en_name/slug. Строки не
+    пересоздаются (setVisible) → найденный ордер сразу доступен для Скрыть/Продано/…
+    Работает вместе с чипами ВСЕ/ВИДИМЫЕ/СКРЫТЫЕ и сортировкой.
+  * сортировка ``#sort`` (QComboBox): «Как на WFM» (исходный порядок ответа, новые
+    сверху; по умолчанию), «Цена: дешевле → дороже», «Цена: дороже → дешевле»,
+    «Сначала старые», «Сначала новые». Сортировка действует ВНУТРИ групп «ПРАЙМ ХЛАМ»
+    и «ДРУГОЕ» (порядок групп не меняется). «Старые/новые» — по ``createdAt`` (WFM v2);
+    если timestamp нет ни у одного ордера — fallback по порядку списка WFM (новые
+    первыми, поэтому «сначала старые» = reversed). Выбор сохраняется при обновлении.
+  * массовые действия в строке сводки: «Скрыть всё» (#orderBtn) и «Отменить всё»
+    (#orderDanger). MF1 (UX-раунд 4): действуют на ПОКАЗАННЫЕ строки (поиск + фильтр):
+    ``_bulk_targets("hide")`` = видимые среди показанных; ``_bulk_targets("cancel")`` =
+    все показанные; ``_order_rows``/``isHidden`` — источник истины. Кнопки disabled,
+    если по показанным нечего делать (пустой фильтр/поиск → обе; «СКРЫТЫЕ» без
+    видимых → hide disabled). Оба действия в два клика: armed-текст адаптивный —
+    без поиска/фильтра «Точно скрыть все N?» / «Точно отменить все N?», с активным
+    поиском/фильтром «Точно скрыть N видимый/видимых?» / «Точно отменить N
+    показанный/показанных?» (авто-сброс через 4 с). Tooltip явно говорит область
+    («среди показанных (поиск/фильтр)») и необратимость cancel («сняты с
+    Warframe.Market необратимо»). На время работы кнопки disabled, в сводке прогресс
+    «Скрываю ордера… 2 из 3» (total = число показанных целей). Контроллер:
+    ``market_hide_all_orders(ids)`` / ``market_cancel_all_orders(ids)`` (batch-воркер
+    ~3 записи/с, прогресс ``batch_progress``, итог ``orders_bulk_done`` + notice/error
+    + refresh); если batch-метода нет — fallback на одиночные ``market_update_order`` /
+    ``market_delete_order``; если нет и их — спокойное сообщение, без падения.
+  * сводка (MF2 + MF3 раунда 4b): при активном поиске/фильтре базовая часть НЕ
+    показывается (иначе не влезала на 1000/1130) — только релевантное: поиск +
+    фильтр ≠ all → «найдено во всех: N · показано: M» (совпадения по всем ордерам
+    без фильтра); поиск при фильтре all → «найдено: N»; только фильтр →
+    «показано: M». Базовые счётчики «ордеров на продажу: T · видимых: V · скрытых: H»
+    — только без поиска/фильтра (как раньше). Полный разбор (база + показано/
+    найдено + запрос + имя фильтра) — в tooltip `_orders_summary`. Измерено на
+    1000×660 и 1130×780: idle/search/filter/search+filter × idle/hide-armed/
+    cancel-armed — summary.width()==sizeHint(), кнопки не обрезаны, gap > 0,
+    правый край = контент; скрывать базу на armed не понадобилось.
+  * пустое состояние (MF2): нет совпадений по всем → «Ничего не найдено по запросу
+    «…»» + «Сбросить поиск»; совпадения есть, но фильтр их скрыл → «В этом фильтре
+    совпадений нет» + «Искать во всех» (снимает фильтр, запрос сохраняет) +
+    «Сбросить поиск»; фильтр без поиска пуст → «В ЭТОМ ФИЛЬТРЕ ОРДЕРОВ НЕТ» +
+    «Показать все». Шапка таблицы и заголовки групп при нуле результатов скрываются.
+  * свойства строки для тестов: ``orderId``, ``orderPrice``, ``orderHidden``,
+    ``searchText`` (нормализованный haystack), ``groupKey``; хуки: ``_search``,
+    ``_sort_combo``, ``_order_sort``, ``_btn_hide_all``, ``_btn_cancel_all``,
+    ``_bulk_busy``, ``_bulk_armed``, ``_no_results_label``, ``_no_results_btn``,
+    ``_no_results_all_btn``, ``_no_results_mode``, ``_order_counts``,
+    ``_bulk_targets``, ``_bulk_scope_active``, ``_bulk_armed_label``,
+    ``_apply_order_filter``, ``_no_results_action``, ``_no_results_all_action``.
+    ``_no_results_btn`` — основная кнопка как раньше («Сбросить поиск» в поисковых
+    случаях, «Показать все» у пустого фильтра); ``_no_results_all_btn`` — новая
+    «Искать во всех» (видна только в случае «совпадения скрыты фильтром»).
+    При поиске/фильтре `_orders_summary.toolTip()` содержит полный разбор
+    (базовые счётчики + «Показано: M из T» + найдено/запрос/фильтр).
+
 Логика 0.4.x сохранена: только GET /v2/orders/my; «Продано» открывает
 ``SoldDialog``, «Изменить» — ``SellDialog``, «Отменить» — подтверждение inline
 (второй клик, авто-сброс через 4 с), «Скрыть/Показать» — ``market_update_order``.
@@ -39,20 +95,23 @@
 #marketSummary, #tableHeadCell, #orderName, #orderRank, #orderPrice, #orderQty,
 #orderIcon, #orderRule, #marketEmptyHint + fallback #marketKicker (только если
 chrome.py недоступен) + минимальный override #tableHead (padding 0: отступы
-раскладывает строка).  Стили кнопок строки (#orderSold/#orderBtn/#orderDanger),
-их hover и armed-состояние «Точно отменить?» — целиком из theme.QSS (round 2),
-локально не дублируются.  ``chrome.kicker`` / ``chrome.GoldRule`` используются,
-если chrome.py доступен; иначе — локальный fallback.
+раскладывает строка) и ``#orderBtn[armed="true"]`` (armed-вид «Скрыть всё»).
+Стили кнопок строки (#orderSold/#orderBtn/#orderDanger), их hover и armed-состояние
+«Точно отменить?» — целиком из theme.QSS (round 2), локально не дублируются.
+``chrome.kicker`` / ``chrome.GoldRule`` используются, если chrome.py доступен;
+иначе — локальный fallback.
 """
 from __future__ import annotations
 
 import html
+from datetime import datetime, timezone
 from string import Template
 from typing import Any, Callable, Optional, Sequence
 
 from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QCursor, QFont, QFontMetrics, QPainter, QPalette
 from PySide6.QtWidgets import (
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -105,6 +164,19 @@ _ARM_RESET_MS = 4000
 #: не сжимается до «Зефир П…».  При 1130–1200 px — строгая таблица с #tableHead.
 _COMPACT_BELOW = 880
 
+# ---- 0.8.2: сортировка, поиск (RU + EN), массовые действия --------------------
+#: Пункты #sort. «wf» — исходный порядок ответа WFM (новые сверху), его же отдаёт
+#: ``my_sell_orders()``; «oldest/newest» — по ``createdAt`` (WFM v2), а если timestamp
+#: не пришёл ни у одного ордера — по порядку списка WFM (новые первыми → oldest = reversed).
+_ORDER_SORTS: list[tuple[str, str]] = [
+    ("wf", "Как на WFM"),
+    ("price_asc", "Цена: дешевле → дороже"),
+    ("price_desc", "Цена: дороже → дешевле"),
+    ("oldest", "Сначала старые"),
+    ("newest", "Сначала новые"),
+]
+_BULK_ARM_RESET_MS = 4000
+
 #: 0.8.0 — локальные роли экрана «Мои ордера» (и минимальные override'ы ролей темы).
 #: Подмешиваются к общему QSS только на этой странице (``self.setStyleSheet``).
 _LOCAL_QSS = Template(
@@ -151,6 +223,9 @@ QLabel#marketEmptyHint {
     font-family: $STACK_BODY; color: $TEXT_MUTED; font-size: 12px; font-weight: 400;
 }
 QFrame#orderRule { background: $BORDER; border: none; }
+/* «Точно скрыть все N?» — armed-состояние ghost-кнопки «Скрыть всё» (локальный state;
+   для «Отменить всё» armed-вид #orderDanger[armed="true"] уже задан в theme.QSS). */
+QPushButton#orderBtn[armed="true"] { background: $GOLD_SURFACE; color: $GOLD_BRIGHT; }
 /* Кнопки строки (#orderSold/#orderBtn/#orderDanger), их hover и armed-состояние
    «Точно отменить?» задаёт theme.QSS (0.8.0 round 2) — локально не дублируем. */
 """
@@ -195,6 +270,72 @@ def _gold_rule() -> QWidget:
     line.setFixedHeight(1)
     line.setStyleSheet(f"background: {theme.BORDER_GOLD}; border: none;")
     return line
+
+
+# --------------------------------------------------------------------------- 0.8.2: search / sort helpers
+def _order_price(order: Any) -> int:
+    """Цена ордера в платине (int); мусор → 0 (для сортировки)."""
+    try:
+        return int(order.get("platinum") or 0)
+    except (AttributeError, TypeError, ValueError):
+        return 0
+
+
+def _order_created_ts(order: Any) -> Optional[float]:
+    """``createdAt`` (WFM v2, ISO-8601) / epoch → секунды; ``None``, если поля нет/не разобрать.
+
+    WFM отдаёт ``createdAt``/``updatedAt`` в ISO с ``Z``; на всякий случай понимаем и
+    числовой epoch (секунды или миллисекунды) и имена ``created_at``/``created``.
+    """
+    if not isinstance(order, dict):
+        return None
+    for key in ("createdAt", "created_at", "created"):
+        raw = order.get(key)
+        if raw is None or raw == "":
+            continue
+        if isinstance(raw, (int, float)):
+            value = float(raw)
+            return value / 1000.0 if value > 1e11 else value
+        text = str(raw).strip()
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except Exception:  # noqa: BLE001 - not ISO; maybe numeric string
+            try:
+                value = float(text)
+                return value / 1000.0 if value > 1e11 else value
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _norm_search(text: Any) -> str:
+    """Нормализация для поиска RU/EN: casefold, «ё»→«е», пунктуация/«_»/«-» → пробелы."""
+    s = str(text or "").casefold().replace("ё", "е")
+    for ch in ("_", "-", ":", "(", ")", "/", "\\", ".", ",", "«", "»", '"', "'", "—", "–"):
+        s = s.replace(ch, " ")
+    return " ".join(s.split())
+
+
+def _search_matches(haystack: str, query: str) -> bool:
+    """Все слова нормализованного запроса должны встретиться в haystack (AND)."""
+    tokens = query.split()
+    return bool(tokens) and all(tok in haystack for tok in tokens)
+
+
+def _ru_plural(n: int, one: str, few: str, many: str) -> str:
+    """Русская форма слова для числа N: 1 видимый / 2 видимых / 5 видимых."""
+    try:
+        n = abs(int(n))
+    except (TypeError, ValueError):
+        return many
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if 2 <= n % 10 <= 4 and not (12 <= n % 100 <= 14):
+        return few
+    return many
 
 
 class _ElidedLabel(QLabel):
@@ -330,7 +471,21 @@ class MarketPage(QWidget):
         self._order_filter = "all"
         self._filter_buttons: dict[str, QPushButton] = {}
         self._group_headers: list[QWidget] = []
-        self._filter_empty: Optional[QLabel] = None
+        self._table_head: Optional[QWidget] = None
+        self._no_results: Optional[QWidget] = None
+        self._no_results_label: Optional[QLabel] = None
+        self._no_results_btn: Optional[QPushButton] = None
+        self._no_results_all_btn: Optional[QPushButton] = None
+        self._no_results_mode = ""
+        # 0.8.2: поиск (RU/EN), сортировка, массовые действия
+        self._search_query = ""
+        self._order_sort = "wf"
+        self._order_counts: tuple[int, int, int] = (0, 0, 0)
+        self._bulk_busy = ""
+        self._bulk_armed: Optional[str] = None
+        self._bulk_timer = QTimer(self)
+        self._bulk_timer.setSingleShot(True)
+        self._bulk_timer.timeout.connect(self._reset_bulk_arm)
         self._compact = False
         self._last_state: dict[str, Any] = {}
         self._sell_dialog: Optional[Any] = None
@@ -347,6 +502,18 @@ class MarketPage(QWidget):
             controller.account_changed.connect(self._on_account_changed)
         except Exception:  # noqa: BLE001 - fake controllers in tests may lack the signal
             pass
+        # 0.8.2: итог/прогресс массовых «Скрыть всё»/«Отменить всё» (у fake-контроллеров
+        # этих сигналов может не быть — тогда UI завершает busy сам после вызова).
+        for sig_name, slot in (
+            ("orders_bulk_done", self._on_bulk_done),
+            ("batch_progress", self._on_bulk_progress),
+        ):
+            sig = getattr(controller, sig_name, None)
+            if sig is not None:
+                try:
+                    sig.connect(slot)
+                except Exception:  # noqa: BLE001
+                    pass
         icons = getattr(controller, "icons", None)
         if icons is not None:
             try:
@@ -545,17 +712,38 @@ class MarketPage(QWidget):
         op = QVBoxLayout(orders_panel)
         op.setContentsMargins(0, 0, 0, 0)
         op.setSpacing(8)
-        # summary line + visibility filter chips (#chip, active — gold frame + underline)
-        self._summary_bar = QWidget()
-        sb = QHBoxLayout(self._summary_bar)
-        sb.setContentsMargins(0, 0, 0, 0)
-        sb.setSpacing(8)
-        self._orders_summary = QLabel("")
-        self._orders_summary.setObjectName("marketSummary")
-        self._orders_summary.setVisible(False)
-        _caps(self._orders_summary)
-        sb.addWidget(self._orders_summary, 0, Qt.AlignmentFlag.AlignVCenter)
-        sb.addStretch(1)
+
+        # --- toolbar (0.8.2): поиск RU/EN (#search + clear-button) · сортировка (#sort)
+        #     · чипы видимости (#chip). Скрыта, пока ордеров нет / не вошёл. ------------
+        self._toolbar = QWidget()
+        tl = QHBoxLayout(self._toolbar)
+        tl.setContentsMargins(0, 0, 0, 0)
+        tl.setSpacing(8)
+        self._search = QLineEdit()
+        self._search.setObjectName("search")
+        self._search.setClearButtonEnabled(True)
+        # короткий placeholder влезает в поле на 1000 px (230 px); полное пояснение — в тултипе
+        self._search.setPlaceholderText("Поиск: название (RU/EN)…")
+        self._search.setToolTip(
+            "Поиск по русскому и английскому названию предмета (и slug); «ё» = «е»"
+        )
+        self._search.setMinimumWidth(150)
+        self._search.textChanged.connect(self._on_search_changed)
+        tl.addWidget(self._search, 1)
+        self._sort_combo = QComboBox()
+        self._sort_combo.setObjectName("sort")
+        self._sort_combo.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._sort_combo.setToolTip(
+            "Сортировка ордеров внутри групп «Прайм хлам» / «Другое». "
+            "«Как на WFM» — порядок ответа Warframe.Market (новые сверху)"
+        )
+        for sort_key, sort_label in _ORDER_SORTS:
+            self._sort_combo.addItem(sort_label, sort_key)
+        sort_index = self._sort_combo.findData(self._order_sort)
+        if sort_index >= 0:
+            self._sort_combo.setCurrentIndex(sort_index)
+        self._sort_combo.currentIndexChanged.connect(self._on_sort_changed)
+        tl.addWidget(self._sort_combo, 0, Qt.AlignmentFlag.AlignVCenter)
         self._chips_bar = QWidget()
         cb = QHBoxLayout(self._chips_bar)
         cb.setContentsMargins(0, 0, 0, 0)
@@ -568,8 +756,39 @@ class MarketPage(QWidget):
             chip.clicked.connect(lambda _=False, k=key: self._set_order_filter(k))
             self._filter_buttons[key] = chip
             cb.addWidget(chip, 0, Qt.AlignmentFlag.AlignVCenter)
-        self._chips_bar.setVisible(False)
-        sb.addWidget(self._chips_bar, 0, Qt.AlignmentFlag.AlignVCenter)
+        tl.addWidget(self._chips_bar, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._toolbar.setVisible(False)
+        op.addWidget(self._toolbar)
+
+        # --- summary line + bulk actions (0.8.2): «Скрыть всё» / «Отменить всё» --------
+        self._summary_bar = QWidget()
+        sb = QHBoxLayout(self._summary_bar)
+        sb.setContentsMargins(0, 0, 0, 0)
+        sb.setSpacing(8)
+        self._orders_summary = QLabel("")
+        self._orders_summary.setObjectName("marketSummary")
+        self._orders_summary.setVisible(False)
+        _caps(self._orders_summary)
+        sb.addWidget(self._orders_summary, 0, Qt.AlignmentFlag.AlignVCenter)
+        sb.addStretch(1)
+        self._btn_hide_all = QPushButton("Скрыть всё")
+        self._btn_hide_all.setObjectName("orderBtn")
+        self._btn_hide_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_hide_all.setToolTip(
+            "Скрыть все видимые ордера с Warframe.Market (останутся в списке)"
+        )
+        self._btn_hide_all.clicked.connect(lambda _=False: self._bulk_clicked("hide"))
+        _caps(self._btn_hide_all)
+        sb.addWidget(self._btn_hide_all, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._btn_cancel_all = QPushButton("Отменить всё")
+        self._btn_cancel_all.setObjectName("orderDanger")
+        self._btn_cancel_all.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_cancel_all.setToolTip(
+            "Отменить все ордера на продажу — удалить с Warframe.Market (в два клика)"
+        )
+        self._btn_cancel_all.clicked.connect(lambda _=False: self._bulk_clicked("cancel"))
+        _caps(self._btn_cancel_all)
+        sb.addWidget(self._btn_cancel_all, 0, Qt.AlignmentFlag.AlignVCenter)
         self._summary_bar.setVisible(False)
         op.addWidget(self._summary_bar)
         self._orders_scroll = QScrollArea()
@@ -610,6 +829,11 @@ class MarketPage(QWidget):
             b.setProperty("active", k == key)
             b.style().unpolish(b)
             b.style().polish(b)
+        # MF1: доступность массовых кнопок зависит от показанных строк — обновляем и при смене вкладки
+        try:
+            self._update_bulk_buttons()
+        except Exception:  # noqa: BLE001
+            pass
 
     # ------------------------------------------------------------------ actions
     def _show_login_help(self) -> None:
@@ -653,6 +877,8 @@ class MarketPage(QWidget):
                 pass
 
     def _refresh_clicked(self) -> None:
+        if self._bulk_busy:
+            return  # не перечитываем список посреди массового действия
         fn = getattr(self._controller, "refresh_my_orders", None)
         if callable(fn):
             try:
@@ -663,6 +889,9 @@ class MarketPage(QWidget):
 
     # ------------------------------------------------------------------ state
     def _on_account_changed(self) -> None:
+        # Страховка для контроллеров без orders_bulk_done: снять busy по общему сигналу.
+        if self._bulk_busy and getattr(self._controller, "orders_bulk_done", None) is None:
+            self._finish_bulk()
         self.refresh_account_ui()
 
     def on_show(self) -> None:
@@ -707,7 +936,9 @@ class MarketPage(QWidget):
         if not available:
             self._status.setText("Аккаунт Warframe.Market недоступен в этой сборке.")
             self._set_account_badge("НЕДОСТУПЕН", "danger")
-            self._render_orders({})
+            # 0.8.2 fix: передаём available=False явно, иначе {} трактовался как «просто не вошёл»
+            # и вместо «МОДУЛЬ АККАУНТА НЕДОСТУПЕН» показывалась подсказка входа.
+            self._render_orders({"available": False, "logged_in": False})
             return
         if logged:
             name = html.escape(str(state.get("name") or "аккаунт"))
@@ -769,51 +1000,454 @@ class MarketPage(QWidget):
         self._apply_order_filter()
 
     def _apply_order_filter(self) -> None:
-        """Скрыть строки/заголовки групп, не прошедшие фильтр; показать пустой фильтр."""
+        """Видимость строк: поиск (RU/EN) + чипы ВСЕ/ВИДИМЫЕ/СКРЫТЫЕ (0.8.2; MF2 раунда 4).
+
+        Строки не пересоздаются: скрываем/показываем их и заголовки групп, чтобы
+        найденный ордер сразу оставался с живыми кнопками «Скрыть/Продано/…».
+        Считаем совпадения по ВСЕМ ордерам (``matched_all``, без учёта фильтра) и
+        показанные (``shown``): если совпадения есть, но их нет в текущем фильтре —
+        пустое состояние «В этом фильтре совпадений нет» + «Искать во всех» (MF2).
+        Массовые кнопки и сводка пересчитываются по ПОКАЗАННЫМ строкам (MF1).
+        """
+        try:
+            self._disarm_bulk()  # смена поиска/фильтра сбрасывает armed-подтверждение
+        except Exception:  # noqa: BLE001
+            pass
         key = self._order_filter
+        query = _norm_search(self._search_query)
         shown = 0
-        groups_seen: set[str] = set()
+        matched_all = 0
+        group_counts: dict[str, int] = {}
         for row in self._order_rows:
             try:
                 hidden = bool(row.property("orderHidden"))
-                show = key == "all" or (hidden if key == "hidden" else not hidden)
+                vis_ok = key == "all" or (hidden if key == "hidden" else not hidden)
+                q_ok = (not query) or _search_matches(
+                    str(row.property("searchText") or ""), query
+                )
+                if q_ok:
+                    matched_all += 1  # совпадения по всем ордерам, без учёта фильтра
+                show = vis_ok and q_ok
                 row.setVisible(show)
                 if show:
                     shown += 1
-                    groups_seen.add(str(row.property("groupKey") or ""))
+                    gkey = str(row.property("groupKey") or "")
+                    group_counts[gkey] = group_counts.get(gkey, 0) + 1
             except Exception:  # noqa: BLE001 - row may be mid-rebuild
                 pass
         for header in self._group_headers:
             try:
-                header.setVisible(str(header.property("groupKey") or "") in groups_seen)
+                gkey = str(header.property("groupKey") or "")
+                n = group_counts.get(gkey, 0)
+                lab = getattr(header, "_title_label", None)
+                title = str(getattr(header, "_group_title", "") or "")
+                if lab is not None and title:
+                    lab.setText(f"{title} — {n}")  # счётчик = сколько строк показано
+                header.setVisible(n > 0)
             except Exception:  # noqa: BLE001
                 pass
-        if self._filter_empty is not None:
+        try:
+            if self._table_head is not None:
+                self._table_head.setVisible(shown > 0)
+        except Exception:  # noqa: BLE001
+            pass
+        self._update_no_results(shown, query, key, matched_all)
+        self._update_summary(shown, matched_all)
+        self._update_bulk_buttons()
+
+    def _update_no_results(self, shown: int, query: str, filter_key: str, matched_all: int) -> None:
+        """Пустое состояние поиска/фильтра (MF2): различаем «нет совпадений» и «не в этом фильтре».
+
+        * нет совпадений по всем ордерам → «Ничего не найдено по запросу «…»» + «Сбросить поиск»;
+        * совпадения есть, но фильтр их скрыл → «В этом фильтре совпадений нет» +
+          «Искать во всех» (снять фильтр, запрос сохранить) + «Сбросить поиск»;
+        * фильтр без поиска пуст → «В ЭТОМ ФИЛЬТРЕ ОРДЕРОВ НЕТ» + «Показать все».
+        """
+        if self._no_results is None or self._no_results_label is None or self._no_results_btn is None:
+            return
+        all_btn = getattr(self, "_no_results_all_btn", None)
+        try:
+            for b in (self._no_results_btn, all_btn):
+                if b is not None:
+                    b.setVisible(False)
+            if shown > 0:
+                self._no_results.setVisible(False)
+                self._no_results_mode = ""
+                return
+            if query:
+                raw = self._search_query.strip()
+                disp = raw if len(raw) <= 32 else raw[:31].rstrip() + "…"
+                self._no_results_btn.setText("Сбросить поиск")
+                self._no_results_btn.setVisible(True)
+                if matched_all > 0 and filter_key != "all":
+                    self._no_results_label.setText("В этом фильтре совпадений нет")
+                    if all_btn is not None:
+                        all_btn.setText("Искать во всех")
+                        all_btn.setVisible(True)
+                    self._no_results_mode = "search_filter"
+                else:
+                    self._no_results_label.setText(f"Ничего не найдено по запросу «{disp}»")
+                    self._no_results_mode = "search"
+            elif filter_key != "all":
+                self._no_results_label.setText("В ЭТОМ ФИЛЬТРЕ ОРДЕРОВ НЕТ")
+                self._no_results_btn.setText("Показать все")
+                self._no_results_btn.setVisible(True)
+                self._no_results_mode = "filter"
+            else:
+                self._no_results.setVisible(False)
+                self._no_results_mode = ""
+                return
+            self._no_results.setVisible(True)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _no_results_action(self) -> None:
+        """Кнопка пустого состояния: «Сбросить поиск» / «Показать все»."""
+        if self._no_results_mode in ("search", "search_filter"):
+            self._reset_search(apply=True)
+        elif self._no_results_mode == "filter":
+            self._set_order_filter("all")
+
+    def _no_results_all_action(self) -> None:
+        """«Искать во всех» (MF2): снять фильтр ВСЕ/ВИДИМЫЕ/СКРЫТЫЕ, поисковый запрос сохранить."""
+        if self._no_results_mode == "search_filter":
+            self._set_order_filter("all")
+
+    # ---- 0.8.2: поиск (RU/EN) + сортировка + массовые действия ---------------------
+    def _on_search_changed(self, text: str) -> None:
+        self._search_query = str(text or "").strip()
+        self._apply_order_filter()
+
+    def _reset_search(self, *, apply: bool = False) -> None:
+        """Очистить строку поиска (без сигнала) и запрос; apply=True — сразу перефильтровать."""
+        try:
+            self._search.blockSignals(True)
+            self._search.clear()
+            self._search.blockSignals(False)
+        except Exception:  # noqa: BLE001
+            pass
+        self._search_query = ""
+        if apply:
+            self._apply_order_filter()
+
+    def _on_sort_changed(self, index: int) -> None:
+        try:
+            key = str(self._sort_combo.itemData(index) or "wf")
+        except Exception:  # noqa: BLE001
+            key = "wf"
+        if key == self._order_sort:
+            return
+        self._order_sort = key
+        if self._last_state and self._order_rows:
+            # перестроить строки в новом порядке; поиск/фильтр — из состояния
+            self._render_orders(self._last_state)
+
+    def _sorted_group(self, group: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Порядок строк внутри группы; сами группы остаются «ПРАЙМ ХЛАМ» → «ДРУГОЕ»."""
+        key = self._order_sort
+        if key == "price_asc":
+            return sorted(group, key=_order_price)
+        if key == "price_desc":
+            return sorted(group, key=_order_price, reverse=True)
+        if key in ("oldest", "newest"):
+            stamps = [_order_created_ts(o) for o in group]
+            if group and all(ts is not None for ts in stamps):
+                order = sorted(
+                    range(len(group)), key=lambda i: stamps[i] or 0.0, reverse=(key == "newest")
+                )
+                return [group[i] for i in order]
+            # createdAt нет (фикстуры/старый ответ): WFM /v2/orders/my отдаёт новые первыми
+            return list(group) if key == "newest" else list(reversed(group))
+        return list(group)  # "wf": как пришло от WFM (новые сверху)
+
+    def _order_search_haystack(self, order: dict[str, Any]) -> str:
+        """Нормализованный текст строки для поиска: ru_name + en_name + slug/item_id."""
+        item_id = str(order.get("itemId") or order.get("item_id") or "")
+        info = _order_item_info(self._controller, item_id)
+        parts = [
+            str(info.get(k) or "") for k in ("ru_name", "en_name", "name", "slug", "url_name", "id")
+        ]
+        parts.append(item_id)
+        return _norm_search(" ".join(p for p in parts if p))
+
+    def _update_summary(self, shown: Optional[int] = None, matched_all: Optional[int] = None) -> None:
+        """Сводка (0.8.2; MF2 + MF3 раунда 4b).
+
+        MF3: при активном поиске/фильтре базовая часть («ордеров на продажу: N ·
+        видимых: … · скрытых: …») НЕ показывается — только релевантное, чтобы строка
+        не обрезалась на 1000/1130 px:
+          * поиск + фильтр ≠ all → «найдено во всех: N · показано: M»;
+          * поиск при фильтре all → «найдено: N»;
+          * только фильтр → «показано: M»;
+          * без поиска/фильтра → базовая часть, как раньше.
+        Полный разбор (база + поиск/фильтр) всегда лежит в tooltip сводки.
+        """
+        if self._bulk_busy:
+            return  # во время массового действия в строке — прогресс
+        total, vis, hid = self._order_counts
+        if total <= 0:
+            self._orders_summary.setToolTip("")
+            self._set_summary("")
+            return
+        if shown is None:
+            shown = total
+        base = f"ордеров на продажу: {total} · видимых: {vis} · скрытых: {hid}"
+        query = _norm_search(self._search_query)
+        filter_active = self._order_filter != "all"
+        if query:
+            matches = shown if matched_all is None else matched_all
+            if filter_active:
+                text = f"найдено во всех: {matches} · показано: {shown}"
+            else:
+                text = f"найдено: {matches}"
+        elif filter_active:
+            text = f"показано: {shown}"
+        else:
+            text = base
+        # tooltip: полный разбор (база + что именно ищется/фильтруется)
+        tip = base
+        if query or filter_active:
+            tip += f"\nПоказано: {shown} из {total}"
+            if query:
+                raw = self._search_query.strip()
+                disp = raw if len(raw) <= 40 else raw[:39].rstrip() + "…"
+                match_word = "найдено во всех" if filter_active else "найдено"
+                tip += f" · {match_word}: {matches if query else shown} · поиск: «{disp}»"
+            if filter_active:
+                fname = {"visible": "ВИДИМЫЕ", "hidden": "СКРЫТЫЕ"}.get(self._order_filter, self._order_filter)
+                tip += f" · фильтр: {fname}"
+        self._orders_summary.setToolTip(tip)
+        self._set_summary(text)
+
+    def _bulk_scope_active(self) -> bool:
+        """Активен ли поиск/фильтр: тогда массовые действуют на «показанные», а не на все."""
+        return bool(_norm_search(self._search_query)) or self._order_filter != "all"
+
+    def _bulk_targets(self, action: str) -> list[str]:
+        """id ордеров для массового действия (MF1: только ПОКАЗАННЫЕ — поиск + фильтр).
+
+        Показанные = строки с ``row.isHidden() == False`` (то, что видно в таблице).
+        ``hide`` → только видимые среди показанных; ``cancel`` → все показанные.
+        """
+        rows = [r for r in self._order_rows if not r.isHidden()]
+        if action == "hide":
+            rows = [r for r in rows if not bool(r.property("orderHidden"))]
+        ids = [str(r.property("orderId") or "") for r in rows]
+        return [i for i in ids if i]
+
+    def _bulk_armed_label(self, action: str, n: int) -> str:
+        """Текст armed-подтверждения: «все N» без поиска/фильтра; «N показанных/видимых» с ними."""
+        if action == "hide":
+            if self._bulk_scope_active():
+                return f"Точно скрыть {n} {_ru_plural(n, 'видимый', 'видимых', 'видимых')}?"
+            return f"Точно скрыть все {n}?"
+        if self._bulk_scope_active():
+            return f"Точно отменить {n} {_ru_plural(n, 'показанный', 'показанных', 'показанных')}?"
+        return f"Точно отменить все {n}?"
+
+    def _update_bulk_buttons(self) -> None:
+        """Enabled/disabled + tooltips массовых кнопок (MF1: область = показанные)."""
+        try:
+            hide_n = len(self._bulk_targets("hide"))
+            cancel_n = len(self._bulk_targets("cancel"))
+            shown_n = sum(1 for r in self._order_rows if not r.isHidden())
+            busy = bool(self._bulk_busy)
+            scoped = self._bulk_scope_active()
+            self._btn_hide_all.setEnabled((not busy) and hide_n > 0)
+            self._btn_cancel_all.setEnabled((not busy) and cancel_n > 0)
+            if hide_n > 0:
+                if scoped:
+                    hide_tip = (
+                        f"Скрыть {hide_n} {_ru_plural(hide_n, 'видимый', 'видимых', 'видимых')} "
+                        "среди показанных (поиск/фильтр) — вернуть можно кнопкой «Показать»."
+                    )
+                else:
+                    hide_tip = (
+                        "Скрыть все видимые ордера с Warframe.Market — "
+                        "вернуть можно кнопкой «Показать»."
+                    )
+            elif shown_n == 0:
+                hide_tip = "Нет показанных ордеров — измени поиск или фильтр."
+            else:
+                hide_tip = "Все показанные ордера уже скрыты."
+            if cancel_n > 0:
+                if scoped:
+                    cancel_tip = (
+                        f"Отменить {cancel_n} "
+                        f"{_ru_plural(cancel_n, 'показанный', 'показанных', 'показанных')} — "
+                        "ордера будут сняты с Warframe.Market необратимо; "
+                        "действует на показанные (поиск/фильтр)."
+                    )
+                else:
+                    cancel_tip = (
+                        "Отменить все ордера на продажу — ордера будут сняты с "
+                        "Warframe.Market необратимо."
+                    )
+            elif shown_n == 0:
+                cancel_tip = "Нет показанных ордеров — измени поиск или фильтр."
+            else:
+                cancel_tip = "Нет ордеров для отмены."
+            self._btn_hide_all.setToolTip(hide_tip + (" (в два клика)" if hide_n > 0 else ""))
+            self._btn_cancel_all.setToolTip(cancel_tip + (" (в два клика)" if cancel_n > 0 else ""))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _disarm_bulk(self) -> None:
+        """Снять inline-подтверждение «Точно скрыть/отменить все N?» (вернуть подписи)."""
+        if self._bulk_busy:
+            return
+        self._bulk_armed = None
+        try:
+            self._bulk_timer.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        for btn, label in ((self._btn_hide_all, "Скрыть всё"), (self._btn_cancel_all, "Отменить всё")):
+            self._style_delete_button(btn, False)
             try:
-                self._filter_empty.setVisible(shown == 0)
+                btn.setText(label)
             except Exception:  # noqa: BLE001
                 pass
 
+    def _reset_bulk_arm(self) -> None:
+        """QTimer(4 s): авто-сброс подтверждения массового действия."""
+        if self._bulk_armed is not None:
+            self._disarm_bulk()
+
+    def _finish_bulk(self) -> None:
+        """Сбросить busy-состояние массового действия (итог/ошибка/сигнал)."""
+        self._bulk_busy = ""
+        self._bulk_armed = None
+        try:
+            self._bulk_timer.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        for btn, label in ((self._btn_hide_all, "Скрыть всё"), (self._btn_cancel_all, "Отменить всё")):
+            self._style_delete_button(btn, False)
+            try:
+                btn.setText(label)
+            except Exception:  # noqa: BLE001
+                pass
+        self._update_bulk_buttons()
+
+    def _bulk_clicked(self, action: str) -> None:
+        """«Скрыть всё»/«Отменить всё»: 1-й клик — armed-подтверждение, 2-й — запуск.
+
+        MF1: цели — только ПОКАЗАННЫЕ строки (поиск + фильтр), поэтому и число в
+        подтверждении, и ids для контроллера считаются по ``_bulk_targets``.
+        """
+        if self._bulk_busy or action not in ("hide", "cancel"):
+            return
+        ids = self._bulk_targets(action)
+        btn = self._btn_hide_all if action == "hide" else self._btn_cancel_all
+        if not ids:
+            self._set_summary("Нет показанных ордеров для этого действия.")
+            self._update_bulk_buttons()
+            return
+        if self._bulk_armed != action:
+            # подтверждение: число ПОКАЗАННЫХ целей; «все N» — только без поиска/фильтра
+            self._disarm_bulk()
+            self._bulk_armed = action
+            self._style_delete_button(btn, True)
+            btn.setText(self._bulk_armed_label(action, len(ids)))
+            try:
+                self._bulk_timer.start(_BULK_ARM_RESET_MS)
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        self._disarm_bulk()
+        self._start_bulk(action, ids)
+
+    def _start_bulk(self, action: str, ids: list[str]) -> None:
+        """Запуск массового действия: batch-метод контроллера, иначе fallback по одному."""
+        self._bulk_busy = action
+        btn = self._btn_hide_all if action == "hide" else self._btn_cancel_all
+        btn.setText("Скрываю…" if action == "hide" else "Отменяю…")
+        self._update_bulk_buttons()
+        self._set_summary("Скрываю ордера…" if action == "hide" else "Отменяю ордера…")
+        method = "market_hide_all_orders" if action == "hide" else "market_cancel_all_orders"
+        fn = getattr(self._controller, method, None)
+        has_done_signal = getattr(self._controller, "orders_bulk_done", None) is not None
+        if callable(fn):
+            try:
+                fn(ids)
+            except Exception as exc:  # noqa: BLE001
+                self._finish_bulk()
+                self.refresh_account_ui()
+                self._set_summary(f"Не удалось запустить: {exc}")
+                return
+            if not has_done_signal:
+                # синхронный fake-контроллер без сигнала: вызов уже завершён
+                self._finish_bulk()
+                self.refresh_account_ui()
+            return
+        # fallback: контроллер без batch-методов — последовательно через одиночные API
+        single = getattr(
+            self._controller,
+            "market_update_order" if action == "hide" else "market_delete_order",
+            None,
+        )
+        if not callable(single):
+            self._finish_bulk()
+            self.refresh_account_ui()
+            self._set_summary("Массовые действия недоступны в этой сборке.")
+            return
+        for oid in ids:
+            try:
+                if action == "hide":
+                    single(oid, visible=False)
+                else:
+                    single(oid)
+            except Exception:  # noqa: BLE001
+                pass
+        self._finish_bulk()
+        self.refresh_account_ui()
+
+    def _on_bulk_progress(self, i: int, total: int, name: str = "") -> None:
+        """batch_progress контроллера → «Скрываю ордера… 2 из 5» в строке сводки."""
+        if not self._bulk_busy:
+            return
+        try:
+            verb = "Скрываю" if self._bulk_busy == "hide" else "Отменяю"
+            self._set_summary(f"{verb} ордера… {min(int(i) + 1, int(total))} из {int(total)}")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_bulk_done(self, payload: Any = None) -> None:
+        """orders_bulk_done контроллера: снять busy и перерисовать список/сводку."""
+        try:
+            self._finish_bulk()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.refresh_account_ui()
+        except Exception:  # noqa: BLE001
+            pass
+
     def _render_orders(self, state: dict[str, Any]) -> None:
-        """Rebuild the «Мои ордера» table — grouped rows with per-order actions."""
+        """Rebuild the «Мои ордера» table — grouped, sorted rows with per-order actions."""
         self._last_state = dict(state)
         self._clear_orders_list()
+        self._order_counts = (0, 0, 0)
         if not state.get("available", True):
             self._set_summary("")
             self._reset_order_filter()
+            self._reset_search()
             self._orders_empty_state(
                 "МОДУЛЬ АККАУНТА НЕДОСТУПЕН",
                 "Модуль аккаунта не загрузился — см. лог приложения.",
             )
+            self._update_bulk_buttons()
             return
         if not state.get("logged_in"):
             self._set_summary("")
             self._reset_order_filter()
+            self._reset_search()
             # W5/W7/S9: без огромной пустой рамки и 233 px пустоты — одна спокойная
             # строка сразу под формой входа (тест ищет «Зайди в аккаунт»).
             self._orders_login_hint(
                 "Зайди в аккаунт Warframe.Market — здесь появятся твои ордера на продажу."
             )
+            self._update_bulk_buttons()
             return
         orders: list[dict[str, Any]] = []
         fn = getattr(self._controller, "my_sell_orders", None)
@@ -823,11 +1457,13 @@ class MarketPage(QWidget):
             except Exception:  # noqa: BLE001
                 orders = []
         hidden_n = sum(1 for o in orders if isinstance(o, dict) and o.get("visible") is False)
+        self._order_counts = (len(orders), len(orders) - hidden_n, hidden_n)
         # S9: без повторного «Вошёл как …» — счётчики и фильтры в одной строке.
         # B5: «ордеров на продажу» вместо «sell-ордеров». При нуле ордеров строку
         # счётчика не дублируем (её уже говорит статус аккаунта и панель «ОРДЕРОВ НЕТ»).
         if not orders:
             self._reset_order_filter()
+            self._reset_search()
             self._set_summary("")
             self._orders_empty_state(
                 "ОРДЕРОВ НЕТ",
@@ -835,24 +1471,35 @@ class MarketPage(QWidget):
                 "кнопкой «Продать» — ордер появится здесь.",
                 action=("Открыть «Прайм хлам»", self._open_prime_tab),
             )
+            self._update_bulk_buttons()
             return
-        self._set_summary(
-            f"ордеров на продажу: {len(orders)} · видимых: {len(orders) - hidden_n} · "
-            f"скрытых: {hidden_n}"
-        )
 
+        # 0.8.2: тулбар (поиск RU/EN + сортировка + чипы) виден только при ордерах;
+        # поиск/фильтр сохраняются при обновлении списка (запрос — в self._search_query).
+        self._toolbar.setVisible(True)
+        for w in (
+            self._search,
+            self._sort_combo,
+            self._chips_bar,
+            self._btn_hide_all,
+            self._btn_cancel_all,
+        ):
+            w.setVisible(True)
         if self._compact:
             # S8: на 1000 px шапка не исчезает совсем — «ПРЕДМЕТ … ДЕЙСТВИЯ» над
             # двухстрочными строками (цена/кол-во/статус живут в meta-строке под именем).
-            self._orders_layout.addWidget(self._make_compact_head())
+            head: QWidget = self._make_compact_head()
         else:
-            self._orders_layout.addWidget(self._make_table_head())
+            head = self._make_table_head()
+        self._table_head = head
+        self._orders_layout.addWidget(head)
         prime = [o for o in orders if self._order_is_prime(o)]
         other = [o for o in orders if o not in prime]
         first = True
         for group_key, title, group in (("prime", "ПРАЙМ ХЛАМ", prime), ("other", "ДРУГОЕ", other)):
             if not group:
                 continue
+            group = self._sorted_group(group)  # 0.8.2: сортировка внутри группы
             top = 10 if first else 16
             header = self._make_group_header(title, len(group), top)
             header.setProperty("groupKey", group_key)
@@ -862,18 +1509,52 @@ class MarketPage(QWidget):
             for o in group:
                 row = self._make_order_row(o)
                 row.setProperty("groupKey", group_key)
+                row.setProperty("orderId", str(o.get("id") or ""))
                 row.setProperty("orderHidden", o.get("visible") is False)
+                row.setProperty("orderPrice", _order_price(o))
+                row.setProperty("searchText", self._order_search_haystack(o))
                 self._orders_layout.addWidget(row)
-        # shown only when the active visibility filter leaves no rows
-        filter_empty = QLabel("В ЭТОМ ФИЛЬТРЕ ОРДЕРОВ НЕТ")
-        filter_empty.setObjectName("marketEmptyHint")
-        filter_empty.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        filter_empty.setContentsMargins(0, 18, 0, 18)
-        filter_empty.setVisible(False)
-        self._filter_empty = filter_empty
-        self._orders_layout.addWidget(filter_empty)
+        # пустое состояние поиска/фильтра (0.8.2): «Ничего не найдено по запросу «…»»
+        # + кнопка «Сбросить поиск» / «Показать все»; показывается из _apply_order_filter.
+        no_results = QWidget()
+        nl = QVBoxLayout(no_results)
+        nl.setContentsMargins(0, 6, 0, 0)
+        nl.setSpacing(8)
+        self._no_results_label = QLabel("")
+        self._no_results_label.setObjectName("marketEmptyHint")
+        self._no_results_label.setTextFormat(Qt.TextFormat.PlainText)  # запрос с «<» не станет HTML
+        self._no_results_label.setWordWrap(True)
+        self._no_results_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        nl.addWidget(self._no_results_label)
+        # MF2: две кнопки в row: «Искать во всех» (только когда совпадения есть, но
+        # скрыты фильтром) + «Сбросить поиск»/«Показать все».
+        nr_btns = QWidget()
+        nrb = QHBoxLayout(nr_btns)
+        nrb.setContentsMargins(0, 0, 0, 0)
+        nrb.setSpacing(8)
+        self._no_results_all_btn = QPushButton("Искать во всех")
+        self._no_results_all_btn.setObjectName("secondary")
+        self._no_results_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._no_results_all_btn.setToolTip(
+            "Снять фильтр ВСЕ/ВИДИМЫЕ/СКРЫТЫЕ и оставить поисковый запрос"
+        )
+        _caps(self._no_results_all_btn)
+        self._no_results_all_btn.clicked.connect(lambda _=False: self._no_results_all_action())
+        self._no_results_all_btn.setVisible(False)
+        nrb.addWidget(self._no_results_all_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._no_results_btn = QPushButton("Сбросить поиск")
+        self._no_results_btn.setObjectName("secondary")
+        self._no_results_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        _caps(self._no_results_btn)
+        self._no_results_btn.clicked.connect(lambda _=False: self._no_results_action())
+        nrb.addWidget(self._no_results_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        nl.addWidget(nr_btns, 0, Qt.AlignmentFlag.AlignHCenter)
+        no_results.setVisible(False)
+        self._no_results = no_results
+        self._no_results_mode = ""
+        self._orders_layout.addWidget(no_results)
         self._orders_layout.addStretch(1)
-        self._chips_bar.setVisible(True)
+        self._update_bulk_buttons()
         self._apply_order_filter()
 
     # ------------------------------------------------------------------ table chrome
@@ -934,6 +1615,10 @@ class MarketPage(QWidget):
         lab = QLabel(f"{title} — {count}")
         lab.setObjectName("sectionCap")
         lay.addWidget(lab, 0, Qt.AlignmentFlag.AlignVCenter)
+        # 0.8.2: счётчик группы пересчитывается по видимым строкам (поиск/фильтр);
+        # без поиска/фильтра он равен общему числу, как раньше.
+        wrap._title_label = lab  # type: ignore[attr-defined]
+        wrap._group_title = title  # type: ignore[attr-defined]
         rule = QFrame()
         rule.setObjectName("orderRule")
         rule.setFixedHeight(1)
@@ -1008,12 +1693,34 @@ class MarketPage(QWidget):
         self._order_rows = []
         self._icon_labels = {}
         self._group_headers = []
-        self._filter_empty = None
+        self._table_head = None
+        self._no_results = None
+        self._no_results_label = None
+        self._no_results_btn = None
+        self._no_results_all_btn = None
+        self._no_results_mode = ""
         self._delete_armed = None
         self._sold_armed = None
         self._delete_btn = None
         try:
-            self._chips_bar.setVisible(False)
+            self._toolbar.setVisible(False)
+        except Exception:  # noqa: BLE001
+            pass
+        # 0.8.2: поиск/сортировка/чипы/массовые кнопки явно скрыты, пока нет ордеров
+        # (isHidden() == True; при ордерах _render_orders снова их показывает).
+        for w in (
+            self._search,
+            self._sort_combo,
+            self._chips_bar,
+            self._btn_hide_all,
+            self._btn_cancel_all,
+        ):
+            try:
+                w.setVisible(False)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self._disarm_bulk()
         except Exception:  # noqa: BLE001
             pass
         try:

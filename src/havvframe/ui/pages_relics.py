@@ -1,4 +1,16 @@
-"""Relics page (0.8.1 «Warframe UI»): «РЕЛИКВИИ» — kicker + H1, ≤3 control rows, list/grid, rail.
+"""Relics page (0.8.2 «Warframe UI»): «РЕЛИКВИИ» — kicker + H1, ≤3 control rows, list/grid, rail.
+
+0.8.2 (owner feedback): the tile price block follows the ACTIVE sort — for gold / silver / bronze
+a two-line block «ЗОЛОТО  60 ◈» + «СРЕДНЕЕ  ≈ 11,5 ◈» (chosen rarity as the primary GOLD value +
+the mean reward price in off-white); for «Средняя цена» — «СРЕДНЕЕ ≈ Y ◈»; for «Уже есть» and
+«Фарм отголосков» — the plain mean «≈ Y ◈» as before.  The list header softly highlights the
+column that drives the current sort (accent colour + 2 px underline): gold/silver/bronze, mean
+(for «Средняя цена» / «Фарм отголосков») or «У тебя» (for «Уже есть»).  The «?» tooltip and the
+dynamic sort-combo tooltip explain this.  Tile height is fixed per state: +18 px for the
+two-line rarity sorts; missing quotes render as «—» (muted).
+Round-4 polish: the tile price labels are 11 px (was 10); both price lines carry the small
+platinum mark (and the single-line «СРЕДНЕЕ» does too; default «≈ Y ◈» keeps it); the
+direction button lives in a fixed 94 px slot, so the toolbar does not shift on sort changes.
 
 0.8.1 defaults (owner feedback — "just fix the initial order"):
 - the FIRST tab is «МОИ РЕЛИКВИИ» (key ``mine``) and it is the default: the page opens on the
@@ -128,6 +140,26 @@ _PRICE_COLS = (
 _PRICE_WIDTHS = {key: width for key, _caption, width in _PRICE_COLS}
 #: compact badges for the two-line list rows on narrow (1000 px) windows.
 _PRICE_COMPACT = {"gold": 54, "silver": 54, "bronze": 54, "avg": 68}
+#: 0.8.2: the tile price block mirrors the active sort — rarity sorts show the chosen
+#: rarity price + the mean reward price; «Средняя цена» shows a labelled mean; default/farm
+#: stay a plain mean.  Labels/colors for the tile price block:
+_RARITY_SORTS = ("gold", "silver", "bronze")
+_PRICE_LABEL = {"gold": "ЗОЛОТО", "silver": "СЕРЕБРО", "bronze": "БРОНЗА", "avg": "СРЕДНЕЕ"}
+_PRICE_COLOR = {
+    "gold": theme.RARITY_GOLD,
+    "silver": theme.RARITY_SILVER,
+    "bronze": theme.RARITY_BRONZE,
+    "avg": theme.GOLD_BRIGHT,
+}
+_PRICE_RARITY = {"gold": "Rare", "silver": "Uncommon", "bronze": "Common"}
+#: prepositional forms for «сортировка по …» in the tooltips.
+_SORT_RU_PREP = {
+    "gold": "золоту",
+    "silver": "серебру",
+    "bronze": "бронзе",
+    "avg": "средней цене",
+    "farm": "средней цене",
+}
 _RARITY_ORDER = ("Rare", "Uncommon", "Common")
 _RARITY_COLOR = {
     "Rare": theme.RARITY_GOLD,
@@ -141,6 +173,8 @@ _GRID_COLUMNS = {"medium": 4, "large": 3}
 _TILE_MIN_W = {"medium": 140, "large": 140}
 #: fixed tile height (critique Б4: the tile must never grow with a search query).
 _TILE_H = {"medium": 170, "large": 190}
+#: 0.8.2: rarity sorts add a second price line («выбранная редкость» + «среднее») → +18 px.
+_TILE_H_SORT = {"medium": 188, "large": 208}
 _LIST_HEAD_H = 28
 #: list rows: 40 → 44 px (critique W4).
 _ROW_H = 44
@@ -154,12 +188,30 @@ _KICKER_TEXT = "Коллекция реликвий"
 _HELP_TEXT = (
     "Цены — платина Warframe.Market:\n"
     "• ЗОЛОТО / СЕРЕБРО / БРОНЗА — самая дорогая награда этой редкости;\n"
-    "• ≈ — средняя цена всех наград реликвии (не ожидаемая ценность).\n"
-    "В плитке показана средняя цена; состав и цены наград — в панели справа.\n\n"
+    "• ≈ / СРЕДНЕЕ — средняя цена всех наград реликвии (не ожидаемая ценность).\n"
+    "В плитке: при сортировке по золоту / серебру / бронзе — цена этой награды + средняя\n"
+    "цена релика; при «УЖЕ ЕСТЬ» и «ФАРМ ОТГОЛОСКОВ» — только средняя.\n"
+    "В списке активная колонка сортировки подчёркнута в шапке.\n"
+    "Состав и цены наград — в панели справа; полный список цен — в подсказке к плитке.\n\n"
     "СОБРАНО — сколько разных реликвий есть у тебя из всех, что есть в игре.\n"
     "СИЯЮЩИХ — сколько из твоих собранных реликвий улучшено до «Сияющей».\n"
     "Сортировка «Средняя цена» — по средней цене наград, а не по шансу выпадения."
 )
+#: 0.8.2: dynamic tooltip of the sort combo — explains what the tile price block shows.
+_SORT_TIPS = {
+    "default": "Сортировка: сначала реликвии, которые уже есть у тебя (по количеству).\n"
+    "В плитках — средняя цена релика.",
+    "gold": "Сортировка по золоту: сначала реликвии с самой дорогой золотой наградой.\n"
+    "В плитках — цена золотой награды и средняя цена релика; в списке подчёркнута колонка «ЗОЛОТО».",
+    "silver": "Сортировка по серебру: сначала реликвии с самой дорогой серебряной наградой.\n"
+    "В плитках — цена серебряной награды и средняя цена релика; в списке подчёркнута колонка «СЕРЕБРО».",
+    "bronze": "Сортировка по бронзе: сначала реликвии с самой дорогой бронзовой наградой.\n"
+    "В плитках — цена бронзовой награды и средняя цена релика; в списке подчёркнута колонка «БРОНЗА».",
+    "avg": "Сортировка по средней цене наград реликвии (не ожидаемая ценность).\n"
+    "В плитках — «СРЕДНЕЕ ≈ …», в списке подчёркнута колонка «СРЕДНЯЯ ЦЕНА».",
+    "farm": "Сначала самые дешёвые реликвии — для фарма отголосков.\n"
+    "В плитках — средняя цена релика; в списке подчёркнута колонка «СРЕДНЯЯ ЦЕНА».",
+}
 _RAIL_EMPTY_TITLE = "Выберите реликвию"
 _RAIL_EMPTY_HINT = "Чтобы посмотреть доступные награды, выберите реликвию слева."
 
@@ -296,6 +348,177 @@ class _ClickFrame(QFrame):
             pass
 
 
+def _avg_text(avg: Any) -> str:
+    """«≈ 11,5» (comma decimal, «≈» = mean of the relic's rewards — not expected value)."""
+    if avg is None:
+        return "—"
+    return f"≈ {float(avg):.1f}".replace(".", ",")
+
+
+def _plat_mark(px: int = 12) -> Optional[QLabel]:
+    """Small platinum mark (currency icon), or None when icons are unavailable."""
+    try:
+        from .icons import currency_pixmap
+
+        pm = currency_pixmap("platinum", int(px))
+    except Exception:  # noqa: BLE001
+        pm = None
+    if pm is None or pm.isNull():
+        return None
+    lab = QLabel()
+    lab.setPixmap(pm)
+    lab.setFixedSize(int(px) + 2, int(px) + 2)
+    lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    lab.setStyleSheet("background: transparent; border: none;")
+    lab.setToolTip("Платина")
+    return lab
+
+
+class _TilePrice(QWidget):
+    """0.8.2: the price block under a relic tile's name — it mirrors the active sort.
+
+    - sort ``gold`` / ``silver`` / ``bronze``: two lines in a small grid —
+      «ЗОЛОТО  60 ◈» (the sorted rarity, primary / GOLD) and
+      «СРЕДНЕЕ  ≈ 11,5 ◈» (mean reward price, secondary / off-white);
+    - sort ``avg``: one line «СРЕДНЕЕ ≈ 11,5 ◈»;
+    - sort ``default`` / ``farm``: one line «≈ 11,5 ◈» (the mean price, as before).
+
+    Missing quotes render as «—» (muted); ``set_prices`` updates labels/icons in place
+    (used by ``_tick`` when fresh market quotes arrive).
+    """
+
+    def __init__(self, kind: str, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._kind = kind if kind in _RARITY_SORTS else "avg"
+        self._two_line = self._kind in _RARITY_SORTS
+        self._labelled_avg = kind == "avg"
+        self._main_val: Optional[QLabel] = None
+        self._main_icon: Optional[QLabel] = None
+        self._avg_val: Optional[QLabel] = None
+        self._avg_icon: Optional[QLabel] = None
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(1)
+
+        avg_tip = (
+            "Средняя цена наград реликвии по известным ценам Warframe.Market "
+            "(не ожидаемая ценность)"
+        )
+
+        def _label(text: str, color: str, tip: str = "") -> QLabel:
+            lab = QLabel(theme.caps(text))
+            # 0.8.2 round 4 (design review): 10 px labels were "на пределе" — 11 px / +1.0
+            # tracking is the table-head size and fits the 3-column 1000 px tile (~121 px inner).
+            lab.setStyleSheet(_caps_qss(color, 11, 1.0))
+            if tip:
+                lab.setToolTip(tip)
+            lab.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            return lab
+
+        def _value(px: int, color: str, tip: str) -> QLabel:
+            lab = QLabel("—")
+            lab.setFont(theme.tabular_font(px, 600))
+            lab.setStyleSheet(f"color: {color};")
+            lab.setToolTip(tip)
+            lab.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            return lab
+
+        if self._two_line:
+            rarity = _PRICE_RARITY.get(self._kind, "")
+            rarity_ru = RARITY_RU.get(rarity, rarity)
+            main_tip = (
+                f"Цена награды «{rarity_ru}» — самая дорогая в этой редкости, платина "
+                f"(сортировка по {_SORT_RU_PREP.get(self._kind, self._kind)})"
+            )
+            grid = QGridLayout()
+            grid.setContentsMargins(0, 0, 0, 0)
+            grid.setHorizontalSpacing(3)
+            grid.setVerticalSpacing(0)
+            rlab = _label(
+                _PRICE_LABEL[self._kind],
+                _PRICE_COLOR.get(self._kind, theme.GOLD_BRIGHT),
+                main_tip,
+            )
+            grid.addWidget(rlab, 0, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            self._main_val = _value(13, theme.GOLD, main_tip)
+            grid.addWidget(
+                self._main_val, 0, 1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            )
+            self._main_icon = _plat_mark(12)
+            if self._main_icon is not None:
+                grid.addWidget(
+                    self._main_icon, 0, 2, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+                )
+            alab = _label("Среднее", theme.TEXT_MUTED, avg_tip)
+            grid.addWidget(alab, 1, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            self._avg_val = _value(12, theme.TEXT, avg_tip)
+            grid.addWidget(
+                self._avg_val, 1, 1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            )
+            # 0.8.2 round 4: the mean line carries the same small platinum mark as the
+            # single-line «СРЕДНЕЕ ≈ Y ◈» variant (and as the default «≈ Y ◈»); tight 3 px
+            # column gaps keep the block ≈114 px wide → fits the 1000 px 3-column tile.
+            self._avg_icon = _plat_mark(12)
+            if self._avg_icon is not None:
+                grid.addWidget(
+                    self._avg_icon, 1, 2, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+                )
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(0)
+            row.addStretch(1)
+            row.addLayout(grid)
+            row.addStretch(1)
+            lay.addLayout(row)
+        else:
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(3)
+            row.addStretch(1)
+            if self._labelled_avg:
+                row.addWidget(
+                    _label("Среднее", theme.TEXT_MUTED, avg_tip),
+                    0,
+                    Qt.AlignmentFlag.AlignVCenter,
+                )
+            self._avg_val = _value(12, theme.GOLD, avg_tip)
+            self._avg_val.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            row.addWidget(self._avg_val, 0, Qt.AlignmentFlag.AlignVCenter)
+            self._avg_icon = _plat_mark(12)
+            if self._avg_icon is not None:
+                row.addWidget(self._avg_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+            row.addStretch(1)
+            lay.addLayout(row)
+        self.set_prices({})
+
+    def set_prices(self, pm: Optional[dict[str, Any]]) -> None:
+        """Update the block from a ``relic_prices`` dict; missing values → «—»."""
+        pm = pm or {}
+        if self._two_line and self._main_val is not None:
+            raw = pm.get(self._kind)
+            known = raw is not None
+            try:
+                text = f"{int(round(float(raw)))}" if known else "—"
+            except (TypeError, ValueError):
+                known, text = False, "—"
+            self._main_val.setText(text)
+            self._main_val.setStyleSheet(f"color: {theme.GOLD if known else theme.TEXT_MUTED};")
+            if self._main_icon is not None:
+                self._main_icon.setVisible(known)
+        avg = pm.get("avg")
+        if self._avg_val is not None:
+            known_avg = avg is not None
+            self._avg_val.setText(_avg_text(avg))
+            if self._two_line:
+                color = theme.TEXT if known_avg else theme.TEXT_MUTED
+            else:
+                color = theme.GOLD if known_avg else theme.TEXT_MUTED
+            self._avg_val.setStyleSheet(f"color: {color};")
+            if self._avg_icon is not None:
+                self._avg_icon.setVisible(known_avg)
+
+
 class RelicsPage(QWidget):
     def __init__(self, controller: Any, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -320,7 +543,8 @@ class RelicsPage(QWidget):
         self._mode_buttons: dict[str, QPushButton] = {}
         self._era_buttons: dict[str, QPushButton] = {}
         self._price_labels: list[tuple[str, PriceBadges]] = []
-        self._tile_price_labels: list[tuple[str, QLabel]] = []
+        #: 0.8.2: (base_name, _TilePrice) — the tile price block follows the active sort.
+        self._tile_price_labels: list[tuple[str, _TilePrice]] = []
         self._icon_labels: dict[str, list[QLabel]] = {}
         #: 0.8.0: selected relic (base_name) shown in the right rail; None → empty hint.
         self._selected: Optional[str] = None
@@ -450,16 +674,19 @@ class RelicsPage(QWidget):
             "Совпадение по награде подсвечивается в панели справа и в подсказке."
         )
         self._search.textChanged.connect(self._on_search)
-        sort_row.addWidget(self._search, 3)
+        # stretch 5 + a 0-stretch trailing spacer: the search takes the slack up to its
+        # 340 px cap, so with the reserved direction slot below its width is CONSTANT across
+        # sorts (0.8.2 round 4: the toolbar no longer "jumps" 310→228 px).
+        sort_row.addWidget(self._search, 5)
         self._sort_box = QComboBox()
         self._sort_box.setObjectName("sort")
         self._sort_box.setFixedHeight(32)
         self._sort_box.setToolTip(
             "Сортировка реликвий. «Средняя цена» — среднее по наградам, а не ожидаемая ценность."
         )
-        # fixed 200: long «ФАРМ ОТГОЛОСКОВ» would otherwise stretch the combo to 238 px
-        # and squeeze the search field on the 1000 px window.
-        self._sort_box.setFixedWidth(200)
+        # fixed 196: long «ФАРМ ОТГОЛОСКОВ» (189 px with padding) would otherwise stretch the
+        # combo to 238 px and squeeze the search field on the 1000 px window.
+        self._sort_box.setFixedWidth(196)
         for key, label in _SORT_MODES:
             self._sort_box.addItem(label, key)
         self._sort_box.currentIndexChanged.connect(self._on_sort)
@@ -478,8 +705,17 @@ class RelicsPage(QWidget):
         except Exception:  # noqa: BLE001
             pass
         self._dir_btn.clicked.connect(self._toggle_reverse)
-        sort_row.addWidget(self._dir_btn)
-        sort_row.addStretch(1)
+        # 0.8.2 round 4: the direction button lives in a fixed-width slot that is ALWAYS in the
+        # layout — when the sort has no direction («Уже есть» / «Фарм отголосков») only the
+        # button is hidden, so the search/combo/view controls never shift.
+        self._dir_slot = QWidget()
+        self._dir_slot.setFixedWidth(94)
+        slot_lay = QHBoxLayout(self._dir_slot)
+        slot_lay.setContentsMargins(0, 0, 0, 0)
+        slot_lay.setSpacing(0)
+        slot_lay.addWidget(self._dir_btn)
+        sort_row.addWidget(self._dir_slot)
+        sort_row.addStretch(0)
         vlab = QLabel("Вид:")
         vlab.setObjectName("tileCaption")
         sort_row.addWidget(vlab)
@@ -691,6 +927,7 @@ class RelicsPage(QWidget):
         «УЖЕ ЕСТЬ» has its own order and «ФАРМ ОТГОЛОСКОВ» is always
         cheapest-first — the button is pointless there, so it is hidden.
         """
+        self._sync_sort_tip()
         btn = getattr(self, "_dir_btn", None)
         if btn is None:
             return
@@ -708,6 +945,24 @@ class RelicsPage(QWidget):
             )
             + " Нажми, чтобы перевернуть."
         )
+
+    def _sync_sort_tip(self) -> None:
+        """0.8.2: the sort combo tooltip tells what the tiles show for the current sort."""
+        box = getattr(self, "_sort_box", None)
+        if box is not None:
+            box.setToolTip(_SORT_TIPS.get(self._sort, _SORT_TIPS["default"]))
+
+    def _active_sort_col(self) -> str:
+        """0.8.2: list-header column key that reflects the current sort (soft highlight).
+
+        Rarity sorts → their price column; «Средняя цена» / «Фарм отголосков» → the mean
+        column; «Уже есть» → the owned count column.
+        """
+        if self._sort in _RARITY_SORTS:
+            return self._sort
+        if self._sort in ("avg", "farm"):
+            return "avg"
+        return "owned"
 
     def _on_search(self, text: str) -> None:
         self._query = (text or "").strip().casefold()
@@ -810,6 +1065,11 @@ class RelicsPage(QWidget):
     def _icon_px(self) -> int:
         return int(_ICON_PX.get(self._size, 28))
 
+    def _tile_height(self) -> int:
+        """0.8.2: fixed tile height — a rarity sort adds a second price line (+18 px)."""
+        cfg = _TILE_H_SORT if self._sort in _RARITY_SORTS else _TILE_H
+        return int(cfg.get("large" if self._size == "large" else "medium", 170))
+
     @staticmethod
     def _display_name(r: dict[str, Any]) -> str:
         """«Реликвия Мезо V10» — the in-game style name; falls back to base_name."""
@@ -855,10 +1115,22 @@ class RelicsPage(QWidget):
         return max(1, min(base, fit))
 
     def _sync_placeholder(self) -> None:
-        """Short placeholder when the field is narrow (1000 px window / direction chip on)."""
+        """Placeholder for the current window width.
+
+        0.8.2 round 4: the direction button has a reserved 94 px slot, so the search keeps the
+        same width across sorts (304 px at 1200; 104 px at 1000) — the long placeholder fits
+        on wide windows for every sort; on the narrow (1000 px) window «Поиск…» fits instead.
+        """
         try:
-            short = self._narrow or self._sort != "default"
-            self._search.setPlaceholderText("Поиск…" if short else "Поиск реликвии или награды…")
+            self._search.setPlaceholderText(
+                "Поиск…" if self._narrow else "Поиск реликвии или награды…"
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            # re-assert after the combo is polished: QComboBox would otherwise grow to its
+            # contents minimum (~210 px for «ФАРМ ОТГОЛОСКОВ») on first show and eat the search.
+            self._sort_box.setFixedWidth(196)
         except Exception:  # noqa: BLE001
             pass
 
@@ -1300,11 +1572,11 @@ class RelicsPage(QWidget):
         srow.addWidget(scap, 0, Qt.AlignmentFlag.AlignBottom)
         srow.addStretch(1)
         if avg is not None:
-            av = QLabel(self._avg_text(avg))
+            av = QLabel(_avg_text(avg))
             av.setFont(theme.tabular_font(18, 600))
             av.setStyleSheet(f"color: {theme.TEXT};")
             srow.addWidget(av, 0, Qt.AlignmentFlag.AlignVCenter)
-            ic = self._plat_icon(14)
+            ic = _plat_mark(14)
             if ic is not None:
                 srow.addWidget(ic, 0, Qt.AlignmentFlag.AlignVCenter)
         else:
@@ -1339,12 +1611,6 @@ class RelicsPage(QWidget):
     # ------------------------------------------------------------------ render
     def _clear_body(self) -> None:
         self._clear_layout(self._list_layout)
-
-    @staticmethod
-    def _avg_text(avg: Any) -> str:
-        if avg is None:
-            return "—"
-        return f"≈ {float(avg):.1f}".replace(".", ",")
 
     @staticmethod
     def _name_style(kind: str, selected: bool) -> str:
@@ -1529,11 +1795,25 @@ class RelicsPage(QWidget):
         lay.setContentsMargins(10, 0, 10, 0)
         lay.setSpacing(8)
 
-        def col(text: str, width: Optional[int] = None, align: Qt.AlignmentFlag = Qt.AlignmentFlag.AlignLeft) -> QLabel:
+        # 0.8.2: the column that drives the current sort is softly highlighted (accent
+        # colour + 2 px underline) so the list shows WHY the rows are ordered this way.
+        active = self._active_sort_col()
+
+        def col(
+            text: str,
+            width: Optional[int] = None,
+            align: Qt.AlignmentFlag = Qt.AlignmentFlag.AlignLeft,
+            *,
+            is_active: bool = False,
+            accent: str = theme.GOLD_BRIGHT,
+        ) -> QLabel:
             lab = QLabel(theme.caps(text))
             lab.setObjectName("tblCol")
             # W4: 11 px TEXT_DIM (7,6:1) instead of 10,5 px TEXT_MUTED — table heads readable.
-            lab.setStyleSheet(_caps_qss(theme.TEXT_DIM, 11, 1.3))
+            style = _caps_qss(accent if is_active else theme.TEXT_DIM, 11, 1.3)
+            if is_active:
+                style += f" border-bottom: 2px solid {accent};"
+            lab.setStyleSheet(style)
             lab.setAlignment(align | Qt.AlignmentFlag.AlignVCenter)
             if width is not None:
                 lab.setFixedWidth(int(width))
@@ -1544,25 +1824,40 @@ class RelicsPage(QWidget):
         lay.addWidget(gap)
         lay.addWidget(col("Реликвия"), 1)
         lay.addWidget(col("Эра", _LIST_ERA_W))
+        owned_active = active == "owned"
         owned_col = col(
             "У тебя",
             _LIST_OWNED_W,
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            is_active=owned_active,
         )
-        owned_col.setToolTip("Сколько копий реликвии у тебя в инвентаре, шт.")
+        owned_col.setToolTip(
+            "Сколько копий реликвии у тебя в инвентаре, шт."
+            + (" Сортировка сейчас по этой колонке (количество)." if owned_active else "")
+        )
         lay.addWidget(owned_col)
         prices = QWidget()
         pl = QHBoxLayout(prices)
         pl.setContentsMargins(0, 0, 0, 0)
         pl.setSpacing(4)
         for key, caption, width in _PRICE_COLS:
-            lab = col(caption, width, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
-            lab.setToolTip(
+            is_active = key == active
+            lab = col(
+                caption,
+                width,
+                Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
+                is_active=is_active,
+                accent=_PRICE_COLOR.get(key, theme.GOLD_BRIGHT),
+            )
+            tip = (
                 "Максимальная цена награды этой редкости, платина"
                 if key != "avg"
                 else "Средняя цена наград реликвии по известным ценам Warframe.Market "
                 "(не ожидаемая ценность)"
             )
+            if is_active:
+                tip += " Сортировка сейчас по этой колонке."
+            lab.setToolTip(tip)
             pl.addWidget(lab)
         lay.addWidget(prices)
         vbox.addWidget(labels)
@@ -1641,7 +1936,6 @@ class RelicsPage(QWidget):
     # ---- medium/large tile ---------------------------------------------------
     def _make_tile(self, r: dict[str, Any]) -> QWidget:
         base = r.get("base_name") or ""
-        big = self._size == "large"
         order = self._listed_order(r)
         tile = _ClickFrame()
         tile.setObjectName("tile")
@@ -1649,7 +1943,7 @@ class RelicsPage(QWidget):
         tile.setProperty("listed", order is not None)
         # Б4: fixed height — the tile never grows (even when the search query is active).
         tile.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        tile.setFixedHeight(int(_TILE_H.get("large" if big else "medium", 170)))
+        tile.setFixedHeight(self._tile_height())
         lay = QVBoxLayout(tile)
         lay.setContentsMargins(10, 8, 10, 10)
         lay.setSpacing(4)
@@ -1683,27 +1977,13 @@ class RelicsPage(QWidget):
         name.setMinimumHeight(32)
         lay.addWidget(name)
 
-        # price under the name: mean reward price + platinum mark (composition — rail/tooltip only)
-        pm = self._price_of(r)
-        avg = pm.get("avg")
-        prow = QHBoxLayout()
-        prow.setSpacing(3)
-        prow.addStretch(1)
-        plab = QLabel(self._avg_text(avg))
-        plab.setFont(theme.tabular_font(12, 600))
-        plab.setStyleSheet(f"color: {theme.GOLD if avg is not None else theme.TEXT_MUTED};")
-        plab.setToolTip(
-            "Средняя цена наград реликвии по известным ценам Warframe.Market "
-            "(не ожидаемая ценность)"
-        )
-        prow.addWidget(plab)
-        if avg is not None:
-            ic = self._plat_icon(12)
-            if ic is not None:
-                prow.addWidget(ic)
-        prow.addStretch(1)
-        lay.addLayout(prow)
-        self._tile_price_labels.append((base, plab))
+        # 0.8.2: price block follows the active sort — chosen rarity price + mean (for
+        # gold/silver/bronze), labelled mean for «Средняя цена», plain mean for default/farm.
+        # (composition — rail/tooltip only; the tile height stays fixed per sort/view.)
+        tprice = _TilePrice(self._sort, tile)
+        tprice.set_prices(self._price_of(r))
+        lay.addWidget(tprice)
+        self._tile_price_labels.append((base, tprice))
 
         tile.setToolTip(self._tooltip(r))
         tile.clicked.connect(lambda b=base: self._on_relic_clicked(b))
@@ -1827,7 +2107,13 @@ class RelicsPage(QWidget):
                 parts.append(f"средняя {float(pm['avg']):.1f}".replace(".", ","))
             if parts:
                 tips.append("")
-                tips.append("Цены (платина): " + " · ".join(parts))
+                prep = _SORT_RU_PREP.get(self._sort)
+                suffix = f"; сортировка по {prep}" if prep else ""
+                tips.append(f"Цены (платина{suffix}): " + " · ".join(parts))
+            if self._sort in _RARITY_SORTS:
+                tips.append(
+                    f"В плитке: {_PRICE_LABEL.get(self._sort, '')} + средняя цена релика."
+                )
         order = self._listed_order(r)
         if order is not None:
             try:
@@ -1844,25 +2130,6 @@ class RelicsPage(QWidget):
         if q is None or getattr(q, "platinum", None) is None:
             return None
         return int(q.platinum)
-
-    @staticmethod
-    def _plat_icon(px: int = 12) -> Optional[QLabel]:
-        """Small platinum mark (currency icon), or None when icons are unavailable."""
-        try:
-            from .icons import currency_pixmap
-
-            pm = currency_pixmap("platinum", int(px))
-        except Exception:  # noqa: BLE001
-            pm = None
-        if pm is None or pm.isNull():
-            return None
-        lab = QLabel()
-        lab.setPixmap(pm)
-        lab.setFixedSize(int(px) + 2, int(px) + 2)
-        lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lab.setStyleSheet("background: transparent; border: none;")
-        lab.setToolTip("Платина")
-        return lab
 
     @staticmethod
     def _paint_price_badges(badges: PriceBadges, pm: dict[str, Any]) -> None:
@@ -1920,12 +2187,9 @@ class RelicsPage(QWidget):
                 pm = self._prices.get(base)
                 if pm is not None:
                     self._paint_price_badges(badges, pm)
-            for base, label in self._tile_price_labels:
-                pm = self._prices.get(base) or {}
-                avg = pm.get("avg")
+            for base, tprice in self._tile_price_labels:
                 try:
-                    label.setText(self._avg_text(avg))
-                    label.setStyleSheet(f"color: {theme.GOLD if avg is not None else theme.TEXT_MUTED};")
+                    tprice.set_prices(self._prices.get(base) or {})
                 except Exception:  # noqa: BLE001
                     pass
             if self._selected:

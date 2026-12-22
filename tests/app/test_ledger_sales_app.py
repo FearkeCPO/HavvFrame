@@ -524,6 +524,50 @@ def test_cancel_404_already_gone_still_records_sale(temp_data_dir):
         app.shutdown()
 
 
+def test_bulk_cancel_all_orders_is_not_a_sale(wait_until, temp_data_dir, qapp):
+    """0.8.2: массовая «Отменить всё» — наше снятие; LedgerX не пишет продажу/платину."""
+    app = _app()
+    try:
+        item = _prime_item(app)
+        ref = item["game_ref"]
+        app.ledger.clear()
+        snap = InventorySnapshot()
+        snap.stacks = {ref: 5}
+        app.ledger.apply_snapshot(snap, "seed")
+        order = {"id": "bulk1", "itemId": item["id"], "type": "sell", "platinum": 7,
+                 "quantity": 2, "visible": True}
+        app._my_orders = [order]
+        app._orders_fetched_at = int(time.time()) - 10
+
+        deleted: list[str] = []
+
+        class _Acc:
+            def delete_order(self, oid):
+                deleted.append(oid)
+                return {"deleted": True, "id": oid}
+
+        app.account = _Acc()
+        app.refresh_my_orders = lambda quiet=False: None
+        done: list = []
+        notices: list[str] = []
+        app.orders_bulk_done.connect(done.append)
+        app.notice.connect(notices.append)
+
+        app.market_cancel_all_orders(["bulk1"])
+        assert "bulk1" in app._wf_delete_pending
+        assert wait_until(lambda: bool(done), timeout=5.0)
+        assert deleted == ["bulk1"]
+        assert "bulk1" in app._wf_order_removed and not app._wf_delete_pending
+        assert any("отменено ордеров: 1" in n for n in notices)
+
+        # Следующий опрос WFM: ордера нет, но это наше снятие, а не продажа.
+        app._handle_account_result("orders", [])
+        assert app.ledger.state()["stack"].get(ref) == 5
+        assert app.ledger.plat_tx() == []
+    finally:
+        app.shutdown()
+
+
 # --------------------------------------------------------------------------- 0.6.11: сеты и очереди недостач
 def test_set_sale_decrements_parts_not_built_root(temp_data_dir):
     """0.6.11: продажа «Комплекта» списывает его blueprint-части, а не built-root (собранный фрейм)."""

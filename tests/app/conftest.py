@@ -74,6 +74,8 @@ class FakeController:
             error = Signal(str)
             selfcheck_done = Signal(object)
             tesseract_done = Signal(bool)
+            # 0.8.2: bulk hide/cancel of own orders finished (see pages_market._on_bulk_done).
+            orders_bulk_done = Signal(object)
 
         self._qobject = _Signals()
         self._signals = self._qobject
@@ -103,6 +105,10 @@ class FakeController:
     @property
     def tesseract_done(self):
         return self._signals.tesseract_done
+
+    @property
+    def orders_bulk_done(self):
+        return self._signals.orders_bulk_done
 
     # -- controller API used by MainWindow -----------------------------------
     def status(self) -> dict[str, Any]:
@@ -225,6 +231,23 @@ class FakeController:
 
     def market_mark_sold(self, order_id: str, qty: Any = None) -> None:
         self.calls.append(("market_mark_sold", str(order_id), qty))
+
+    # -- 0.8.2: bulk hide/cancel of own orders ---------------------------------
+    def market_hide_all_orders(self, order_ids: Any) -> None:
+        ids = [str(x) for x in (order_ids or [])]
+        self.calls.append(("market_hide_all_orders", list(ids)))
+        self.orders_bulk_done.emit(
+            {"action": "hide_all", "ok": len(ids), "total": len(ids),
+             "failed": [], "ok_ids": list(ids)}
+        )
+
+    def market_cancel_all_orders(self, order_ids: Any) -> None:
+        ids = [str(x) for x in (order_ids or [])]
+        self.calls.append(("market_cancel_all_orders", list(ids)))
+        self.orders_bulk_done.emit(
+            {"action": "cancel_all", "ok": len(ids), "total": len(ids),
+             "failed": [], "ok_ids": list(ids)}
+        )
 
     def add_manual_plat(self, delta: int, category: str = "", item: str = "", note: str = "") -> bool:
         self.calls.append(("add_manual_plat", int(delta), str(category), str(item)))

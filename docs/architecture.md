@@ -206,6 +206,26 @@ https://api.warframe.market/v2/orders/item/{slug}/top` (`Language: ru`, `Platfor
 `Crossplay`); `data.sell[0]` — дешёвый онлайн-sell; `perTrade`; кэш 45 с; лимитер ≤3 rps;
 stale-fallback.
 
+**Ордера WFM** (`market/account.py` + `app.py`): `market_sell`, `market_update_order`,
+`market_delete_order`, `refresh_my_orders`; с 0.8.2 — `market_hide_all_orders(ids)` /
+`market_cancel_all_orders(ids)` → `_market_bulk_orders(action, ids)`: фоновый воркер, пауза
+0.35 с между запросами, `batch_progress(i, total, order_id)`, итог `orders_bulk_done({...})` +
+notice/error + `refresh_my_orders()`. `cancel_all` кладёт id в `_wf_delete_pending`, успешные —
+в `_wf_order_removed` (404 `already_gone` — не наше снятие), поэтому LedgerX не считает это
+продажей. Страница `ui/pages_market.py` — поиск RU/EN (`_norm_search`/`_search_matches`:
+`ru_name` + `en_name` + `slug` + `item_id`, все слова AND, casefold, ё→е, пунктуация→пробел),
+сортировка `_ORDER_SORTS` (`wf` / `price_asc` / `price_desc` / `oldest` / `newest`; по
+`createdAt`, fallback — порядок списка). Массовые «Скрыть всё» / «Отменить всё» (MF1) идут по
+ПОКАЗАННЫМ (`_bulk_targets`: hide — видимые среди показанных, cancel — все показанные), кнопки
+disabled при пустом выборе, confirm адаптивный («Точно скрыть все N?» / «Точно отменить N
+показанных?», `_bulk_armed`, авто-сброс 4 с, `_bulk_busy`), tooltip — область и необратимость
+cancel. Пустые состояния (MF2): «Ничего не найдено по запросу «…»» / «В этом фильтре
+совпадений нет» + «Искать во всех» / «В ЭТОМ ФИЛЬТРЕ ОРДЕРОВ НЕТ» + «Показать все»; сводка
+при поиске/фильтре — только «найдено во всех: N · показано: M» / «найдено: N» / «показано:
+M» (MF3: база «ордеров на продажу: N · видимых: … · скрытых: …» — только без них, полный
+разбор в tooltip; 1000×660 / 1130×780 без обрезки); без аккаунта — «МОДУЛЬ АККАУНТА
+НЕДОСТУПЕН».
+
 **Single-instance** (`single_instance.py`): канал `HavvFrame-<sha1(username)[:10]>` (override
 `HAVVFRAME_INSTANCE_NAME`); `acquire()`, `bind_window(window)` (запрос `show` до привязки
 запоминается), `close()`, сигнал `show_requested`.
@@ -238,13 +258,23 @@ Warframe / `steamapps\common` / путь к `Warframe.x64.exe`; `WarframeAlready
 - `ui/pages_relics.py` — «Реликвии»: по умолчанию **«Мои реликвии»** и вид **«Средний»** (0.8.1;
   «Все реликвии» рядом, выбор живёт в сессии); эры (Акси/Нео/Мезо/Лит/Реквием/Вангард),
   сортировки По умолчанию/Золото/Серебро/Бронза/Среднее (цены наград из кэша Market); пустые
-  «Мои реликвии» → «ПОКАЗАТЬ ВСЕ РЕЛИКВИИ».
+  «Мои реликвии» → «ПОКАЗАТЬ ВСЕ РЕЛИКВИИ». С 0.8.2 плитка показывает цену по активной
+  сортировке: gold/silver/bronze → «ЗОЛОТО 99 ◈» + «СРЕДНЕЕ ≈ 27,4», avg → «СРЕДНЕЕ ≈ Y»,
+  default/фарм → «≈ Y»; в списке активная колонка подсвечена (цвет + 2-px underline);
+  tooltip сортировки/«?» — динамические. Полировка: подписи блока цен 11 px, иконка платины
+  у обеих строк, тулбар не прыгает (слот направления 94 px; поиск 304 px на 1200 / 104 px
+  на 1000).
 - `ui/welcome_dialog.py` — приветствие (0.7.0; 0.8.1 — frameless): три шага без закрытия окна
   (готовность → проверка AlecaFrame → запуск Warframe), бейдж «ГОТОВО», единственная primary
   «НАЧАТЬ»; Esc/Alt+F4 → `reject()`, `welcome_seen` — только по `accepted`. Шаг 02:
   `inventory_health()`, `launch_alecaframe()`, `set_inventory_mode("ledgerx")`.
 - `ui/pages_misc.py` — «Настройки» (перенесены настройки/сервисные кнопки), «О программе»
-  (версия, честный текст об обновлениях), `ProfilePopup`.
+  (версия, честный текст об обновлениях), `ProfilePopup`. С 0.8.2 шапка, табы и футер — вне
+  скролла: прокручивается только тело вкладки (`_body_scroll`), `set_tab` сбрасывает offset
+  в 0, `#tab` — fixed 35 px в контейнере `#settingsTabBar`. Журнал/«Расхождения»:
+  `_resolve_item_name` → каталог → реликвия → чертёж-продукт → `_humanize_game_ref`
+  (`_RESOURCE_NAMES_RU` ~40 ресурсов/валют + CamelCase → «Coda Pathocyst», «Аватар: …»);
+  «Неизвестный предмет» — только для нечитаемых кодов.
 - `ui/theme.py` — «Warframe UI» (0.8.0): холодный графит + сдержанное золото, токены, `QSS` /
   `DIALOG_QSS` / `ADMIN_QSS`, `load_fonts()` (Fira Sans / Exo 2 / Forum, Golos Text — fallback),
   `tabular_font()`; `ui/chrome.py` — `kicker()`, `GoldRule` (линия + ромб), `ChamferPanel`
@@ -272,9 +302,9 @@ Warframe / `steamapps\common` / путь к `Warframe.x64.exe`; `WarframeAlready
 фикстурах); `tests/vision` — EE.log, DBWIN, state machine, OCR/матчинг, раскладки 1080p/4K/16:10/
 21:9/UI scale/1–4 карточки, capture, HUD; `tests/market` — Market-клиент (мок HTTP) + opt-in live;
 `tests/app` — конфиг, single-instance, selfcheck, UI smoke, лаунчер, layout propagation.
-Итог v0.8.1 (локально, с research-фикстурами и Tesseract): **739 passed, 1 skipped**
-(collected 740); HUD vision — **174 passed**; чистый клон без `research/` и `assets/tesseract`
-— см. `docs/ACCEPTANCE.md` §62 (live-тесты и Tesseract-тесты пропускаются; перепроверено перед
+Итог v0.8.2 (локально, с research-фикстурами и Tesseract): **754 passed, 1 skipped**
+(collected 755); HUD vision — **174 passed**; чистый клон без `research/` и `assets/tesseract`
+— см. `docs/ACCEPTANCE.md` §63 (live-тесты и Tesseract-тесты пропускаются; перепроверено перед
 релизом).
 CI: `.github/workflows/ci.yml`
 (core+market — обязательные; vision+app — advisory: ru-RU OCR не гарантирован на windows-latest).

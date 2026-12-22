@@ -14,6 +14,7 @@ chrome.kicker / chrome.GoldRule / chrome.ChamferPanel (с локальным fal
 from __future__ import annotations
 
 import html
+import re
 import time
 from typing import Any, Optional
 
@@ -221,6 +222,119 @@ def _plural(n: int, one: str, few: str, many: str) -> str:
     if 2 <= k <= 4:
         return few
     return many
+
+
+# ============================================================ 0.8.2 round 4 — журнал учёта (B1)
+#: Частые ресурсы/валюты, которых нет в каталоге ``items`` (они не торгуются, поэтому
+#: ``find_item_by_game_ref`` их не знает), но они регулярно попадают в журнал изменений.
+#: Ключ — последний сегмент game ref'а; значения — названия из русской локализации игры.
+_RESOURCE_NAMES_RU: dict[str, str] = {
+    "OrokinCatalyst": "Катализатор Орокин",
+    "OrokinReactor": "Реактор Орокин",
+    "OrokinCatalystBlueprint": "Чертёж: Катализатор Орокин",
+    "OrokinReactorBlueprint": "Чертёж: Реактор Орокин",
+    "Tellurium": "Теллурий",
+    "ArgonCrystal": "Аргон",
+    "CodaWeaponBucks": "Жетоны Coda",
+    "WeaponPrimaryArcaneUnlocker": "Разблокировщик арканов (основное оружие)",
+    "WeaponSecondaryArcaneUnlocker": "Разблокировщик арканов (вторичное оружие)",
+    "WeaponMeleeArcaneUnlocker": "Разблокировщик арканов (оружие ближнего боя)",
+    "Forma": "Форма",
+    "FormaStance": "Форма стойки",
+    "FormaUmbra": "Форма Умбра",
+    "Kuva": "Кува",
+    "OrokinCell": "Ячейка Орокин",
+    "Neurodes": "Нейроды",
+    "Neurode": "Нейроды",
+    "NeuralSensors": "Нейронные датчики",
+    "NeuralSensor": "Нейронный датчик",
+    "Morphics": "Морфиды",
+    "Morphic": "Морфиды",
+    "Nanospores": "Наноспоры",
+    "Gallium": "Галлий",
+    "Plastids": "Пластиды",
+    "Plastid": "Пластиды",
+    "PolymerBundle": "Полимерный пучок",
+    "Ferrite": "Феррит",
+    "Rubedo": "Рубедо",
+    "Circuits": "Схемы",
+    "AlloyPlate": "Пластины сплава",
+    "Salvage": "Обломки",
+    "ControlModule": "Модуль управления",
+    "Fieldron": "Филдрон",
+    "DetoniteInjector": "Инъектор детонита",
+    "MutagenMass": "Масса мутагена",
+    "SteelEssence": "Стальная эссенция",
+    "RivenSplicer": "Ривен-сплайсер",
+    "RivenIdentifier": "Идентификатор ривена",
+    "NavCode": "Навигационный код",
+    "DistillPoints": "Очки дистилляции",
+}
+_RESOURCE_NAMES_RU_CF = {k.casefold(): v for k, v in _RESOURCE_NAMES_RU.items()}
+
+_CAMEL_LOWER_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z][a-z])")  # Coda|Pathocyst, 1999|Inf
+_CAMEL_ACRONYM_RE = re.compile(r"(?<=[A-Z])(?=[A-Z][a-z])")  # CoH|Resource
+_CAMEL_TAIL_CAPS_RE = re.compile(r"(?<=[a-z])(?=[A-Z]{1,4}$)")  # Item|A, Glyph|VIII
+_CAMEL_TAIL_RE = re.compile(r"(?<=[a-z])(?=(?:I{1,3}|IV|V|VI{0,3}|IX|X)$)")  # Glyph|VI
+_INTERNAL_PROJECTION_RE = re.compile(r"^T\d+VoidProjection", re.IGNORECASE)
+
+
+def _split_camel(text: str) -> list[str]:
+    """«CodaBubonicoCannon» → ['Coda', 'Bubonico', 'Cannon']; «CoHResource…» → CoH + слова."""
+    s = _CAMEL_ACRONYM_RE.sub(" ", text)
+    s = _CAMEL_LOWER_RE.sub(" ", s)
+    s = _CAMEL_TAIL_CAPS_RE.sub(" ", s)
+    s = _CAMEL_TAIL_RE.sub(" ", s)
+    return [part for part in s.split() if part]
+
+
+def _humanize_game_ref(ref: Any) -> str:
+    """Fallback B1: человекочитаемое имя из последнего сегмента game ref'а.
+
+    Вызывается только когда предмет не найден в ``items`` / ``relics`` / ``recipe_products``.
+    ``CodaPathocyst`` → «Coda Pathocyst», ``1999InfShotgunWeapon`` → «1999 Inf Shotgun»,
+    ``AvatarImageConqueraGlyphVI`` → «Аватар: Conquera VI», ``…/ConqueraBackground`` →
+    «Фон: Conquera». Для совсем нечитаемых кодов (``T1VoidProjection…``, ``ZXQ_000``)
+    возвращает ``''`` — вызывающий покажет «Неизвестный предмет», сырой ref останется в tooltip.
+    """
+    raw = str(ref or "").strip().replace("\\", "/")
+    if not raw:
+        return ""
+    clean_raw = raw.split("?", 1)[0].split("#", 1)[0]
+    if clean_raw.endswith("/"):
+        return ""
+    base = clean_raw.rsplit("/", 1)[-1]
+    if not base or "_" in base or base.isdigit():
+        return ""
+    # Проекции реликов (T1VoidProjection…) без каталога реликвий не назвать — это код, не имя.
+    if _INTERNAL_PROJECTION_RE.match(base):
+        return ""
+    ru = _RESOURCE_NAMES_RU_CF.get(base.casefold())
+    if ru:
+        return ru
+    if base.startswith("AvatarImage"):
+        rest = base[len("AvatarImage"):]
+        words = [w for w in _split_camel(rest) if w not in ("Glyph", "Updated")]
+        return f"Аватар: {' '.join(words)}" if words else "Аватар"
+    if "/Backgrounds/" in raw or base.endswith("Background"):
+        words = _split_camel(base)
+        if len(words) > 1 and words[-1] == "Background":
+            words = words[:-1]
+        return f"Фон: {' '.join(words)}" if words else "Фон"
+    if base.startswith("Title") and len(base) > 5 and base[5].isupper():
+        words = _split_camel(base[5:])
+        return f"Титул: {' '.join(words)}" if words else ""
+    words = _split_camel(base)
+    # хвосты-уточнения: «…Blueprint» → имя без Blueprint; «…Weapon» в конце можно отбросить
+    if len(words) > 1 and words[-1] == "Blueprint":
+        words = words[:-1]
+    if len(words) > 2 and words[-1] == "Weapon":
+        words = words[:-1]
+    # «совсем нечитаемые»: одиночное слово без CamelCase (Foo, ZXQ, abc) — это код/заглушка,
+    # а не имя; словарь ресурсов и Аватар/Фон обработаны выше. Имя = ≥2 слова CamelCase.
+    if len(words) < 2:
+        return ""
+    return " ".join(words)
 
 
 def _check_row(cb: QCheckBox) -> QWidget:
@@ -451,20 +565,9 @@ class SettingsPage(QWidget):
         self._panels: dict[str, QWidget] = {}
         self._tess_confirm = False
         self._tess_downloading = False
-        # 0.4.0: the settings page became scrollable (the account card made it taller
-        # than the 780 px window).
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
-        scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        holder = QWidget()
-        holder.setObjectName("page")
-        scroll.setWidget(holder)
-        outer.addWidget(scroll)
-        self._build(holder)
+        # 0.8.2: скроллится ТОЛЬКО тело вкладки (см. _build), а шапка, табы и футер —
+        # фиксированная рамка страницы: табы не уезжают за скроллом и не сжимаются.
+        self._build()
         try:
             sig = getattr(controller, "tesseract_done", None)
             if sig is not None:
@@ -494,6 +597,9 @@ class SettingsPage(QWidget):
         root.setContentsMargins(theme.PAGE_PAD_X, 18, theme.PAGE_PAD_X, 16)
         root.setSpacing(0)
 
+        # 0.8.2: шапка, табы и футер — фиксированная рамка страницы (вне скролла); скроллится
+        # только тело вкладки. Так табы не уезжают вверх при прокрутке и не сжимаются на
+        # минимальном окне 1000×660, даже когда открыта самая высокая вкладка «Система».
         # Одна колонка на всю ширину контента 912 px (W11: как на других страницах).
         column = QWidget()
         column.setMaximumWidth(912)
@@ -514,22 +620,38 @@ class SettingsPage(QWidget):
         )
 
         # 0.5.0: «нормальные настройки» — разделы вместо одной простыни.
-        tab_row = QHBoxLayout()
+        # 0.8.2: отдельный контейнер фиксированной высоты + fixed-height кнопки — layout
+        # не может сжать/выдавить ряд табов (раньше #tab имел min-height: 0 из QSS).
+        tab_bar = QWidget()
+        tab_bar.setObjectName("settingsTabBar")
+        tab_bar.setFixedHeight(35)
+        tab_bar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        tab_row = QHBoxLayout(tab_bar)
+        tab_row.setContentsMargins(0, 0, 0, 0)
         tab_row.setSpacing(2)
         for key, label in self._TABS:
             b = QPushButton(label)
             b.setObjectName("tab")
             _caps(b)  # КАПС без смены .text(): тесты сверяют исходные подписи
             b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setFixedHeight(35)
+            b.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             b.setProperty("active", key == self._tab)
             b.clicked.connect(lambda _=False, k=key: self.set_tab(k))
             self._tab_buttons[key] = b
             tab_row.addWidget(b)
         tab_row.addStretch(1)
-        col.addLayout(tab_row)
+        col.addWidget(tab_bar)
         col.addWidget(_hairline(theme.BORDER))  # hairline под рядом табов
 
+        # Тело вкладок — единственная скроллируемая часть страницы (QScrollArea вокруг body).
+        self._body_scroll = QScrollArea(self)
+        self._body_scroll.setWidgetResizable(True)
+        self._body_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._body_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._body_scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         body = QWidget()
+        body.setObjectName("page")
         bl = QVBoxLayout(body)
         bl.setContentsMargins(0, 12, 0, 0)
         bl.setSpacing(0)
@@ -543,10 +665,11 @@ class SettingsPage(QWidget):
             self._build_panel(key, pl)
             panel.setVisible(key == self._tab)
             bl.addWidget(panel)
-        col.addWidget(body)
+        self._body_scroll.setWidget(body)
+        col.addWidget(self._body_scroll, 1)
 
-        col.addStretch(1)
-        col.addSpacing(10)
+        # Футер — фиксированная строка внизу страницы (всегда виден, не налезает на контент).
+        col.addSpacing(8)
         ttl = getattr(controller_cfg(self._controller), "market_ttl_seconds", 45)
         self._version_label = QLabel(
             f"v{__version__} · цены обновляются раз в {ttl} с"
@@ -931,6 +1054,12 @@ class SettingsPage(QWidget):
             b.setProperty("active", k == key)
             b.style().unpolish(b)
             b.style().polish(b)
+        # 0.8.2: каждая вкладка открывается с начала — не наследуем чужой scroll-offset
+        # (иначе шапка/табы могли остаться за верхней кромкой, а контент — с середины).
+        try:
+            self._body_scroll.verticalScrollBar().setValue(0)
+        except Exception:  # noqa: BLE001
+            pass
 
     @staticmethod
     def _set_cb(cb: Any, value: bool) -> None:
@@ -1352,7 +1481,13 @@ class SettingsPage(QWidget):
             pass
 
     def _resolve_item_name(self, ref: Any) -> tuple[str, bool]:
-        """Имя предмета для журнала: каталог → реликвия → чертёж-продукт → «Неизвестный предмет»."""
+        """Имя предмета для журнала: каталог → реликвия → чертёж-продукт → словарь/humanize.
+
+        Возвращает ``(имя, resolved)``: ``resolved=True`` — имя из каталога/реликвий/рецепта;
+        ``resolved=False`` — fallback (словарь ресурсов или humanize basename'а; сырой ref
+        остаётся в tooltip). «Неизвестный предмет» — только для совсем нечитаемых кодов
+        (``T1VoidProjection…``, ``ZXQ_000``). См. ``_humanize_game_ref``.
+        """
         raw = str(ref or "").strip()
         if not raw:
             return "Неизвестный предмет", False
@@ -1391,6 +1526,10 @@ class SettingsPage(QWidget):
                     return bp_name, True
             except Exception:  # noqa: BLE001
                 pass
+        # 0.8.2 round 4: ресурсы/валюта вне каталога и прочие ref'ы — по-человечески.
+        human = _humanize_game_ref(raw)
+        if human:
+            return human, False
         return "Неизвестный предмет", False
 
     def _toggle_ledger_details(self) -> None:
@@ -1462,8 +1601,9 @@ class SettingsPage(QWidget):
                 # B1: сырой basename (controller fallback) не печатаем в таблице; вместо него —
                 # «Неизвестный предмет», внутренний код — в tooltip строки.
                 if not name or name == raw_ref or (base and name == base) or "/" in name:
-                    resolved_name, resolved = self._resolve_item_name(raw_ref)
-                    name = resolved_name if resolved else "Неизвестный предмет"
+                    # 0.8.2 round 4: fallback теперь тоже человекочитаемый (словарь/humanize);
+                    # «Неизвестный предмет» — только для нечитаемых кодов.
+                    name, _resolved = self._resolve_item_name(raw_ref)
                 # Плоская строка #row: transparent + hairline BORDER_SOFT, hover BG_HOVER.
                 rw = QFrame()
                 rw.setObjectName("row")
@@ -1948,14 +2088,13 @@ class AboutPage(QWidget):
         l3.addLayout(row2)
         inner.addWidget(card3)
 
-        # --- что нового (changelog 0.8.1)
+        # --- что нового (changelog 0.8.2)
         cn, ln = _card_layout(spacing=8)
         ln.addWidget(_section_title("ЧТО НОВОГО"))
         for line in (
-            "Приветствие: без системной рамки; шаги больше не закрывают окно — в конце «Начать».",
-            "Вместо «Демо HUD» — проверка AlecaFrame: запустить её или перейти на встроенный учёт (LedgerX).",
-            "HUD и демо перерисованы в новом стиле: холодный графит, тонкое золото, квадратные панели.",
-            "Реликвии открываются на «Моих реликвиях» в среднем виде; «Все реликвии» — рядом.",
+            "Настройки: табы и шапка остаются на месте — прокручивается только содержимое вкладки.",
+            "Реликвии: при сортировке по золоту/серебру/бронзе плитка показывает цену этой редкости и среднюю цену релика.",
+            "Мои ордера: поиск по русскому и английскому названию, сортировка (цена, порядок), «Скрыть всё»/«Отменить всё».",
         ):
             ln.addWidget(_bullet(line))
         inner.addWidget(cn)

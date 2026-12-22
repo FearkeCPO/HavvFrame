@@ -258,6 +258,133 @@ def test_market_update_and_delete_order(wait_until, temp_data_dir, qapp):
         app.shutdown()
 
 
+# --------------------------------------------------------------------------- 0.8.2: bulk hide/cancel
+def test_market_hide_all_orders_patches_each_and_reports(wait_until, temp_data_dir, qapp):
+    order2 = {**ORDER, "id": "ord2", "itemId": "i2", "platinum": 5, "quantity": 1}
+    session = _Session(
+        [
+            _Resp(200, {"data": {**ORDER, "visible": False}}),
+            _Resp(200, {"data": {**order2, "visible": False}}),
+        ]
+    )
+    app = _account_app(temp_data_dir, session)
+    try:
+        progress: list[tuple] = []
+        done: list = []
+        notices: list[str] = []
+        errors: list[str] = []
+        changed: list[int] = []
+        statuses: list[int] = []
+        refreshes: list[bool] = []
+        app.batch_progress.connect(lambda i, t, n: progress.append((i, t, n)))
+        app.orders_bulk_done.connect(done.append)
+        app.notice.connect(notices.append)
+        app.error.connect(errors.append)
+        app.account_changed.connect(lambda: changed.append(1))
+        app.status_changed.connect(lambda: statuses.append(1))
+        app.refresh_my_orders = lambda quiet=False: refreshes.append(quiet)
+
+        # дубли и пустые id отбрасываются; порядок сохраняется
+        app.market_hide_all_orders(["ord1", "ord2", "ord1", ""])
+
+        assert wait_until(lambda: bool(done), timeout=6.0)
+        assert done == [{
+            "action": "hide_all", "ok": 2, "total": 2,
+            "failed": [], "ok_ids": ["ord1", "ord2"],
+        }]
+        assert progress == [(0, 2, "ord1"), (1, 2, "ord2")]
+        patches = [c for c in session.calls if c["method"] == "PATCH"]
+        assert [(p["url"].rsplit("/", 1)[-1], p["json"]) for p in patches] == [
+            ("ord1", {"visible": False}),
+            ("ord2", {"visible": False}),
+        ]
+        assert all(c["method"] == "PATCH" for c in session.calls)
+        assert notices == ["Warframe.Market: скрыто ордеров: 2"]
+        assert errors == []
+        assert refreshes == [False]
+        assert changed and statuses
+    finally:
+        app.shutdown()
+
+
+def test_market_cancel_all_orders_partial_failure_and_already_gone(
+    wait_until, temp_data_dir, qapp
+):
+    session = _Session(
+        [
+            _Resp(200, {"data": ORDER}),                                    # ord1: DELETE ok
+            _Resp(400, {"error": {"request": ["app.errors.forbidden"]}}),   # ord2: ошибка
+            _Resp(404, {"error": {"request": ["app.order.notFound"]}}),     # ord3: уже исчез
+        ]
+    )
+    app = _account_app(temp_data_dir, session)
+    try:
+        progress: list[tuple] = []
+        done: list = []
+        notices: list[str] = []
+        errors: list[str] = []
+        refreshes: list[bool] = []
+        app.batch_progress.connect(lambda i, t, n: progress.append((i, t, n)))
+        app.orders_bulk_done.connect(done.append)
+        app.notice.connect(notices.append)
+        app.error.connect(errors.append)
+        app.refresh_my_orders = lambda quiet=False: refreshes.append(quiet)
+
+        app.market_cancel_all_orders(["ord1", "ord2", "ord3"])
+        # Все id сразу в pending: детектор продаж не примет их за продажу, пока идёт воркер.
+        assert set(app._wf_delete_pending) == {"ord1", "ord2", "ord3"}
+        assert wait_until(lambda: bool(done), timeout=8.0)
+        assert done[0] == {
+            "action": "cancel_all", "ok": 2, "total": 3,
+            "failed": [{"id": "ord2", "message": "Действие запрещено."}],
+            "ok_ids": ["ord1", "ord3"],
+        }
+        assert progress == [(0, 3, "ord1"), (1, 3, "ord2"), (2, 3, "ord3")]
+        deletes = [c for c in session.calls if c["method"] == "DELETE"]
+        assert [c["url"].rsplit("/", 1)[-1] for c in deletes] == ["ord1", "ord2", "ord3"]
+        assert errors == [
+            "Warframe.Market: отменено 2 из 3; ошибка: Действие запрещено."
+        ]
+        assert notices == []
+        assert refreshes == [False]
+        # ok (не 404) → наше снятие; 404 already_gone → НЕ наше снятие; failed — не в pending.
+        assert app._wf_delete_pending == set()
+        assert app._wf_order_removed == {"ord1"}
+    finally:
+        app.shutdown()
+
+
+def test_market_bulk_orders_handles_empty_and_no_account(temp_data_dir, qapp):
+    app = _app(temp_data_dir)
+    try:
+        done: list = []
+        errors: list[str] = []
+        app.orders_bulk_done.connect(done.append)
+        app.error.connect(errors.append)
+
+        # пустой список: воркер не стартует, done(totals=0), без error
+        app.market_cancel_all_orders([])
+        assert done == [{
+            "action": "cancel_all", "ok": 0, "total": 0, "failed": [], "ok_ids": [],
+        }]
+        assert errors == []
+
+        # нет аккаунта: error + done с failed на каждый id (без падения)
+        app.account = None
+        app.market_hide_all_orders(["a", "b", "a", ""])
+        assert errors == ["Warframe.Market: аккаунт недоступен"]
+        assert done[-1] == {
+            "action": "hide_all", "ok": 0, "total": 2,
+            "failed": [
+                {"id": "a", "message": "аккаунт недоступен"},
+                {"id": "b", "message": "аккаунт недоступен"},
+            ],
+            "ok_ids": [],
+        }
+    finally:
+        app.shutdown()
+
+
 def test_my_sell_orders_for_returns_all_for_item(temp_data_dir):
     app = _app(temp_data_dir)
     try:

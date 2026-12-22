@@ -590,6 +590,86 @@ def test_relics_direction_toggle_ui(new_window):
     assert page._dir_btn.isHidden() is True
 
 
+def test_relics_tile_price_follows_active_sort(new_window):
+    """0.8.2: _TilePrice — редкость+среднее для gold/silver/bronze, «СРЕДНЕЕ» для avg, «≈» для default/farm."""
+    from PySide6.QtWidgets import QLabel
+
+    from havvframe.ui.pages_relics import _TilePrice
+
+    w = new_window
+    page = w._relics_page
+    page.set_mode("all")
+    page._relics = [
+        {"base_name": "Axi A1", "era": "Axi", "code": "A1", "owned": 2, "rewards": []},
+        {"base_name": "Axi A2", "era": "Axi", "code": "A2", "owned": 0, "rewards": []},
+    ]
+    prices = {
+        "Axi A1": {"gold": 60, "silver": 20, "bronze": 5, "avg": 11.5, "have": 0},
+        "Axi A2": {"gold": 30, "silver": 10, "bronze": 2, "avg": 7.0, "have": 0},
+    }
+    page._price_of = lambda r: prices[r["base_name"]]
+    page._rebuild()
+
+    def tile_price(base):
+        return dict(page._tile_price_labels)[base]
+
+    def header_active_text():
+        head = page._make_table_head()
+        cols = [lab for lab in head.findChildren(QLabel) if lab.objectName() == "tblCol"]
+        active = [lab for lab in cols if "Сортировка сейчас по этой колонке" in lab.toolTip()]
+        assert len(active) == 1, [lab.text() for lab in cols]
+        return active[0].text()
+
+    # «По умолчанию» (= «Уже есть»): только среднее «≈ …»; подсвечена колонка «У тебя».
+    tp = tile_price("Axi A1")
+    assert isinstance(tp, _TilePrice)  # не старый QLabel
+    assert page._sort == "default" and page._active_sort_col() == "owned"
+    assert tp._two_line is False and tp._main_val is None
+    assert tp._avg_val.text() == "≈ 11,5"
+    labels = [lab.text() for lab in tp.findChildren(QLabel) if lab.text()]
+    assert not any("СРЕДНЕЕ" in s or "ЗОЛОТО" in s for s in labels)
+    assert header_active_text() == "У ТЕБЯ"
+
+    # gold / silver / bronze: выбранная редкость + среднее; активна соответствующая колонка.
+    for kind, cap, main, prep in (
+        ("gold", "ЗОЛОТО", "60", "золоту"),
+        ("silver", "СЕРЕБРО", "20", "серебру"),
+        ("bronze", "БРОНЗА", "5", "бронзе"),
+    ):
+        page._sort_box.setCurrentIndex(page._sort_box.findData(kind))
+        tp = tile_price("Axi A1")
+        assert tp._kind == kind and tp._two_line is True
+        assert tp._main_val.text() == main
+        assert tp._avg_val.text() == "≈ 11,5"
+        labels = [lab.text() for lab in tp.findChildren(QLabel) if lab.text()]
+        assert cap in labels and "СРЕДНЕЕ" in labels, (kind, labels)
+        assert page._active_sort_col() == kind
+        assert header_active_text() == cap
+        assert f"сортировка по {prep}" in page._tooltip(page._relics[0])
+        assert f"Сортировка по {prep}" in page._sort_box.toolTip()
+
+    # «Средняя цена»: одна строка «СРЕДНЕЕ ≈ …»; активна колонка «СРЕДНЯЯ ЦЕНА».
+    page._sort_box.setCurrentIndex(page._sort_box.findData("avg"))
+    tp = tile_price("Axi A1")
+    assert tp._kind == "avg" and tp._two_line is False and tp._labelled_avg is True
+    assert tp._main_val is None and tp._avg_val.text() == "≈ 11,5"
+    labels = [lab.text() for lab in tp.findChildren(QLabel) if lab.text()]
+    assert "СРЕДНЕЕ" in labels
+    assert page._active_sort_col() == "avg"
+    assert header_active_text() == "СРЕДНЯЯ ЦЕНА"
+    assert "Сортировка по средней цене" in page._sort_box.toolTip()
+
+    # «Фарм отголосков»: снова простое «≈ …» (без подписи «СРЕДНЕЕ»), активна средняя колонка.
+    page._sort_box.setCurrentIndex(page._sort_box.findData("farm"))
+    tp = tile_price("Axi A1")
+    assert tp._kind == "avg" and tp._labelled_avg is False and tp._main_val is None
+    assert tp._avg_val.text() == "≈ 11,5"
+    labels = [lab.text() for lab in tp.findChildren(QLabel) if lab.text()]
+    assert not any("СРЕДНЕЕ" in s for s in labels)
+    assert page._active_sort_col() == "avg"
+    assert header_active_text() == "СРЕДНЯЯ ЦЕНА"
+
+
 # --------------------------------------------------------------------------- 0.3.14: arcanes sort/rank
 def _arcane_rows():
     return [
@@ -1394,6 +1474,619 @@ def test_market_orders_tab_rows_and_actions(new_window):
     assert w._inventory_page._tab == "prime"
 
 
+# --------------------------------------------------------------------------- 0.8.2: «Мои ордера» — поиск/сортировка/массовые действия
+def _set_up_market_orders(w, orders, items):
+    """Стенд 0.8.2: каталог (RU/EN имена), залогиненный аккаунт и заданный список ордеров."""
+    ctrl = w._controller
+
+    class _Cat:
+        def get_item(self, item_id):
+            return items.get(item_id)
+
+    ctrl.catalog = _Cat()
+    ctrl.market_account_status = lambda: {
+        "available": True, "logged_in": True, "name": "Tenno", "verified": True,
+        "orders": len(orders),
+    }
+    ctrl.my_sell_orders = lambda: list(orders)
+    ctrl.my_sell_orders_for = lambda item_id: [
+        o for o in ctrl.my_sell_orders() if o.get("itemId") == item_id
+    ]
+    w.show_page("market")
+    page = w._market_page
+    page.refresh_account_ui()
+    return page
+
+
+def test_market_orders_search_ru_en_and_yo(new_window):
+    """0.8.2: поиск по RU/EN названию и slug, «ё»=«е», счётчики групп, пустое состояние и сброс."""
+    w = new_window
+    items = {
+        "p1": {"ru_name": "Зефир Прайм: Приёмник", "en_name": "Zephyr Prime: Receiver",
+               "category": "prime_part"},
+        "p2": {"ru_name": "Бёрстон Прайм: Приёмник", "en_name": "Burston Prime: Receiver",
+               "category": "prime_part"},
+        "p3": {"ru_name": "Мистический Удар", "en_name": "Arcane Strike", "category": "other"},
+    }
+    orders = [
+        {"id": "o1", "itemId": "p1", "type": "sell", "platinum": 8, "quantity": 2, "visible": True},
+        {"id": "o2", "itemId": "p2", "type": "sell", "platinum": 5, "quantity": 1, "visible": True},
+        {"id": "o3", "itemId": "p3", "type": "sell", "platinum": 12, "quantity": 1, "visible": False},
+    ]
+    page = _set_up_market_orders(w, orders, items)
+
+    # Хуки тулбара и свойства строк для тестов.
+    assert page._toolbar.isHidden() is False
+    assert page._search.isHidden() is False and page._sort_combo.isHidden() is False
+    assert [r.property("orderId") for r in page._order_rows] == ["o1", "o2", "o3"]
+    rows = {r.property("orderId"): r for r in page._order_rows}
+    assert rows["o1"].property("groupKey") == "prime"
+    assert rows["o3"].property("groupKey") == "other"
+    assert rows["o1"].property("orderPrice") == 8
+    assert rows["o1"].property("orderHidden") is False
+    assert rows["o3"].property("orderHidden") is True
+    assert "zephyr prime receiver" in rows["o1"].property("searchText")
+
+    def shown():
+        return [r.property("orderId") for r in page._order_rows if not r.isHidden()]
+
+    # EN (имя/слова), RU, регистр и взаимозаменяемость «ё»/«е».
+    for query, expected in (
+        ("zephyr", ["o1"]),
+        ("receiver", ["o1", "o2"]),
+        ("ZEPHYR RECEIVER", ["o1"]),
+        ("зефир", ["o1"]),
+        ("зёфир", ["o1"]),
+        ("приёмник", ["o1", "o2"]),
+        ("приемник", ["o1", "o2"]),
+        ("удар", ["o3"]),
+    ):
+        page._search.setText(query)
+        assert shown() == expected, query
+        assert page._no_results.isHidden() is True, query
+
+    # Группа без совпадений скрыта; счётчик группы — по видимым строкам; сводка — «найдено».
+    page._search.setText("zephyr")
+    group_texts = {
+        h.property("groupKey"): getattr(h, "_title_label").text() for h in page._group_headers
+    }
+    assert group_texts["prime"] == "ПРАЙМ ХЛАМ — 1"
+    assert all(
+        h.isHidden() for h in page._group_headers if h.property("groupKey") == "other"
+    )
+    assert page._orders_summary.text().endswith("найдено: 1")
+
+    # Пустое состояние поиска: текст с запросом, кнопка сброса; шапка и группы скрыты.
+    page._search.setText("нетакого")
+    assert shown() == []
+    assert page._no_results.isHidden() is False
+    assert page._no_results_label.text() == "Ничего не найдено по запросу «нетакого»"
+    assert page._no_results_btn.text() == "Сбросить поиск"
+    assert page._table_head.isHidden() is True
+    assert all(h.isHidden() for h in page._group_headers)
+    assert "найдено: 0" in page._orders_summary.text()
+
+    # «Сбросить поиск» возвращает все строки и убирает пустое состояние.
+    page._no_results_btn.click()
+    assert page._search.text() == "" and page._search_query == ""
+    assert page._no_results.isHidden() is True
+    assert shown() == ["o1", "o2", "o3"]
+    assert "найдено:" not in page._orders_summary.text()
+
+
+def test_market_orders_search_combines_with_visibility_filter(new_window):
+    """0.8.2: поиск + чипы ВСЕ/ВИДИМЫЕ/СКРЫТЫЕ; пустые состояния и их кнопки сброса."""
+    w = new_window
+    items = {
+        "p1": {"ru_name": "Зефир Прайм: Приёмник", "category": "prime_part"},
+        "p2": {"ru_name": "Бёрстон Прайм: Приёмник", "category": "prime_part"},
+        "p3": {"ru_name": "Мистический Удар", "category": "other"},
+    }
+    orders = [
+        {"id": "o1", "itemId": "p1", "type": "sell", "platinum": 8, "quantity": 2, "visible": True},
+        {"id": "o2", "itemId": "p2", "type": "sell", "platinum": 5, "quantity": 1, "visible": True},
+        {"id": "o3", "itemId": "p3", "type": "sell", "platinum": 12, "quantity": 1, "visible": False},
+    ]
+    page = _set_up_market_orders(w, orders, items)
+
+    def shown():
+        return [r.property("orderId") for r in page._order_rows if not r.isHidden()]
+
+    # «удар» есть только у скрытого o3: при чипе «СКРЫТЫЕ» он виден, при «ВИДИМЫЕ» — пусто.
+    page._search.setText("удар")
+    assert shown() == ["o3"]
+    assert page._orders_summary.text().endswith("найдено: 1")
+    page._filter_buttons["hidden"].click()
+    assert page._order_filter == "hidden"
+    assert shown() == ["o3"]
+    assert page._orders_summary.text().endswith("найдено во всех: 1 · показано: 1")
+    page._filter_buttons["visible"].click()
+    assert page._order_filter == "visible"
+    assert shown() == []
+    # MF2 (B): совпадение по всем есть (o3), но фильтр «ВИДИМЫЕ» его скрыл.
+    assert page._no_results.isHidden() is False
+    assert page._no_results_label.text() == "В этом фильтре совпадений нет"
+    assert page._no_results_mode == "search_filter"
+    assert page._no_results_btn.text() == "Сбросить поиск"
+    assert page._no_results_btn.isHidden() is False
+    assert page._no_results_all_btn.isHidden() is False
+    assert page._no_results_all_btn.text() == "Искать во всех"
+    # Порядок кнопок в B: [Искать во всех][Сбросить поиск].
+    btns_row = page._no_results_btn.parentWidget()
+    assert [
+        btns_row.layout().itemAt(i).widget().text()
+        for i in range(btns_row.layout().count())
+    ] == ["Искать во всех", "Сбросить поиск"]
+    assert page._orders_summary.text().endswith("найдено во всех: 1 · показано: 0")
+    assert page._btn_hide_all.isEnabled() is False and page._btn_cancel_all.isEnabled() is False
+
+    # «Искать во всех» снимает фильтр, поисковый запрос сохраняется → снова виден o3.
+    page._no_results_all_btn.click()
+    assert page._order_filter == "all" and page._search.text() == "удар"
+    assert shown() == ["o3"]
+    assert page._no_results.isHidden() is True
+    assert page._orders_summary.text().endswith("найдено: 1")
+
+    # Снова «ВИДИМЫЕ» → B; «Сбросить поиск» чистит запрос, но фильтр остаётся.
+    page._filter_buttons["visible"].click()
+    assert page._no_results_mode == "search_filter"
+    page._no_results_btn.click()
+    assert page._search.text() == "" and page._order_filter == "visible"
+    assert shown() == ["o1", "o2"]
+    assert page._no_results.isHidden() is True
+    assert page._orders_summary.text().endswith("показано: 2")
+
+    # Нет совпадений по всем ордерам (при активном фильтре) → старый label, all-btn скрыта.
+    page._search.setText("нетакого")
+    assert shown() == []
+    assert page._no_results_mode == "search"
+    assert page._no_results_label.text() == "Ничего не найдено по запросу «нетакого»"
+    assert page._no_results_all_btn.isHidden() is True
+    assert page._no_results_btn.isHidden() is False
+    assert page._orders_summary.text().endswith("найдено во всех: 0 · показано: 0")
+    page._no_results_btn.click()
+    assert page._search.text() == "" and page._order_filter == "visible"
+    assert shown() == ["o1", "o2"]
+
+    # Пустое состояние фильтра без поиска (C): «В ЭТОМ ФИЛЬТРЕ ОРДЕРОВ НЕТ» + «Показать все».
+    orders[2]["visible"] = True  # теперь скрытых ордеров нет вообще
+    page.refresh_account_ui()
+    page._filter_buttons["hidden"].click()
+    assert page._order_filter == "hidden" and shown() == []
+    assert page._no_results.isHidden() is False
+    assert page._no_results_mode == "filter"
+    assert page._no_results_label.text() == "В ЭТОМ ФИЛЬТРЕ ОРДЕРОВ НЕТ"
+    assert page._no_results_btn.text() == "Показать все"
+    assert page._no_results_all_btn.isHidden() is True
+    page._no_results_btn.click()
+    assert page._order_filter == "all"
+    assert shown() == ["o1", "o2", "o3"]
+    assert page._no_results.isHidden() is True
+    assert page._no_results_mode == ""
+
+
+def test_market_orders_bulk_scope_respects_search_and_filter(new_window, qapp):
+    """0.8.2 r4 MF1/MF2: массовые — только показанные; адаптивные confirm-тексты/тултипы; disabled."""
+    w = new_window
+    items = {
+        "p1": {"ru_name": "Зефир Прайм: Приёмник", "en_name": "Zephyr Prime: Receiver",
+               "category": "prime_part"},
+        "p2": {"ru_name": "Бёрстон Прайм: Приёмник", "en_name": "Burston Prime: Receiver",
+               "category": "prime_part"},
+        "p3": {"ru_name": "Зефир Прайм: Система", "en_name": "Zephyr Prime: Systems",
+               "category": "prime_part"},
+        "p4": {"ru_name": "Мистический Удар", "en_name": "Arcane Strike", "category": "other"},
+    }
+    orders = [
+        {"id": "o1", "itemId": "p1", "type": "sell", "platinum": 8, "quantity": 2, "visible": True},
+        {"id": "o2", "itemId": "p2", "type": "sell", "platinum": 5, "quantity": 1, "visible": True},
+        {"id": "o3", "itemId": "p3", "type": "sell", "platinum": 20, "quantity": 1, "visible": False},
+        {"id": "o4", "itemId": "p4", "type": "sell", "platinum": 12, "quantity": 1, "visible": True},
+    ]
+    page = _set_up_market_orders(w, orders, items)
+    ctrl = w._controller
+    calls: list[tuple] = []
+    ctrl.market_hide_all_orders = lambda ids: calls.append(("hide", list(ids)))
+    ctrl.market_cancel_all_orders = lambda ids: calls.append(("cancel", list(ids)))
+
+    # Без поиска/фильтра область — все показанные (= все ордера); старые confirm-тексты.
+    assert page._bulk_scope_active() is False
+    assert page._bulk_targets("hide") == ["o1", "o2", "o4"]
+    assert page._bulk_targets("cancel") == ["o1", "o2", "o3", "o4"]
+    assert page._bulk_armed_label("hide", 3) == "Точно скрыть все 3?"
+    assert page._bulk_armed_label("cancel", 4) == "Точно отменить все 4?"
+
+    # Поиск «zephyr» → показаны o1 (видимый) и o3 (скрытый): hide только o1, cancel o1+o3.
+    page._search.setText("zephyr")
+    assert page._bulk_scope_active() is True
+    assert page._bulk_targets("hide") == ["o1"]
+    assert page._bulk_targets("cancel") == ["o1", "o3"]
+    assert page._bulk_armed_label("hide", 1) == "Точно скрыть 1 видимый?"
+    assert page._bulk_armed_label("hide", 5) == "Точно скрыть 5 видимых?"
+    assert page._bulk_armed_label("cancel", 1) == "Точно отменить 1 показанный?"
+    assert page._bulk_armed_label("cancel", 2) == "Точно отменить 2 показанных?"
+    assert page._bulk_armed_label("cancel", 5) == "Точно отменить 5 показанных?"
+    hide_tip = page._btn_hide_all.toolTip()
+    cancel_tip = page._btn_cancel_all.toolTip()
+    assert "Скрыть 1 видимый среди показанных (поиск/фильтр)" in hide_tip
+    assert "Отменить 2 показанных" in cancel_tip
+    assert "действует на показанные (поиск/фильтр)" in cancel_tip
+    assert "(в два клика)" in hide_tip and "(в два клика)" in cancel_tip
+    assert page._btn_hide_all.isEnabled() is True and page._btn_cancel_all.isEnabled() is True
+
+    # Armed-текст адаптивный; смена поиска сбрасывает armed, не вызывая контроллер.
+    page._btn_hide_all.click()
+    assert page._bulk_armed == "hide" and page._btn_hide_all.text() == "Точно скрыть 1 видимый?"
+    assert calls == []
+    page._search.setText("receiver")
+    assert page._bulk_armed is None and page._btn_hide_all.text() == "Скрыть всё"
+    assert calls == []
+
+    # Подтверждение hide в области поиска: в контроллер уходит только видимый среди показанных o1.
+    page._search.setText("zephyr")
+    page._btn_hide_all.click()
+    assert page._btn_hide_all.text() == "Точно скрыть 1 видимый?"
+    page._btn_hide_all.click()
+    assert calls == [("hide", ["o1"])]
+    assert page._bulk_busy == "hide"
+    ctrl.orders_bulk_done.emit(
+        {"action": "hide_all", "ok": 1, "total": 1, "failed": [], "ok_ids": ["o1"]}
+    )
+    qapp.processEvents()
+    assert page._bulk_busy == "" and page._bulk_armed is None
+
+    # Фильтр «ВИДИМЫЕ» при поиске: показан только o1; cancel считает только показанные.
+    page._filter_buttons["visible"].click()
+    assert page._bulk_targets("hide") == ["o1"]
+    assert page._bulk_targets("cancel") == ["o1"]
+    assert page._orders_summary.text().endswith("найдено во всех: 2 · показано: 1")
+    assert page._bulk_armed_label("cancel", 1) == "Точно отменить 1 показанный?"
+    assert "Отменить 1 показанный" in page._btn_cancel_all.toolTip()
+
+    # Фильтр «СКРЫТЫЕ» при поиске: показан только скрытый o3 → hide disabled, cancel enabled.
+    page._filter_buttons["hidden"].click()
+    assert page._bulk_targets("hide") == []
+    assert page._bulk_targets("cancel") == ["o3"]
+    assert page._btn_hide_all.isEnabled() is False
+    assert page._btn_cancel_all.isEnabled() is True
+    assert "уже скрыты" in page._btn_hide_all.toolTip()
+    assert "(в два клика)" not in page._btn_hide_all.toolTip()  # disabled — без подсказки о 2 кликах
+    page._btn_cancel_all.click()
+    assert page._bulk_armed == "cancel"
+    assert page._btn_cancel_all.text() == "Точно отменить 1 показанный?"
+    page._btn_cancel_all.click()
+    assert calls[-1] == ("cancel", ["o3"])
+    ctrl.orders_bulk_done.emit(
+        {"action": "cancel_all", "ok": 1, "total": 1, "failed": [], "ok_ids": ["o3"]}
+    )
+    qapp.processEvents()
+    assert page._bulk_busy == ""
+
+    # «удар» + «СКРЫТЫЕ»: совпадений в фильтре нет → B; обе массовые disabled, без «(в два клика)».
+    page._search.setText("удар")
+    assert page._order_filter == "hidden"
+    assert page._no_results_mode == "search_filter"
+    assert page._orders_summary.text().endswith("найдено во всех: 1 · показано: 0")
+    assert page._btn_hide_all.isEnabled() is False and page._btn_cancel_all.isEnabled() is False
+    assert "Нет показанных ордеров" in page._btn_hide_all.toolTip()
+    assert "Нет показанных ордеров" in page._btn_cancel_all.toolTip()
+    assert "(в два клика)" not in page._btn_hide_all.toolTip()
+    assert "(в два клика)" not in page._btn_cancel_all.toolTip()
+
+    # «Искать во всех»: фильтр all, запрос сохранён → виден o4, массовые снова активны.
+    page._no_results_all_btn.click()
+    assert page._order_filter == "all" and page._search.text() == "удар"
+    assert page._bulk_targets("hide") == ["o4"]
+    assert page._bulk_targets("cancel") == ["o4"]
+    assert page._btn_hide_all.isEnabled() is True and page._btn_cancel_all.isEnabled() is True
+    assert page._orders_summary.text().endswith("найдено: 1")
+
+    # Смена фильтра тоже сбрасывает armed (подпись возвращается, контроллер не вызван).
+    page._btn_hide_all.click()
+    assert page._bulk_armed == "hide" and page._btn_hide_all.text() == "Точно скрыть 1 видимый?"
+    before = list(calls)
+    page._filter_buttons["hidden"].click()
+    assert page._bulk_armed is None and page._btn_hide_all.text() == "Скрыть всё"
+    assert calls == before
+
+
+def test_market_orders_summary_tooltip_and_fit_at_1000(new_window, qapp):
+    """0.8.2 r4b MF3: короткая сводка при поиске/фильтре, полный разбор — в tooltip; не обрезается на 1000×660."""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtTest import QTest
+
+    w = new_window
+    w.resize(1000, 660)
+    w.show()
+    qapp.processEvents()
+    items = {
+        "p1": {"ru_name": "Зефир Прайм: Приёмник", "en_name": "Zephyr Prime: Receiver",
+               "category": "prime_part"},
+        "p2": {"ru_name": "Бёрстон Прайм: Приёмник", "en_name": "Burston Prime: Receiver",
+               "category": "prime_part"},
+        "p3": {"ru_name": "Мистический Удар", "en_name": "Arcane Strike", "category": "other"},
+    }
+    orders = [
+        {"id": "o1", "itemId": "p1", "type": "sell", "platinum": 8, "quantity": 2, "visible": True},
+        {"id": "o2", "itemId": "p2", "type": "sell", "platinum": 5, "quantity": 1, "visible": True},
+        {"id": "o3", "itemId": "p3", "type": "sell", "platinum": 12, "quantity": 1, "visible": False},
+    ]
+    page = _set_up_market_orders(w, orders, items)
+    QTest.qWait(150)
+    qapp.processEvents()
+
+    base = "ордеров на продажу: 3 · видимых: 2 · скрытых: 1"
+    summary = page._orders_summary
+
+    def check_fit():
+        qapp.processEvents()
+        assert summary.isVisible() is True
+        assert summary.width() >= summary.sizeHint().width(), (
+            summary.text(), summary.width(), summary.sizeHint().width(),
+        )
+        for btn in (page._btn_hide_all, page._btn_cancel_all):
+            assert btn.isVisible() is True
+            assert btn.width() >= btn.sizeHint().width(), (
+                btn.text(), btn.width(), btn.sizeHint().width(),
+            )
+            right = btn.mapTo(page, QPoint(0, 0)).x() + btn.width()
+            assert right <= page.width() - 28 + 1, (btn.text(), right, page.width())
+
+    # idle: базовая сводка, она же в tooltip.
+    assert summary.text() == base
+    assert summary.toolTip() == base
+    check_fit()
+
+    # Поиск при фильтре all: только «найдено: N»; полный разбор — в tooltip.
+    page._search.setText("zephyr")
+    assert summary.text() == "найдено: 1"
+    assert summary.toolTip() == (
+        base + "\nПоказано: 1 из 3 · найдено: 1 · поиск: «zephyr»"
+    )
+    check_fit()
+
+    # Только фильтр «СКРЫТЫЕ»: только «показано: M».
+    page._search.setText("")
+    page._filter_buttons["hidden"].click()
+    assert summary.text() == "показано: 1"
+    assert summary.toolTip() == base + "\nПоказано: 1 из 3 · фильтр: СКРЫТЫЕ"
+    check_fit()
+
+    # Поиск + фильтр «ВИДИМЫЕ»: совпадения receiver есть в обоих видимых ордерах.
+    page._search.setText("receiver")
+    page._filter_buttons["visible"].click()
+    assert summary.text() == "найдено во всех: 2 · показано: 2"
+    assert summary.toolTip() == (
+        base + "\nПоказано: 2 из 3 · найдено во всех: 2 · поиск: «receiver» · фильтр: ВИДИМЫЕ"
+    )
+    check_fit()
+
+    # «удар» + «ВИДИМЫЕ»: совпадение (скрытый o3) есть, показано 0 → короткая сводка.
+    page._search.setText("удар")
+    assert summary.text() == "найдено во всех: 1 · показано: 0"
+    assert summary.toolTip() == (
+        base + "\nПоказано: 0 из 3 · найдено во всех: 1 · поиск: «удар» · фильтр: ВИДИМЫЕ"
+    )
+    check_fit()
+
+    # Armed hide при поиске: сводка остаётся короткой, кнопка с адаптивным текстом не обрезается.
+    page._filter_buttons["all"].click()
+    page._search.setText("zephyr")
+    page._btn_hide_all.click()
+    assert page._bulk_armed == "hide"
+    assert page._btn_hide_all.text() == "Точно скрыть 1 видимый?"
+    assert summary.text() == "найдено: 1"
+    check_fit()
+    page._reset_bulk_arm()
+
+    # Idle + armed cancel: длинная база и «Точно отменить все 3?» помещаются на 1000×660.
+    page._search.setText("")
+    page._filter_buttons["all"].click()
+    assert summary.text() == base
+    page._btn_cancel_all.click()
+    assert page._btn_cancel_all.text() == "Точно отменить все 3?"
+    check_fit()
+    page._reset_bulk_arm()
+
+
+def test_market_orders_sort_within_groups_price_and_created(new_window):
+    """0.8.2: сортировка внутри групп — цена ↑/↓, createdAt (старые/новые), fallback порядка WFM."""
+    w = new_window
+    items = {
+        "p1": {"ru_name": "A1", "category": "prime_part"},
+        "p2": {"ru_name": "A2", "category": "prime_part"},
+        "p3": {"ru_name": "A3", "category": "prime_part"},
+        "p4": {"ru_name": "B1", "category": "other"},
+        "p5": {"ru_name": "B2", "category": "other"},
+    }
+    orders = [
+        {"id": "o1", "itemId": "p1", "type": "sell", "platinum": 8, "quantity": 1, "visible": True,
+         "createdAt": "2026-01-02T10:00:00Z"},
+        {"id": "o2", "itemId": "p2", "type": "sell", "platinum": 20, "quantity": 1, "visible": True,
+         "createdAt": "2026-01-03T10:00:00Z"},
+        {"id": "o3", "itemId": "p3", "type": "sell", "platinum": 5, "quantity": 1, "visible": True,
+         "createdAt": "2026-01-01T10:00:00Z"},
+        {"id": "o4", "itemId": "p4", "type": "sell", "platinum": 12, "quantity": 1, "visible": True,
+         "createdAt": "2026-01-05T10:00:00Z"},
+        {"id": "o5", "itemId": "p5", "type": "sell", "platinum": 3, "quantity": 1, "visible": True,
+         "createdAt": "2026-01-04T10:00:00Z"},
+    ]
+    page = _set_up_market_orders(w, orders, items)
+    assert [page._sort_combo.itemData(i) for i in range(page._sort_combo.count())] == [
+        "wf", "price_asc", "price_desc", "oldest", "newest",
+    ]
+    assert page._order_sort == "wf"
+
+    def ids():
+        return [r.property("orderId") for r in page._order_rows]
+
+    def pick(key):
+        idx = page._sort_combo.findData(key)
+        assert idx >= 0, key
+        page._sort_combo.setCurrentIndex(idx)
+        assert page._order_sort == key
+
+    assert ids() == ["o1", "o2", "o3", "o4", "o5"]  # группы: ПРАЙМ ХЛАМ → ДРУГОЕ (как на WFM)
+    pick("price_asc")
+    assert ids() == ["o3", "o1", "o2", "o5", "o4"]
+    pick("price_desc")
+    assert ids() == ["o2", "o1", "o3", "o4", "o5"]
+    pick("oldest")
+    assert ids() == ["o3", "o1", "o2", "o5", "o4"]
+    pick("newest")
+    assert ids() == ["o2", "o1", "o3", "o4", "o5"]
+    # Группы не смешиваются: все prime-строки раньше other-строк.
+    assert [r.property("groupKey") for r in page._order_rows] == (
+        ["prime"] * 3 + ["other"] * 2
+    )
+
+    # createdAt нет ни у одного ордера → fallback: порядок WFM (новые первыми).
+    for o in orders:
+        o.pop("createdAt")
+    page.refresh_account_ui()
+    assert page._order_sort == "newest"
+    assert ids() == ["o1", "o2", "o3", "o4", "o5"]
+    pick("oldest")
+    assert ids() == ["o3", "o2", "o1", "o5", "o4"]
+
+
+def test_market_orders_bulk_hide_and_cancel_two_step(new_window, qapp):
+    """0.8.2: «Скрыть всё» (только видимые) / «Отменить всё» (все) — armed→confirm, busy, прогресс, сброс."""
+    w = new_window
+    items = {
+        "p1": {"ru_name": "A1", "category": "prime_part"},
+        "p2": {"ru_name": "A2", "category": "prime_part"},
+        "p3": {"ru_name": "B1", "category": "other"},
+    }
+    orders = [
+        {"id": "o1", "itemId": "p1", "type": "sell", "platinum": 8, "quantity": 2, "visible": True},
+        {"id": "o2", "itemId": "p2", "type": "sell", "platinum": 5, "quantity": 1, "visible": False},
+        {"id": "o3", "itemId": "p3", "type": "sell", "platinum": 12, "quantity": 1, "visible": True},
+    ]
+    page = _set_up_market_orders(w, orders, items)
+    ctrl = w._controller
+    calls: list[tuple] = []
+    # Batch-методы не эмитят orders_bulk_done: busy/прогресс проверяем до ручного завершения.
+    ctrl.market_hide_all_orders = lambda ids: calls.append(("hide", list(ids)))
+    ctrl.market_cancel_all_orders = lambda ids: calls.append(("cancel", list(ids)))
+
+    assert page._order_counts == (3, 2, 1)
+    assert page._btn_hide_all.isEnabled() is True and page._btn_cancel_all.isEnabled() is True
+    assert page._btn_hide_all.text() == "Скрыть всё"
+    assert page._btn_cancel_all.text() == "Отменить всё"
+
+    # 1-й клик — armed-подтверждение, контроллер не вызван; число = только видимые (2).
+    page._btn_hide_all.click()
+    assert page._bulk_armed == "hide" and calls == []
+    assert page._btn_hide_all.text() == "Точно скрыть все 2?"
+
+    # Переключение на «Отменить всё» сбрасывает прежний armed и считает все 3 ордера.
+    page._btn_cancel_all.click()
+    assert page._bulk_armed == "cancel" and calls == []
+    assert page._btn_hide_all.text() == "Скрыть всё"
+    assert page._btn_cancel_all.text() == "Точно отменить все 3?"
+
+    qapp.processEvents()
+    page._btn_cancel_all.click()
+    assert calls == [("cancel", ["o1", "o2", "o3"])]
+    assert page._bulk_busy == "cancel" and page._btn_cancel_all.text() == "Отменяю…"
+    assert page._btn_hide_all.isEnabled() is False and page._btn_cancel_all.isEnabled() is False
+    assert "Отменяю ордера…" in page._orders_summary.text()
+
+    # Busy: повторные клики игнорируются; прогресс контроллера идёт в строку сводки.
+    page._btn_hide_all.click()
+    page._btn_cancel_all.click()
+    assert calls == [("cancel", ["o1", "o2", "o3"])]
+    page._on_bulk_progress(1, 3, "o2")
+    assert "Отменяю ордера… 2 из 3" in page._orders_summary.text()
+
+    # orders_bulk_done: busy/armed сняты, подписи и доступность кнопок восстановлены.
+    ctrl.orders_bulk_done.emit(
+        {"action": "cancel_all", "ok": 3, "total": 3, "failed": [], "ok_ids": ["o1", "o2", "o3"]}
+    )
+    qapp.processEvents()
+    assert page._bulk_busy == "" and page._bulk_armed is None
+    assert page._btn_cancel_all.text() == "Отменить всё"
+    assert page._btn_hide_all.text() == "Скрыть всё"
+    assert page._btn_hide_all.isEnabled() is True and page._btn_cancel_all.isEnabled() is True
+    assert "Отменяю" not in page._orders_summary.text()
+
+    # «Скрыть всё»: armed → confirm; в контроллер уходят ТОЛЬКО видимые id (o1, o3).
+    page._btn_hide_all.click()
+    assert page._bulk_armed == "hide" and page._btn_hide_all.text() == "Точно скрыть все 2?"
+    assert calls == [("cancel", ["o1", "o2", "o3"])]
+    page._btn_hide_all.click()
+    assert calls[-1] == ("hide", ["o1", "o3"])
+    assert page._bulk_busy == "hide" and page._btn_hide_all.text() == "Скрываю…"
+    assert page._btn_hide_all.isEnabled() is False
+    assert "Скрываю ордера…" in page._orders_summary.text()
+    page._on_bulk_progress(0, 2, "o1")
+    assert "Скрываю ордера… 1 из 2" in page._orders_summary.text()
+    ctrl.orders_bulk_done.emit(
+        {"action": "hide_all", "ok": 2, "total": 2, "failed": [], "ok_ids": ["o1", "o3"]}
+    )
+    qapp.processEvents()
+    assert page._bulk_busy == "" and page._bulk_armed is None
+    assert page._btn_hide_all.text() == "Скрыть всё" and page._btn_hide_all.isEnabled() is True
+
+    # Armed сбрасывается по таймеру/вручную, подпись возвращается, контроллер не вызывается.
+    page._btn_cancel_all.click()
+    assert page._bulk_armed == "cancel" and page._btn_cancel_all.text() == "Точно отменить все 3?"
+    page._reset_bulk_arm()
+    assert page._bulk_armed is None and page._btn_cancel_all.text() == "Отменить всё"
+    assert calls[-1] == ("hide", ["o1", "o3"])
+
+    # Если видимых ордеров не осталось — «Скрыть всё» disabled; «Отменить всё» доступна.
+    orders[0]["visible"] = False
+    orders[2]["visible"] = False
+    page.refresh_account_ui()
+    assert page._btn_hide_all.isEnabled() is False
+    assert page._btn_cancel_all.isEnabled() is True
+
+
+def test_market_orders_bulk_fallback_to_single_actions(new_window):
+    """0.8.2: без batch-методов UI идёт по одному через market_update_order/market_delete_order."""
+    w = new_window
+    items = {
+        "p1": {"ru_name": "A1", "category": "prime_part"},
+        "p2": {"ru_name": "A2", "category": "other"},
+    }
+    orders = [
+        {"id": "o1", "itemId": "p1", "type": "sell", "platinum": 8, "quantity": 2, "visible": True},
+        {"id": "o2", "itemId": "p2", "type": "sell", "platinum": 5, "quantity": 1, "visible": False},
+    ]
+    page = _set_up_market_orders(w, orders, items)
+    ctrl = w._controller
+    ctrl.market_hide_all_orders = None
+    ctrl.market_cancel_all_orders = None
+    updates: list[tuple] = []
+    deletes: list[str] = []
+    ctrl.market_update_order = lambda oid, **kw: updates.append((oid, kw))
+    ctrl.market_delete_order = lambda oid: deletes.append(oid)
+
+    # hide: только видимые (o1), по одному; busy не зависает.
+    page._btn_hide_all.click()
+    assert page._bulk_armed == "hide"
+    page._btn_hide_all.click()
+    assert updates == [("o1", {"visible": False})]
+    assert page._bulk_busy == "" and page._bulk_armed is None
+    assert page._btn_hide_all.text() == "Скрыть всё"
+
+    # cancel: все ордера (включая скрытый) — по одному DELETE.
+    page._btn_cancel_all.click()
+    page._btn_cancel_all.click()
+    assert deletes == ["o1", "o2"]
+    assert page._bulk_busy == "" and page._btn_cancel_all.text() == "Отменить всё"
+
+    # Нет ни batch-, ни одиночных методов → спокойное сообщение, без падения и зависшего busy.
+    ctrl.market_update_order = None
+    ctrl.market_delete_order = None
+    page._btn_hide_all.click()
+    page._btn_hide_all.click()
+    assert page._bulk_busy == "" and page._bulk_armed is None
+    assert "Массовые действия недоступны" in page._orders_summary.text()
+
+
 # --------------------------------------------------------------------------- 0.4.4: responsive grid
 def test_inventory_large_grid_fits_viewport_after_resize(new_window):
     from PySide6.QtTest import QTest
@@ -1760,6 +2453,41 @@ def test_settings_tabs_and_quick_toggles(new_window):
     assert page._quick_overlay_cb.isChecked() is False
 
 
+def test_settings_tabs_stay_fixed_and_body_scroll_resets(new_window, qapp):
+    """0.8.2: шапка/табы/футер вне скролла; скроллится только тело; set_tab сбрасывает скролл в 0."""
+    w = new_window
+    w.resize(1000, 660)
+    w.show()
+    w.show_page("settings")
+    qapp.processEvents()
+    page = w._settings_page
+    page.set_tab("ledger")
+    qapp.processEvents()
+
+    bar = page._body_scroll.verticalScrollBar()
+    assert bar.maximum() > 0  # высокая вкладка «Инвентарь и учёт» действительно скроллится
+    bar.setValue(bar.maximum())
+    qapp.processEvents()
+    assert bar.value() > 0
+
+    # Табы — фиксированная рамка страницы: не внутри скролла, видимы и не сжаты (fixed 35 px).
+    for key, btn in page._tab_buttons.items():
+        assert btn.isVisible() is True, key
+        assert btn.height() >= 30, (key, btn.height())
+        assert page._body_scroll.isAncestorOf(btn) is False, key
+    assert page._body_scroll.isAncestorOf(page._panels["ledger"]) is True
+    assert page._version_label.isVisible() is True
+    assert page._body_scroll.isAncestorOf(page._version_label) is False
+
+    # Переключение вкладки открывает её с начала — чужой scroll-offset не наследуется.
+    page.set_tab("system")
+    qapp.processEvents()
+    assert bar.value() == 0
+    assert page._panels["system"].isVisible() is True
+    for key, btn in page._tab_buttons.items():
+        assert btn.isVisible() is True and btn.height() >= 30, key
+
+
 def test_settings_autostart_and_notifications_gating(new_window):
     w = new_window
     page = w._settings_page
@@ -1949,6 +2677,104 @@ def test_ledger_journal_resolves_item_names(new_window):
     assert "награда релика" in journal and "крафт" in journal
     tip = page._ledger_events_label.toolTip()
     assert raw_known in tip and raw_unknown in tip  # коды доступны для сверки в tooltip
+
+
+def test_ledger_journal_fallback_names_for_resources_and_refs(new_window):
+    """0.8.2 r4 (B1): вне каталога — словарь ресурсов/humanize basename; нечитаемые коды → «Неизвестный предмет»."""
+    from havvframe.ui.pages_misc import _humanize_game_ref
+
+    w = new_window
+    page = w._settings_page
+    ctrl = w._controller
+    page.set_tab("ledger")
+    ctrl.catalog = None  # всё разрешается только fallback'ом
+
+    fallback = {
+        "/Lotus/Types/Items/MiscItems/OrokinCatalyst": "Катализатор Орокин",
+        "/Lotus/Types/Items/MiscItems/WeaponPrimaryArcaneUnlocker": (
+            "Разблокировщик арканов (основное оружие)"
+        ),
+        "/Lotus/Types/Items/MiscItems/CodaWeaponBucks": "Жетоны Coda",
+        "/Lotus/Weapons/Tenno/Melee/CodaPathocyst/CodaPathocyst": "Coda Pathocyst",
+        "/Lotus/Weapons/Tenno/Shotgun/1999InfShotgun/1999InfShotgunWeapon": "1999 Inf Shotgun",
+        "/Lotus/Types/StoreItems/AvatarImages/AvatarImageConqueraGlyphVI": "Аватар: Conquera VI",
+        "/Lotus/Interface/Graphics/CustomUI/Backgrounds/ConqueraBackground": "Фон: Conquera",
+        "/Lotus/Types/StoreItems/Titles/TitleVorunaPrime": "Титул: Voruna Prime",
+    }
+    for ref, expected in fallback.items():
+        assert _humanize_game_ref(ref) == expected, ref
+        assert page._resolve_item_name(ref) == (expected, False), ref
+
+    unreadable = [
+        "/Lotus/Types/Items/MiscItems/T1VoidProjectionSomething",
+        "/Lotus/Types/Recipe/Foo",
+        "/Lotus/Types/Items/MiscItems/ZXQ_000",
+    ]
+    for ref in unreadable:
+        assert _humanize_game_ref(ref) == "", ref
+        assert page._resolve_item_name(ref) == ("Неизвестный предмет", False), ref
+
+    # Журнал: fallback-имена печатаются, сырые id — только в tooltip.
+    ctrl.ledger_state = {
+        "items": 4,
+        "events": 4,
+        "recent": [
+            {"ts": 1_700_000_300, "delta": 1,
+             "ref": "/Lotus/Types/Items/MiscItems/OrokinCatalyst", "reason": "reward"},
+            {"ts": 1_700_000_200, "delta": -1,
+             "ref": "/Lotus/Weapons/Tenno/Melee/CodaPathocyst/CodaPathocyst", "reason": "craft"},
+            {"ts": 1_700_000_100, "delta": 1,
+             "ref": "/Lotus/Types/StoreItems/AvatarImages/AvatarImageConqueraGlyphVI",
+             "reason": "reward"},
+            {"ts": 1_700_000_000, "delta": -1,
+             "ref": "/Lotus/Types/Items/MiscItems/ZXQ_000", "reason": "craft"},
+        ],
+    }
+    page._refresh_ledger_status()
+    journal = page._ledger_events_label.text()
+    assert "Катализатор Орокин" in journal
+    assert "Coda Pathocyst" in journal
+    assert "Аватар: Conquera VI" in journal
+    assert "Неизвестный предмет" in journal
+    assert "ZXQ_000" not in journal and "OrokinCatalyst" not in journal
+    tip = page._ledger_events_label.toolTip()
+    assert "/Lotus/Types/Items/MiscItems/OrokinCatalyst" in tip
+    assert "/Lotus/Types/Items/MiscItems/ZXQ_000" in tip
+
+
+def test_settings_reconcile_fallback_names(new_window):
+    """0.8.2 r4: «РАСХОЖДЕНИЯ» используют тот же fallback-резолвер (словарь/humanize), raw — в tooltip."""
+    from PySide6.QtWidgets import QLabel
+
+    w = new_window
+    page = w._settings_page
+    ctrl = w._controller
+    page.set_tab("ledger")
+    ctrl.catalog = None
+    refs = [
+        (1, "/Lotus/Types/Items/MiscItems/ArgonCrystal"),
+        (2, "/Lotus/Types/Items/MiscItems/Forma"),
+        (3, "/Lotus/Types/Items/MiscItems/CoHResourceCommonItem"),
+        (4, "/Lotus/Types/Items/MiscItems/ZXQ_000"),
+    ]
+    ctrl.reconcile_items = [
+        {"id": i, "ts": 1_700_000_000 + i, "delta": -1,
+         "name": ref.rsplit("/", 1)[-1], "ref": ref, "reason": "snapshot"}
+        for i, ref in refs
+    ]
+    page._reconcile_sig = None
+    page._refresh_reconcile()
+
+    rows = [page._reconcile_box.itemAt(i).widget() for i in range(page._reconcile_box.count())]
+    labels = [" ".join(lab.text() for lab in row.findChildren(QLabel)) for row in rows]
+    assert any("Аргон" in s for s in labels)
+    assert any("Форма" in s for s in labels)
+    assert any("CoH Resource Common Item" in s for s in labels)
+    assert any("Неизвестный предмет" in s for s in labels)
+    assert all("ArgonCrystal" not in s and "ZXQ_000" not in s for s in labels)
+    tips = [row.toolTip() for row in rows]
+    assert any("ArgonCrystal" in t for t in tips)
+    assert any("ZXQ_000" in t for t in tips)
 
 
 def test_aleca_dead_banner_offers_ledgerx(new_window):

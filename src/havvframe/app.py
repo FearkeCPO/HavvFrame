@@ -131,6 +131,9 @@ class HavvFrameApp(QObject):
     #: 0.4.6: bulk sell progress (done, total, name) / final results (list of dicts).
     batch_progress = Signal(int, int, str)
     batch_sell_done = Signal(object)
+    #: 0.8.2: bulk hide/cancel of own orders finished:
+    #: {"action": "hide_all"|"cancel_all", "ok", "total", "failed", "ok_ids"}.
+    orders_bulk_done = Signal(object)
     #: 0.5.0: Tesseract download/install finished (ok).
     tesseract_done = Signal(bool)
     #: Emitted on the Qt main thread when a background readiness check finishes.
@@ -2301,6 +2304,99 @@ class HavvFrameApp(QObject):
 
         threading.Thread(target=work, name="havvframe-batch-sell", daemon=True).start()
 
+    # ---- 0.8.2: bulk hide / cancel of own sell orders --------------------------------
+    def _market_bulk_orders(self, action: str, order_ids: Any) -> None:
+        """0.8.2: one worker for «Скрыть всё» / «Отменить всё» (WFM allows ~3 writes/s).
+
+        Orders are processed one by one with a ~0.35 s pause; a failure on one order
+        does not stop the rest.  Progress — ``batch_progress(i, total, order_id)``;
+        final result — ``orders_bulk_done({...})`` + notice/error; own orders are
+        re-read afterwards.
+
+        For ``cancel_all`` every id is put into ``_wf_delete_pending`` first and the
+        successfully deleted ones move to ``_wf_order_removed`` (except 404
+        ``already_gone``, which is not «our» removal) — exactly like
+        ``market_delete_order``, so the LedgerX sale detector never counts our own
+        bulk cancel as a sale.
+        """
+        ids: list[str] = []
+        for raw in order_ids or []:
+            oid = str(raw or "")
+            if oid and oid not in ids:
+                ids.append(oid)
+        total = len(ids)
+        if not total:
+            try:
+                self.orders_bulk_done.emit(
+                    {"action": action, "ok": 0, "total": 0, "failed": [], "ok_ids": []}
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        acc = self.account
+        if acc is None:
+            message = "аккаунт недоступен"
+            self.error.emit(f"Warframe.Market: {message}")
+            try:
+                self.orders_bulk_done.emit(
+                    {
+                        "action": action,
+                        "ok": 0,
+                        "total": total,
+                        "failed": [{"id": i, "message": message} for i in ids],
+                        "ok_ids": [],
+                    }
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        if action == "cancel_all":
+            # 0.6.4: наше снятие — не продажа (см. _ledger_wf_orders_changed).
+            self._wf_delete_pending.update(ids)
+
+        def work() -> None:
+            ok_ids: list[str] = []
+            gone_ids: list[str] = []
+            failed: list[dict[str, str]] = []
+            for i, oid in enumerate(ids):
+                try:
+                    self.batch_progress.emit(i, total, oid)
+                except Exception:  # noqa: BLE001
+                    pass
+                if i:
+                    time.sleep(0.35)  # stay below the WFM write rate limit (~3 req/s)
+                try:
+                    if action == "hide_all":
+                        acc.update_order(oid, visible=False)
+                    else:
+                        result = acc.delete_order(oid)
+                        if isinstance(result, dict) and result.get("already_gone"):
+                            # 404: ордер уже исчез (продан/снят не нами) — не выдаём за наше снятие.
+                            gone_ids.append(oid)
+                    ok_ids.append(oid)
+                except Exception as exc:  # noqa: BLE001 - message is user-facing
+                    failed.append({"id": oid, "message": str(exc) or type(exc).__name__})
+            self._account_result.emit(
+                "orders_bulk",
+                {
+                    "action": action,
+                    "ok_ids": ok_ids,
+                    "gone_ids": gone_ids,
+                    "failed": failed,
+                    "total": total,
+                },
+            )
+
+        threading.Thread(target=work, name="havvframe-market-bulk", daemon=True).start()
+
+    def market_hide_all_orders(self, order_ids: list[str]) -> None:
+        """0.8.2: hide many own orders (``PATCH {visible: false}`` each) in a worker thread."""
+        self._market_bulk_orders("hide_all", order_ids)
+
+    def market_cancel_all_orders(self, order_ids: list[str]) -> None:
+        """0.8.2: cancel many own orders (``DELETE`` each) in a worker thread."""
+        self._market_bulk_orders("cancel_all", order_ids)
+
     def market_refresh_prices(self, item_ids: list[str]) -> None:
         """0.4.8: force-refresh quotes for several items (the «Проверить цены» button).
 
@@ -2456,6 +2552,52 @@ class HavvFrameApp(QObject):
                 pass
             if ok_n:
                 self.refresh_my_orders()
+            return
+        elif kind == "orders_bulk":
+            payload = data if isinstance(data, dict) else {}
+            action = str(payload.get("action") or "")
+            ok_ids = [str(x) for x in (payload.get("ok_ids") or []) if x]
+            gone_ids = {str(x) for x in (payload.get("gone_ids") or []) if x}
+            failed = [f for f in (payload.get("failed") or []) if isinstance(f, dict)]
+            try:
+                total = int(payload.get("total") or (len(ok_ids) + len(failed)))
+            except (TypeError, ValueError):
+                total = len(ok_ids) + len(failed)
+            ok_n = len(ok_ids)
+            if action == "cancel_all":
+                # Как market_delete_order/order_ok: снятые нами ордера не считаются продажей.
+                for oid in ok_ids:
+                    self._wf_delete_pending.discard(oid)
+                    if oid not in gone_ids:
+                        self._wf_order_removed.add(oid)
+                for f in failed:
+                    self._wf_delete_pending.discard(str(f.get("id") or ""))
+            verb = "скрыто" if action == "hide_all" else "отменено"
+            log.info("market account: bulk %s — %d of %d ok", action, ok_n, total)
+            if failed:
+                first = str(failed[0].get("message") or "не удалось выполнить действие")
+                extra = f" (и ещё {len(failed) - 1})" if len(failed) > 1 else ""
+                self.error.emit(
+                    f"Warframe.Market: {verb} {ok_n} из {total}; ошибка: {first}{extra}"
+                )
+            else:
+                self.notice.emit(f"Warframe.Market: {verb} ордеров: {ok_n}")
+            try:
+                self.orders_bulk_done.emit(
+                    {
+                        "action": action,
+                        "ok": ok_n,
+                        "total": total,
+                        "failed": failed,
+                        "ok_ids": ok_ids,
+                    }
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            if ok_n:
+                self.refresh_my_orders()
+            self.account_changed.emit()
+            self.status_changed.emit()
             return
         elif kind == "price":
             payload = data if isinstance(data, dict) else {}
