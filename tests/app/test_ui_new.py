@@ -3699,3 +3699,42 @@ def test_welcome_dialog_alecaframe_step(new_window, qapp):
         assert dlg.isVisible() is True and accepted == []
     finally:
         dlg.close()
+
+
+# --------------------------------------------------------------------------- 0.8.3: нижняя кромка неактивного #chip
+def test_chip_normal_bottom_border_visible(qapp):
+    """0.8.3: у невыбранного #chip нижняя кромка — видимая рамка BORDER 2 px, а не transparent.
+
+    Раньше нижние 2 px были зарезервированы прозрачными ради золотой полосы active/checked,
+    поэтому у неактивных чипов (эр, «Мои ордера», «Ориентир») отсутствовала нижняя часть рамки.
+    """
+    import re
+
+    from PySide6.QtGui import QColor
+    from PySide6.QtWidgets import QPushButton
+
+    from havvframe.ui.theme import BORDER, QSS
+
+    # 1) Собранный QSS: обычное состояние #chip (не :hover/:focus/active/checked).
+    base = re.search(r"QPushButton#chip\s*\{([^}]*)\}", QSS)
+    assert base is not None
+    bottom = re.search(r"border-bottom\s*:\s*([^;]+);", base.group(1))
+    assert bottom is not None
+    assert bottom.group(1).strip() == f"2px solid {BORDER}"
+    assert "transparent" not in bottom.group(1).lower()
+
+    # 2) Offscreen-рендер: нижние 2 px неактивного чипа окрашены в цвет рамки (как верх/бока),
+    #    толщина 2 px сохранена — высота чипа остаётся 30 px.
+    btn = QPushButton("ВСЕ")
+    btn.setObjectName("chip")
+    btn.setStyleSheet(QSS)
+    btn.resize(btn.sizeHint())
+    assert btn.height() == 30
+    img = btn.grab().toImage()
+    width, height = img.width(), img.height()
+    border = QColor(BORDER).rgb()
+    assert width >= 8 and height == btn.height()
+    for x in (width // 4, width // 2, 3 * width // 4):
+        assert img.pixel(x, height - 1) == border
+        assert img.pixel(x, height - 2) == border
+    assert img.pixel(width // 2, 0) == border  # верхняя кромка — та же рамка

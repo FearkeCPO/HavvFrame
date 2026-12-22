@@ -565,7 +565,7 @@ QPushButton#linkBtn:disabled { color: $TEXT_FAINT; border-bottom-color: $BORDER_
 
 /* ---------- toggles: chips / segments / tabs ---------- */
 QPushButton#chip {
-    background: transparent; border: 1px solid $BORDER; border-bottom: 2px solid transparent;
+    background: transparent; border: 1px solid $BORDER; border-bottom: 2px solid $BORDER;
     border-radius: ${RADIUS}px; padding: 0 10px; min-height: 27px; color: $TEXT_DIM;
     font-family: $STACK_CAPS; font-size: 11px; font-weight: 600; letter-spacing: 1.0px;
 }
