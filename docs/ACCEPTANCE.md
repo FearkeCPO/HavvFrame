@@ -2042,7 +2042,6 @@ stale=True`) → для rank-строки unit=None.
   `tests/app/test_arcane_ui.py` (ячейки, бейджи, «≈», half-up, рейл, Batch/Sell, F1,
   edge), остальные — Batch/Sell/account/app/AI-ledger + обновления pinned.
 - Чистый клон — 785 passed, 11 skipped (1 warning).
-- Артефакты 0.8.3 (`HavvFrame-0.8.3-setup.exe`, `HavvFrame-0.8.3-portable.zip`,
 - **Артефакты 0.8.3**: `HavvFrame-0.8.3-portable.zip` (179,06 МБ, SHA-256 `6af7ab0517473aa98526f34fa352f4abea6c7681677c62fe5965bd0cf1360691`); `HavvFrame-0.8.3-setup.exe` (132,03 МБ, SHA-256 `c97ce38ef2e7633037924f85e27836ab373880864da327671de2e8f0109d7ae1`); `dist/SHA256SUMS.txt`; stage-аудит `check_release.py --scan-dir build/release_stage/HavvFrame` — OK; `release.ps1 -Version 0.8.3` — успешно; 0.8.2-ассеты → `research/archive/0.8.2/`; тег `v0.8.3`.
 - Скриншоты: 24 новых `ui_arcanes*` + 31 переснятый PNG (в т.ч. инвентарь, настройки,
   «Платина», «Мои ордера», About).
