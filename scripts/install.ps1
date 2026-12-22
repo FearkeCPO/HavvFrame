@@ -14,7 +14,7 @@
 
 .EXAMPLE
     pwsh -File scripts\install.ps1
-    pwsh -File scripts\install.ps1 -ZipPath dist\HavvFrame-0.1.1-portable.zip
+    pwsh -File scripts\install.ps1 -ZipPath dist\HavvFrame-0.9.0-beta.1-portable.zip
     pwsh -File scripts\install.ps1 -Uninstall
     pwsh -File scripts\install.ps1 -InstallDir "$env:LOCALAPPDATA\Programs\HavvFrame" -NoLaunch
 #>
@@ -112,7 +112,7 @@ if ($Uninstall) {
 # ------------------------------------------------------------------- install
 $zip = Find-Zip $ZipPath
 if (-not $Version) {
-    $m = [regex]::Match((Split-Path -Leaf $zip), "$AppName-(\d+\.\d+\.\d+)-portable\.zip")
+    $m = [regex]::Match((Split-Path -Leaf $zip), "$AppName-(\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?)-portable\.zip")
     if ($m.Success) { $Version = $m.Groups[1].Value } else { $Version = 'unknown' }
 }
 $running = Get-Process -Name $AppName -ErrorAction SilentlyContinue

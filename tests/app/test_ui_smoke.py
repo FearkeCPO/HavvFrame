@@ -300,10 +300,15 @@ def test_about_button_opens_about_dialog(window, qapp):
     assert f"v{__version__}" in dlg.changelog_text
     # 0.8.3: заголовок версии динамический — привязан к __version__, не к «v0.8.0».
     assert f"ЧТО НОВОГО В v{__version__}" in dlg.changelog_text
-    assert "v0.8.3" in dlg.changelog_text
-    assert "Мистификаторы: цены по рангу" in dlg.changelog_text
-    assert "Максимальные и немаксимальные мистификаторы" in dlg.changelog_text
-    assert "Продажа мистиков: в ордер уходят ранг" in dlg.changelog_text
+    # 0.9.0-beta.1: «Что нового» закреплено за текущей бетой, а не за 0.8.x.
+    assert "v0.9.0-beta.1" in dlg.changelog_text
+    assert "Ссылки на GitHub Releases теперь кликабельные" in dlg.changelog_text
+    assert "неполный ответ по рангам" in dlg.changelog_text
+    assert "У неактивных чипов-фильтров снова видна нижняя рамка" in dlg.changelog_text
+    # 0.8.3: старые пункты «Что нового» заменены, а не дописаны к новым.
+    assert "Мистификаторы: цены по рангу" not in dlg.changelog_text
+    assert "Максимальные и немаксимальные мистификаторы" not in dlg.changelog_text
+    assert "Продажа мистиков: в ордер уходят ранг" not in dlg.changelog_text
     assert "Настройки: табы и шапка остаются на месте" not in dlg.changelog_text
     assert "Реликвии: при сортировке по золоту/серебру/бронзе" not in dlg.changelog_text
     assert "Мои ордера: поиск по русскому и английскому названию" not in dlg.changelog_text

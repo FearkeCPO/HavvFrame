@@ -2,11 +2,15 @@
 ; HavvFrame — Inno Setup 6 installer (per-user, no admin rights required)
 ;
 ; Build (from the repo root, after PyInstaller has produced dist\HavvFrame):
-;   iscc /DMyAppVersion=0.1.1 /DMyAppVersionNumeric=0.1.1.0 ^
+;   iscc /DMyAppVersion=0.9.0-beta.1 /DMyAppVersionNumeric=0.9.0.0 ^
 ;        /DStageDir=<abs path to staged HavvFrame folder> installer\HavvFrame.iss
 ; Usually you do not call ISCC directly — run scripts\release.ps1, which stages
 ; the clean onedir build (public docs only, no docs/dev, no research/live) and
 ; passes the defines below.
+;
+; MyAppVersion may carry a pre-release label (shown to users, e.g. 0.9.0-beta.1);
+; MyAppVersionNumeric must stay a four-number X.Y.Z.W value (e.g. 0.9.0.0) because
+; Windows version resources only accept numeric parts.
 ;
 ; Installs to %LOCALAPPDATA%\Programs\HavvFrame (per-user), creates Start Menu
 ; and Desktop shortcuts, registers an uninstaller in "Apps & features", and
@@ -49,8 +53,9 @@ DisableDirPage=yes
 DisableProgramGroupPage=yes
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
-; Windows 10/11 x64 only (the app uses WinRT OCR and 64-bit Python).
-MinVersion=10.0
+; Windows 11 x64 only (the app uses WinRT OCR and 64-bit Python; Windows 10 is
+; not tested/supported). 10.0.22000 is the first Windows 11 build.
+MinVersion=10.0.22000
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ; Output: dist\HavvFrame-<version>-setup.exe
@@ -67,7 +72,8 @@ UninstallDisplayName={#MyAppName} {#MyAppVersion}
 UninstallDisplayIcon={app}\{#MyAppExeName}
 VersionInfoVersion={#MyAppVersionNumeric}
 VersionInfoProductName={#MyAppName}
-VersionInfoProductVersion={#MyAppVersion}
+VersionInfoProductVersion={#MyAppVersionNumeric}
+VersionInfoProductTextVersion={#MyAppVersion}
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription={#MyAppName} Setup
 VersionInfoCopyright={#MyAppCopyright}

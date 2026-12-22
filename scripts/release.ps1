@@ -7,10 +7,13 @@
 .DESCRIPTION
     Run from anywhere:
         powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.1.1
+        powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.9.0-beta.1
 
     Steps:
-      1. -Version X.Y.Z (default: current havvframe.__version__) -> updates
-         src\havvframe\__init__.py and pyproject.toml (unless -NoBump).
+      1. -Version X.Y.Z or X.Y.Z-beta.N (also -alpha.N / -rc.N; default: current
+         havvframe.__version__) -> updates src\havvframe\__init__.py with the version
+         as given and pyproject.toml with its PEP 440 form (0.9.0-beta.1 -> 0.9.0b1)
+         unless -NoBump. Inno's numeric version is the base X.Y.Z + ".0" (0.9.0.0).
       2. PII/fixture audit: scripts\sanitize_fixtures.py --check + scripts\check_release.py.
       3. Full pytest (.venv) unless -SkipTests.
       4. PyInstaller (HavvFrame.spec) unless -SkipBuild -> dist\HavvFrame\.
@@ -26,6 +29,7 @@
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.1.1
+    powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.9.0-beta.1
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -ChecksOnly
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -SkipTests -SkipBuild -SkipInstaller   # re-stage + zip existing build
 #>
@@ -57,6 +61,26 @@ function Write-Utf8NoBom([string]$Path, [string]$Text) {
     [System.IO.File]::WriteAllText($Path, $Text, (New-Object System.Text.UTF8Encoding($false)))
 }
 
+function ConvertTo-Pep440Version([string]$Version) {
+    # pyproject.toml must use a PEP 440 version: 0.9.0-beta.1 -> 0.9.0b1,
+    # 0.9.0-alpha.1 -> 0.9.0a1, 0.9.0-rc.1 -> 0.9.0rc1; plain X.Y.Z is unchanged.
+    if ($Version -match '^(\d+\.\d+\.\d+)-(alpha|beta|rc)\.(\d+)$') {
+        $tag = switch ($Matches[2]) {
+            'alpha' { 'a' }
+            'beta'  { 'b' }
+            'rc'    { 'rc' }
+        }
+        return "$($Matches[1])$tag$($Matches[3])"
+    }
+    return $Version
+}
+
+function ConvertTo-NumericVersion([string]$Version) {
+    # Inno Setup version resources accept only numeric X.Y.Z.W: 0.9.0-beta.1 -> 0.9.0.0,
+    # plain 0.8.3 -> 0.8.3.0.
+    return "$(($Version -split '-', 2)[0]).0"
+}
+
 if (-not (Test-Path -LiteralPath $Python)) { Stop-Release "venv not found: $Python (create .venv and pip install -r requirements-dev.txt)" }
 
 Push-Location $Root
@@ -64,7 +88,7 @@ try {
     # ------------------------------------------------------------------ version
     $Current = (& $Python -c "import sys; sys.path.insert(0,'src'); import havvframe; print(havvframe.__version__)").Trim()
     if (-not $Version) { $Version = $Current }
-    if ($Version -notmatch '^\d+\.\d+\.\d+$') { Stop-Release "invalid -Version '$Version' (expected X.Y.Z, e.g. 0.1.1)" }
+    if ($Version -notmatch '^\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?$') { Stop-Release "invalid -Version '$Version' (expected X.Y.Z or X.Y.Z-beta.N, e.g. 0.1.1 or 0.9.0-beta.1)" }
 
     # -------------------------------------------------------------- git hygiene
     # Checked BEFORE the version bump: bumping __init__.py/pyproject.toml would otherwise
@@ -93,12 +117,13 @@ try {
             Write-Utf8NoBom $initPath $initNew
             $projPath = Join-Path $Root 'pyproject.toml'
             $projText = [System.IO.File]::ReadAllText($projPath)
-            $projNew = [regex]::Replace($projText, '(?m)^version\s*=\s*"[^"]+"', "version = `"$Version`"")
+            $projVersion = ConvertTo-Pep440Version $Version
+            $projNew = [regex]::Replace($projText, '(?m)^version\s*=\s*"[^"]+"', "version = `"$projVersion`"")
             if ($projNew -eq $projText) { Write-Warning "could not update version in pyproject.toml (pattern not found)" }
             Write-Utf8NoBom $projPath $projNew
             $check = (& $Python -c "import sys; sys.path.insert(0,'src'); import havvframe; print(havvframe.__version__)").Trim()
             if ($check -ne $Version) { Stop-Release "version bump failed: havvframe.__version__ is '$check'" }
-            Write-Ok "version is now $Version (src\havvframe\__init__.py, pyproject.toml)"
+            Write-Ok "version is now $Version (src\havvframe\__init__.py, pyproject.toml: $projVersion)"
         }
     } else {
         Write-Step "version: $Version"
@@ -220,7 +245,7 @@ try {
             Write-Warning 'Inno Setup (ISCC.exe) not found: installer skipped. Install with "winget install --id JRSoftware.InnoSetup -e", or use scripts\install.ps1 with the portable zip (see docs\PUBLISHING.md).'
         } else {
             Write-Step "Inno Setup -> $Setup"
-            $Numeric = "$Version.0"
+            $Numeric = ConvertTo-NumericVersion $Version
             & $Iscc "/DMyAppVersion=$Version" "/DMyAppVersionNumeric=$Numeric" "/DStageDir=$Stage" (Join-Path $Root 'installer\HavvFrame.iss') | Out-Host
             if ($LASTEXITCODE -ne 0) { Stop-Release "ISCC failed (exit $LASTEXITCODE)" }
             if (-not (Test-Path -LiteralPath $Setup)) { Stop-Release "installer output missing: $Setup" }

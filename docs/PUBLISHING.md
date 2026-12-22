@@ -28,7 +28,8 @@
   игроков, session-id/ники в `EE.log`, внутренние пути и ссылки на приватные артефакты.
 - **`docs/ACCEPTANCE.md`** — оставлен в публичном репо, но очищен: локальные пути (`<диск>:\...`,
   `live/...`, `tests/_tmp/...`) заменены текстом, ссылки на скриншоты ведут в `docs/screenshots/`.
-  Это исторический отчёт о приёмке (v0.1.0 → v0.8.3); актуальные изменения — в `CHANGELOG.md`.
+  Это исторический отчёт о приёмке (v0.1.0 → v0.9.0-beta.1); актуальные изменения — в
+  `CHANGELOG.md`.
 - **`assets/fixtures/reward_*.png|jpg`** — обезличенные версии (нижняя полоса с никами, левый
   оверлей отряда и вкладки чата заблюрены); зона OCR y 540–622 не тронута, поэтому OCR-тесты
   остаются 4/4.
@@ -82,6 +83,7 @@
 
 Репозиторий создан и опубликован: [FearkeCPO/HavvFrame](https://github.com/FearkeCPO/HavvFrame).
 В рабочем клоне `origin` уже указывает на него; ветка `main` и 57 тегов запушены 2026-12-22.
+Тег `v0.9.0-beta.1` добавляется на релизном шаге (`git push origin main --tags`).
 Первый push сделан — `git init`, `git remote add origin` и подстановка `<USER>` из старых
 инструкций больше не нужны.
 
@@ -136,34 +138,41 @@ Get-ChildItem -Recurse -File -Include *.md,*.py,*.ps1,*.iss,*.yml,*.json,*.txt |
 - Если добавляете новый скриншот — кладите только обезличенную версию в `docs/screenshots/` и
   добавляйте координаты блюра в `scripts/sanitize_fixtures.py`.
 
-## 6. Тег и GitHub Release
+## 6. Тег и GitHub Release — 0.9.0-beta.1 (Pre-release)
 
-Версия в `CHANGELOG.md` — `[0.8.3] — 2026-12-22`; `src/havvframe/__init__.py` и `pyproject.toml`
-должны быть `0.8.3` (это делает `scripts/release.ps1 -Version 0.8.3`).
+Версия в `CHANGELOG.md` — `[0.9.0-beta.1] — 2026-12-22`; `src/havvframe/__init__.py` —
+`__version__ = "0.9.0-beta.1"`; `pyproject.toml` — `version = "0.9.0b1"` (PEP 440). Это
+делает `scripts/release.ps1 -Version 0.9.0-beta.1` (он же считает numeric-версию установщика
+`0.9.0.0`).
 
 ```powershell
 git add -A
-git commit -m "Release 0.8.3"
-git tag -a v0.8.3 -m "HavvFrame 0.8.3"
-git push origin main
-git push origin v0.8.3
+git commit -m "Release 0.9.0-beta.1"
+git tag -a v0.9.0-beta.1 -m "HavvFrame 0.9.0-beta.1"
+git push origin main --tags
 ```
 
-На GitHub: **Releases → Draft a new release** → tag `v0.8.3`, title `HavvFrame 0.8.3`, описание —
-секция `[0.8.3]` из `CHANGELOG.md`. Прикрепить ассеты из `dist/`:
+На GitHub: **Releases → Draft a new release** → tag `v0.9.0-beta.1`, title
+`HavvFrame 0.9.0-beta.1`, описание — секция `[0.9.0-beta.1]` из `CHANGELOG.md`. Обязательно
+отметить **«This is a pre-release»** (Pre-release) и **не** включать «Set as the latest
+release» — бета не должна стать Latest. Прикрепить ассеты из `dist/`:
 
 | Ассет | Что это |
 |---|---|
-| `HavvFrame-0.8.3-portable.zip` | портативная сборка: `HavvFrame.exe` + `_internal/` + публичные docs/скриншоты |
-| `HavvFrame-0.8.3-setup.exe` | установщик Inno Setup (per-user, ярлыки, деинсталляция) — если собран |
+| `HavvFrame-0.9.0-beta.1-portable.zip` | портативная сборка: `HavvFrame.exe` + `_internal/` + публичные docs/скриншоты |
+| `HavvFrame-0.9.0-beta.1-setup.exe` | установщик Inno Setup (per-user, ярлыки, деинсталляция); numeric-версия `0.9.0.0` |
 | `SHA256SUMS.txt` | SHA-256 zip и setup (проверка: `Get-FileHash <файл> -Algorithm SHA256`) |
 
 GitHub сам добавит Source code (zip/tar.gz) — отдельный `-src.zip` не нужен. `dist/` в git не
-коммитится.
+коммитится. В release notes (и в README) — бета-ограничения: Windows 11 x64 (Windows 10 не
+тестировалась и не гарантируется), EXE не подписан (SmartScreen → «Подробнее → Выполнить в
+любом случае»), автообновления нет (обновления вручную с GitHub Releases), нужен интернет
+для цен WFM/live API.
 
 ## 7. Сборка релиза
 
-Требования: Windows 10/11 x64, Python 3.11 x64, интернет (pip), Inno Setup 6 — опционально.
+Требования: **Windows 11 x64** (Windows 10 не тестировалась и не гарантируется), Python 3.11
+x64, интернет (pip), Inno Setup 6 — опционально.
 
 > В примерах используется Windows PowerShell 5.1 (`powershell -NoProfile -ExecutionPolicy
 > Bypass -File ...`): скрипты требуют только `#Requires -Version 5.1`. Если установлен
@@ -181,13 +190,15 @@ winget install --id JRSoftware.InnoSetup --exact --silent
 zip → installer → SHA256):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.8.3
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.9.0-beta.1
 ```
 
 Что делает `scripts/release.ps1`:
 
-1. `-Version X.Y.Z` (по умолчанию — текущая `havvframe.__version__`): обновляет
-   `src/havvframe/__init__.py` и `pyproject.toml`; `-NoBump` — не менять файлы.
+1. `-Version X.Y.Z` или prerelease `X.Y.Z-beta.N` (по умолчанию — текущая
+   `havvframe.__version__`): для `0.9.0-beta.1` ставит `__version__ = "0.9.0-beta.1"` в
+   `src/havvframe/__init__.py`, `0.9.0b1` (PEP 440) в `pyproject.toml` и сам считает
+   numeric-версию установщика `0.9.0.0`; `-NoBump` — не менять файлы.
 2. `sanitize_fixtures.py --check` и `check_release.py` (PII/фикстуры/индекс).
 3. Полный `pytest` (если не `-SkipTests`).
 4. `pyinstaller --noconfirm --clean HavvFrame.spec` → `dist\HavvFrame\` (если не `-SkipBuild`).
@@ -195,8 +206,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version
    пересобирается из публичных документов (`SAFETY.md`, `ACCEPTANCE.md`, `PUBLISHING.md`,
    `docs/screenshots/*`), а `docs/dev`, `research`, `live`, `tests` удаляются, даже если старый
    `build.ps1` их туда положил. Staging проверяется `check_release.py --scan-dir`.
-6. `dist\HavvFrame-0.8.3-portable.zip` (если не `-SkipZip`).
-7. `dist\HavvFrame-0.8.3-setup.exe` через ISCC (если найден и не `-SkipInstaller`; ищет
+6. `dist\HavvFrame-0.9.0-beta.1-portable.zip` (если не `-SkipZip`).
+7. `dist\HavvFrame-0.9.0-beta.1-setup.exe` через ISCC (если найден и не `-SkipInstaller`; ищет
    `ISCC.exe` в `%LOCALAPPDATA%\Programs\Inno Setup 6`, `Program Files`, `PATH` или `$env:ISCC_PATH`).
 8. `dist\SHA256SUMS.txt` и итоговая сводка.
 
@@ -205,7 +216,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -ChecksOnly                              # только аудит PII/фикстур
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -SkipTests -SkipBuild -SkipInstaller    # пересобрать staging+zip из готового dist
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.8.3 -SkipBuild -SkipInstaller # пересобрать zip/setup из уже собранного exe
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.9.0-beta.1 -SkipBuild -SkipInstaller # пересобрать zip/setup из уже собранного exe
 ```
 
 Замечания:
@@ -244,15 +255,16 @@ pytest 9.2.0, winrt-* 4.2.1/4!10.0.28000.3231 и т.д.).
   Пользовательские данные `%LOCALAPPDATA%\HavvFrame` (БД, логи, `config.json`) **не** удаляются.
 - В конце установки предлагает запустить `HavvFrame.exe` (`skipifsilent` — тихая установка без
   запуска).
-- `MinVersion=10.0`, `ArchitecturesAllowed=x64compatible` — Windows 10/11 x64.
+- `MinVersion=10.0.22000`, `ArchitecturesAllowed=x64compatible` — Windows 11 x64 (Windows 10
+  не тестировалась и не гарантируется).
 - EXE не подписан: Windows SmartScreen покажет «Неизвестный издатель» → «Подробнее → Выполнить
-  всё равно». Это ожидаемо; для подписи нужен сертификат Code Signing.
+  в любом случае». Это ожидаемо; для подписи нужен сертификат Code Signing (к релизу 1.0).
 - Установщик собирается из **чистого staging** (только публичные docs/скриншоты); исходные
   `docs/dev/*` с никами в него не попадают.
 - Ручная сборка (если нужно без `release.ps1`): сначала подготовить staging (см. шаг 5 выше), затем
   ```powershell
   & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" `
-    /DMyAppVersion=0.8.3 /DMyAppVersionNumeric=0.8.3.0 `
+    /DMyAppVersion=0.9.0-beta.1 /DMyAppVersionNumeric=0.9.0.0 `
     /DStageDir="$PWD\build\release_stage\HavvFrame" installer\HavvFrame.iss
   ```
   `-DStageDir` должен быть абсолютным путём; по умолчанию `.iss` берёт `..\dist\HavvFrame`.
@@ -264,7 +276,7 @@ per-user способом (ярлыки + запись в «Приложения
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1                                  # последний dist\HavvFrame-*-portable.zip
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -ZipPath dist\HavvFrame-0.8.3-portable.zip -NoLaunch
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -ZipPath dist\HavvFrame-0.9.0-beta.1-portable.zip -NoLaunch
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -Uninstall                       # снять установку (данные в %LOCALAPPDATA%\HavvFrame остаются)
 ```
 
@@ -284,18 +296,27 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -Uninsta
 - Тесты, которым нужен приватный `research/vision/live/ee-live.log`, на CI пропускаются
   (`pytest.skip`), это ожидаемо.
 - CI не собирает exe/установщик. Сборка — локально `scripts/release.ps1`.
-- Локальный полный прогон на момент подготовки релиза: **795 passed, 1 skipped** (collected 796;
-  skipped — opt-in live Market); `tests/core`, `tests/vision`, `tests/market`, `tests/app` — все
-  зелёные; HUD vision — 174 passed; +41 новый тест 0.8.3 (24 — `tests/market/test_arcane_client.py`,
-  9 — `tests/app/test_arcane_ui.py`, остальные — Batch/Sell/account/app/AI-ledger).
+- Локальный полный прогон после релизных правок 0.9.0-beta.1: **808 passed, 1 skipped**,
+  collected **809** (JUnit 809, errors=0; skipped — opt-in live Market); `tests/core`,
+  `tests/vision`, `tests/market`, `tests/app` — все зелёные; HUD vision — 174 passed;
+  `tests/market` — 108 passed, 1 skipped; `tests/app/test_ui_new.py` + `test_ui_smoke.py` — 99
+  passed; **+13** после 0.8.3 (795/796): 6 — F3 (`tests/market/test_arcane_client.py`), 5 — M1
+  (`tests/app/test_ui_new.py` — 4, `test_ui_smoke.py` — 1), 1 — #chip (`test_ui_new.py`),
+  1 — тест версии/«Что нового» (`test_beta_version_and_about_changelog_are_pinned`).
+  Чистый клон — на релизном шаге (`docs/ACCEPTANCE.md` §65, `_TBD`).
 
 ## 10. Что осталось сделать вручную (владельцу)
 
 1. Проверить `README.md` (ссылки на `docs/screenshots/*` и публичные docs).
-2. Прогнать `scripts\release.ps1 -Version 0.8.3` на финальном коде (после всех правок), проверить
-   `dist\HavvFrame-0.8.3-portable.zip`, `dist\HavvFrame-0.8.3-setup.exe`, `dist\SHA256SUMS.txt`.
+2. Прогнать `scripts\release.ps1 -Version 0.9.0-beta.1` на финальном коде (после всех правок),
+   проверить `dist\HavvFrame-0.9.0-beta.1-portable.zip`, `dist\HavvFrame-0.9.0-beta.1-setup.exe`,
+   `dist\SHA256SUMS.txt`; stage-аудит `check_release.py --scan-dir build/release_stage/HavvFrame`;
+   чистый клон и финальный `pytest`.
 3. Репозиторий уже инициализирован и опубликован (origin настроен): чек-лист PII (§5) →
-   `git add -A` → `git commit` → `git tag -a v0.8.3 -m "HavvFrame 0.8.3"` →
-   `git push origin main --tags` → GitHub Release с ассетами из `dist/` (см. §6).
-4. По желанию: проверить установщик на чистом ПК/друге (SmartScreen, ярлыки, деинсталляция),
-   прогнать `pytest` из свежего клона.
+   `git add -A` → `git commit -m "Release 0.9.0-beta.1"` →
+   `git tag -a v0.9.0-beta.1 -m "HavvFrame 0.9.0-beta.1"` → `git push origin main --tags` →
+   GitHub Release с ассетами из `dist/`: **Pre-release, не Latest** (см. §6).
+4. Скачать ассеты с GitHub и сверить SHA-256 с `SHA256SUMS.txt`
+   (`Get-FileHash <файл> -Algorithm SHA256`); на Windows 11 проверить установщик (SmartScreen →
+   «Подробнее → Выполнить в любом случае», ярлыки, деинсталляция) и portable-сборку.
+5. Архивировать артефакты 0.8.3 в `research/archive/0.8.3/` (вне git).

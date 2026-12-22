@@ -2063,3 +2063,121 @@ stale=True`) → для rank-строки unit=None.
   продажи) — пояснение в 0.8.4.
 - **M1** (ссылка на GitHub Releases) остаётся открытым; остальные want-fix UX-раунда 2 —
   в 0.8.4/0.9.
+
+
+## 65. v0.9.0-beta.1 (2026-12-22): первая публичная бета — M1 (ссылки GitHub Releases), F3 (гонка срезов мистификаторов), рамка неактивных чипов
+
+Первая публичная бета после 0.8.3. Заморозка фич: новых фич нет — закрыты три пункта
+(кликабельные ссылки GitHub Releases, гонка срезов мистификаторов, рамка неактивных `#chip`)
+плюс релизная подготовка под prerelease. Решения шага: версия **`0.9.0-beta.1`** (тег и
+Release `v0.9.0-beta.1`), в `pyproject.toml` — PEP 440 **`0.9.0b1`**; платформа —
+**Windows 11 x64** (Windows 10 не тестировалась и не гарантируется); **без подписи кода**
+(unsigned); **без автообновления** (вручную с GitHub Releases); для цен/live API нужен
+интернет; на GitHub — **Pre-release, не Latest**. M1/F3/#chip закрыты; в §63/§64 M1 ещё
+числился открытым — это история, актуальный статус — здесь.
+
+### Что сделано
+
+**1. M1 — кликабельные ссылки GitHub Releases (закрыт).**
+- `core/links.py`: `REPO_URL`, `RELEASES_URL = f"{REPO_URL}/releases"`; открытие —
+  `QDesktopServices.openUrl`; кнопка `#linkBtn` (GOLD CAPS, курсор-рука, tooltip с URL).
+- 4 точки: «Система → Обновления» (`SettingsPage._btn_releases`), AboutPage → «Обновления»
+  (`_about_releases_btn`), AboutPage → «Безопасность и ссылки» (`GITHUB RELEASES` первой в
+  `_ABOUT_LINKS`), AboutDialog (`_btn_releases`, 600×560).
+- `_updates_label.text()` остался plain-строкой; `_btn_updates` нет. README/PUBLISHING
+  §4/§10 — реальные URL/`git clone` вместо `<USER>`/`git init`.
+- +5 тестов: 4 — `tests/app/test_ui_new.py`, 1 — `tests/app/test_ui_smoke.py` (patch
+  `QDesktopServices`, без сети).
+
+**2. F3 — гонка срезов мистификаторов (закрыт).**
+- Пользователю: неполный ответ по рангам больше не перетирает свежие полные цены —
+  «≈ ВСЕГО» и продажа считаются по актуальным данным.
+- `market/client.py`: `_flights`/`_queued` ключуются `(base_key, needed)` — другой набор
+  `ranks` не присоединяется к чужому запросу; `_write_lock` + `_commit_quote` не дают узкому
+  результату понизить свежий широкий arcane-quote (в памяти и БД); `prefetch` с другим
+  набором срезов ставит отдельную задачу.
+- +6 тестов `tests/market/test_arcane_client.py`; независимый Checker — **must-fix нет**.
+  Известные не-блокеры: непересекающиеся `(0)/(5)` не юнионятся — дозапрашиваются;
+  `_failures` по base-key.
+
+**3. #chip — рамка неактивных чипов.**
+- `ui/theme.py`: у неактивных `QPushButton#chip` нижняя рамка `2px solid transparent` →
+  `2px solid $BORDER`; активный чип (`GOLD_SURFACE` + `GOLD`/`GOLD_BRIGHT` снизу) не менялся.
+  Затронуты все `#chip`: эры/«?»/направление в реликвиях, фильтры «Мои ордера»,
+  «Ориентир: 10».
+- +1 регресс-тест `test_chip_normal_bottom_border_visible` (`tests/app/test_ui_new.py`).
+
+**4. Версия, сборка, «Что нового».**
+- `src/havvframe/__init__.py`: `__version__ = "0.9.0-beta.1"`; `pyproject.toml`:
+  `version = "0.9.0b1"`; About «Что нового» (`ABOUT_CHANGELOG` в `pages_misc.py`/`dialogs.py`) —
+  3 новых пункта (M1, F3, #chip).
+- `scripts/release.ps1` принимает prerelease `X.Y.Z-beta.N`: `-Version 0.9.0-beta.1` →
+  `__version__ = "0.9.0-beta.1"`, `0.9.0b1` в `pyproject.toml`, numeric-версия `0.9.0.0`
+  считается скриптом; `installer/HavvFrame.iss` — numeric product version +
+  `MinVersion=10.0.22000` (Win11); `scripts/install.ps1` — regex beta-имён.
+- Артефакты: `HavvFrame-0.9.0-beta.1-portable.zip`, `HavvFrame-0.9.0-beta.1-setup.exe`,
+  `dist/SHA256SUMS.txt`; тег `v0.9.0-beta.1`; GitHub **Pre-release** (не Latest).
+- Доки: `CHANGELOG.md` (раздел `[0.9.0-beta.1]`), `docs/DESIGN.md` (раздел 0.9.0-beta.1, M1
+  закрыт), `README.md` (бета-блок, ассеты/тег, Win10→Win11, «Возможности (0.9.0-beta.1)»),
+  `docs/PUBLISHING.md` (§4/§6/§7/§10). Исторические §63/§64 не переписывались.
+
+**5. Гигиена (из 0.8.3 → бета).** `.gitignore` закрыл `*.sqlite*`, `*.db`, `*.dat`,
+`config.json`, `.claude/`, `CLAUDE.md`, `/AGENTS.md`, `/STATE.md` (кроме
+`!assets/havvframe_catalog.sqlite`); история очищена от старых версий скриншотов/каталога
+(`git filter-repo`), pack 32.87 MiB. В UI «Что нового» не входит.
+
+### Ревью
+
+- **F3:** независимый Checker — **must-fix нет**. Непересекающиеся `(0)/(5)` не юнионятся
+  (дозапрашиваются), `_failures` по base-key — известные не-блокеры.
+- **M1:** 4 точки + 5 тестов (patch `QDesktopServices`, без сети); ссылки открывают
+  `RELEASES_URL`; `_updates_label` осталась plain-строкой. Must-fix не зафиксировано.
+- **#chip:** регресс-тест `test_chip_normal_bottom_border_visible`; must-fix не
+  зафиксировано.
+- **Версия/сборка:** `release.ps1` принимает prerelease, numeric `0.9.0.0`; `MinVersion`
+  поднят до Win11; `install.ps1` понимает beta-имена — проверка на релизном шаге
+  `_TBD (lead)_`.
+
+### Тесты
+
+- Локально до бампа (baseline): **807 passed, 1 skipped**, collected **808** (JUnit 808,
+  errors=0); skipped — `tests/market/test_live_market.py::test_live_three_reward_items_match_probe`
+  (opt-in live, без сети). **+12** после 0.8.3 (795/796): 6 — F3
+  (`tests/market/test_arcane_client.py`), 5 — M1 (`test_ui_new.py` — 4, `test_ui_smoke.py` — 1),
+  1 — #chip (`test_ui_new.py`).
+- HUD vision — **174 passed**; `tests/market` — **108 passed, 1 skipped**.
+- После обновления версии/«Что нового» обновлены pinned-ожидания и добавлен
+  `test_beta_version_and_about_changelog_are_pinned` (`tests/app/test_ui_new.py`) — **итог
+  808 passed, 1 skipped, collected 809** (JUnit tests=809, errors=0); UI-файлы `test_ui_new.py`
+  + `test_ui_smoke.py` — **99 passed**. Полный локальный прогон после всех правок — PASS.
+- Чистый клон — `_TBD (lead)_` (для v0.8.3 было 785 passed, 11 skipped).
+- `sanitize_fixtures.py --check` — PASS; `check_release.py` — PASS (в т.ч. после правок
+  доков); повторный прогон на релизном шаге (чистый клон) — `_TBD (lead)_`.
+
+### Артефакты 0.9.0-beta.1
+
+- `dist/HavvFrame-0.9.0-beta.1-portable.zip` — размер и SHA-256: `_TBD (lead)_`.
+- `dist/HavvFrame-0.9.0-beta.1-setup.exe` — размер и SHA-256: `_TBD (lead)_`.
+- `dist/SHA256SUMS.txt` — `_TBD (lead)_`.
+- `release.ps1 -Version 0.9.0-beta.1` (сборка: numeric `0.9.0.0`, `MinVersion` Win11) — `_TBD (lead)_`.
+- Stage-аудит `check_release.py --scan-dir build/release_stage/HavvFrame` — `_TBD (lead)_`.
+- Чистый клон (pytest в клоне) — `_TBD (lead)_`.
+- Тег `v0.9.0-beta.1`, push `main --tags`, GitHub Release — **Pre-release, не Latest** — `_TBD (lead)_`.
+- Архивирование 0.8.3 в `research/archive/0.8.3/` — `_TBD (lead)_`.
+
+### Риски / must-fix
+
+- **Must-fix по M1/F3/#chip — нет** (F3: Checker — must-fix нет; M1/#chip — регресс-тесты
+  зелёные). Открытых must-fix к бете не осталось.
+- **Живой POST с `perTrade: 1` на WFM не проверялся** — только логика/unit/UI-тесты; не
+  «исправлено» и не блокер беты (см. §64).
+- **F3-не-блокеры:** непересекающиеся `(0)/(5)` не юнионятся — дозапрашиваются; `_failures`
+  по base-key. `LedgerX`-ранги не менялись.
+- **Скриншоты 0.8.3 не пересняты** — галерея README историческая; для беты актуальны тексты,
+  ссылки и поведение. About/README обновлены текстом.
+- **WFM-цены плавают** (TTL 45 с); r1…max−1 — оценка; формулы/«≈»/half-up — как в 0.8.3.
+- **Бета-ограничения:** Windows 10 не тестировалась/не гарантируется; EXE не подписан
+  (SmartScreen → «Подробнее → Выполнить в любом случае»); автообновления нет (вручную с
+  GitHub Releases); нужен интернет; GitHub **Pre-release** (не Latest).
+- **Ещё не сделано (релизный шаг, `_TBD (lead)_`):** чистый клон, сборка/размеры/SHA,
+  stage-аудит, тег/Pre-release, архивирование 0.8.3.

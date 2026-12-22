@@ -3,6 +3,90 @@
 Все заметные изменения HavvFrame. Формат — по мотивам [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [0.9.0-beta.1] — 2026-12-22
+
+**Первая публичная бета после 0.8.3.** Новых фич нет: закрыты M1 (кликабельные ссылки
+GitHub Releases в четырёх точках), F3 (гонка срезов мистификаторов больше не перетирает
+свежие цены) и рамка неактивных чипов `#chip`. Версия переведена на prerelease-схему
+(`0.9.0-beta.1` в `__version__`, PEP 440 `0.9.0b1` в `pyproject.toml`); платформа —
+Windows 11 x64, без подписи кода и без автообновления; на GitHub — **Pre-release**, не
+Latest.
+
+### Ссылки GitHub Releases (M1)
+
+- **M1 закрыт**: «GitHub Releases» стали кликабельными в четырёх точках — «Система →
+  Обновления» (`SettingsPage._btn_releases`), AboutPage → «Обновления»
+  (`_about_releases_btn`), AboutPage → «Безопасность и ссылки» (`GITHUB RELEASES` первой
+  в `_ABOUT_LINKS`), AboutDialog (`_btn_releases`, высота 600×560).
+- Константы — `src/havvframe/core/links.py`: `REPO_URL`, `RELEASES_URL`
+  (`https://github.com/FearkeCPO/HavvFrame/releases`); клики — через
+  `QDesktopServices.openUrl`. Стиль `#linkBtn` — GOLD CAPS, курсор-рука, tooltip с URL.
+  `_updates_label.text()` остался plain-строкой, `_btn_updates` нет.
+- README/PUBLISHING §4/§10 — реальные URL и `git clone` вместо `<USER>`/`git init`.
+- +5 тестов: 4 — `tests/app/test_ui_new.py`, 1 — `tests/app/test_ui_smoke.py` (patch
+  `QDesktopServices`, без сети).
+
+### Мистификаторы (F3)
+
+- **F3 закрыт**: гонка in-flight котировок мистификаторов больше не перетирает свежие полные
+  цены. Для пользователя: неполный ответ по рангам не затирает свежие полные данные —
+  «≈ ВСЕГО» и продажа считаются по актуальным ценам.
+- Технически (`market/client.py`): `_flights`/`_queued` ключуются `(base_key, needed)` —
+  вызывающий с другим набором `ranks` не присоединяется к чужому запросу; `_write_lock` +
+  `_commit_quote` не дают узкому результату понизить свежий широкий arcane-quote (в памяти
+  и БД); `prefetch` с другим набором срезов ставит отдельную задачу.
+- +6 тестов `tests/market/test_arcane_client.py`; независимый Checker — must-fix нет.
+  Непересекающиеся `(0)/(5)` не юнионятся — дозапрашиваются; `_failures` по base-key —
+  известные не-блокеры.
+- Живой POST `perTrade: 1` на WFM не проверялся; формулы, «≈»/half-up и LedgerX-ранги не
+  менялись.
+
+### Интерфейс
+
+- **#chip**: у неактивных `QPushButton#chip` нижняя рамка была `2px solid transparent` →
+  `2px solid $BORDER` (`ui/theme.py`); активный чип не менялся. Затронуты все `#chip`:
+  эры/«?»/направление в реликвиях, фильтры «Мои ордера», «Ориентир: 10».
+- +1 регресс-тест `test_chip_normal_bottom_border_visible` в `tests/app/test_ui_new.py`.
+- About «Что нового» — 3 новых пункта 0.9.0-beta.1 (M1, F3, #chip) в AboutPage и AboutDialog.
+- Скриншоты 0.8.3 не переснимались — галерея в README историческая.
+
+### Сборка и публикация
+
+- `scripts/release.ps1` принимает prerelease-версию `X.Y.Z-beta.N`: `-Version 0.9.0-beta.1`
+  → `__version__ = "0.9.0-beta.1"`, `pyproject.toml` — `0.9.0b1`, numeric-версия установщика
+  `0.9.0.0`.
+- `installer/HavvFrame.iss` — numeric product version и `MinVersion=10.0.22000` (Windows 11);
+  `scripts/install.ps1` понимает beta-имена.
+- Артефакты: `HavvFrame-0.9.0-beta.1-portable.zip`, `HavvFrame-0.9.0-beta.1-setup.exe`,
+  `dist/SHA256SUMS.txt`; тег `v0.9.0-beta.1`, GitHub **Pre-release** (не Latest).
+- `docs/ACCEPTANCE.md` §65, `docs/DESIGN.md`, README и PUBLISHING обновлены под бету;
+  финальная сборка и чистый клон — на релизном шаге (см. §65, `_TBD`).
+
+### Бета-ограничения
+
+- **Windows 11 x64**; Windows 10 не тестировалась и не гарантируется.
+- **Без подписи кода**: EXE не подписан, SmartScreen может показать «Неизвестный издатель» →
+  «Подробнее → Выполнить в любом случае». Сертификат — к релизу 1.0.
+- **Без автообновления**: новая версия ставится вручную с GitHub Releases.
+- **Нужен интернет** для цен Warframe.Market, live API и операций WFM — как и для самой игры.
+- **Pre-release на GitHub** (не Latest); в `pyproject.toml` — `0.9.0b1`.
+
+### Тесты и проверки
+
+- Локально после релизных правок: **808 passed, 1 skipped**, collected **809** (JUnit 809,
+  errors=0; skipped — opt-in live Market); **+13** после 0.8.3: 6 — F3, 5 — M1, 1 — #chip,
+  1 — тест версии/«Что нового».
+- HUD vision — **174 passed**; `tests/market` — 108 passed, 1 skipped.
+- `sanitize_fixtures.py --check`, `check_release.py` — PASS; финальный полный прогон после
+  всех релизных правок, чистый клон и артефакты — `docs/ACCEPTANCE.md` §65.
+
+### Прочее
+
+- **Гигиена репозитория**: `.gitignore` закрыл `*.sqlite*`, `*.db`, `*.dat`, `config.json`,
+  `.claude/`, `CLAUDE.md`, `/AGENTS.md`, `/STATE.md` (кроме `!assets/havvframe_catalog.sqlite`);
+  история очищена от старых версий скриншотов/каталога (`git filter-repo`), pack 32.87 MiB.
+  В UI «Что нового» не входит.
+
 ## [0.8.3] — 2026-12-22
 
 **Мистификаторы: цены по рангам и пачкам, отдельные ячейки, сортировки, продажа.**
@@ -2069,4 +2153,5 @@ Tesseract 5 с русской моделью (`rus`), включается ав�
 [0.8.0]: #080--2026-12-22
 [0.8.1]: #081--2026-12-22
 [0.8.2]: #082--2026-12-22
+[0.9.0-beta.1]: #090-beta1--2026-12-22
 [0.8.3]: #083--2026-12-22

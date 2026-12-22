@@ -117,6 +117,35 @@ def test_about_page_and_update_stub(new_window):
         assert item in about_texts
 
 
+def test_beta_version_and_about_changelog_are_pinned(new_window):
+    """0.9.0-beta.1: pinned-версия и «Что нового» на AboutPage — ровно ABOUT_CHANGELOG."""
+    from PySide6.QtWidgets import QLabel
+
+    from havvframe.ui.dialogs import ABOUT_CHANGELOG
+
+    assert __version__ == "0.9.0-beta.1"
+    assert len(ABOUT_CHANGELOG) == 3
+    w = new_window
+    w.show_page("about")
+    page = w._about_page
+    labels = page.findChildren(QLabel)
+    title = next(lab for lab in labels if lab.text() == "ЧТО НОВОГО")
+    lay = title.parentWidget().layout()
+    rendered: list[str] = []
+    for i in range(lay.count()):
+        widget = lay.itemAt(i).widget()
+        if widget is not None:
+            rendered.extend(lab.text() for lab in widget.findChildren(QLabel))
+    assert tuple(rendered) == ABOUT_CHANGELOG
+    all_text = "\n".join(lab.text() for lab in labels)
+    for old in (
+        "Мистификаторы: цены по рангу",
+        "Максимальные и немаксимальные мистификаторы",
+        "Продажа мистиков: в ордер уходят ранг",
+    ):
+        assert old not in all_text
+
+
 def test_inventory_page_tabs_and_search_work_without_db(new_window):
     w = new_window
     page = w._inventory_page

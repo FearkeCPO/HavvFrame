@@ -1,4 +1,4 @@
-# HavvFrame runtime dependencies (Python 3.11, Windows 10/11 x64).
+# HavvFrame runtime dependencies (Python 3.11, Windows 11 x64; Windows 10 not tested).
 # Install:  C:\Python311\python.exe -m venv .venv
 #           .venv\Scripts\python.exe -m pip install -r requirements.txt
 # NOTE: mitmproxy is intentionally NOT a dependency (MITM/HTTPS interception is excluded).
