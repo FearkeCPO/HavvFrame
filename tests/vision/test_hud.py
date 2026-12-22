@@ -182,11 +182,12 @@ def test_marks_helpers():
     assert card_marks_lines(c2, limit=2) == ["Уже есть: 1 шт.", "В кузнице"]
     assert card_marks_total(c2) == 3
 
-    assert marks_color("Уже есть: 2 шт. (чертёж)") == (152, 219, 166, 250)
-    assert marks_color("В кузнице") == (243, 201, 133, 250)
-    assert marks_color("Не хватает 2 из 4: X") == (167, 199, 235, 250)
-    assert marks_color("Сет собран") == (167, 199, 235, 250)
-    assert marks_color("Освоено (30/30)") == (152, 219, 166, 250)
+    # 0.8.0 "Warframe UI" semantics: GREEN #8fc39c / AMBER #d9b877 / BLUE #8fb3d9.
+    assert marks_color("Уже есть: 2 шт. (чертёж)") == (143, 195, 156, 250)
+    assert marks_color("В кузнице") == (217, 184, 119, 250)
+    assert marks_color("Не хватает 2 из 4: X") == (143, 179, 217, 250)
+    assert marks_color("Сет собран") == (143, 179, 217, 250)
+    assert marks_color("Освоено (30/30)") == (143, 195, 156, 250)
 
 
 def test_marks_lines_are_shortened_for_plate():
@@ -215,11 +216,14 @@ def test_ducats_lookup_and_text():
     assert card_ducats(make_cards()[3], _FakeCatalog()) is None
     assert card_ducats(RewardCard(index=0, status="ok", item_id="missing"), _FakeCatalog()) is None
 
-    assert card_ducats_text(card, 15) == "◆ 15 дукатов"
-    assert card_ducats_text(card, 0) == "◆ без дукатов"
-    assert card_ducats_text(card, None) == "◆ дукаты: —"
+    # 0.8.1: no "◆" glyph in the string — paint_hud draws the diamond itself.
+    assert card_ducats_text(card, 15) == "15 дукатов"
+    assert card_ducats_text(card, 0) == "без дукатов"
+    assert card_ducats_text(card, None) == "дукаты: —"
     assert card_ducats_text(make_cards()[3], 15) == ""
-    assert card_ducats_text(make_cards()[2], 15) == "◆ 15 дукатов"
+    assert card_ducats_text(make_cards()[2], 15) == "15 дукатов"
+    for text in ("15 дукатов", "без дукатов", "дукаты: —"):
+        assert "◆" not in text
 
 
 def test_exstyle_checks():
@@ -350,6 +354,33 @@ def _to_pil(qimage, tmp_path, name="hud.png") -> Image.Image:
     return Image.open(out).convert("RGBA")
 
 
+def test_palette_is_cold_graphite_with_restrained_gold():
+    """0.8.0 "Warframe UI": the HUD palette follows the theme tokens (cold base, muted gold)."""
+    from havvframe.overlay.hud import PALETTE
+    from havvframe.ui import theme
+
+    def rgb(hex_value: str) -> tuple[int, int, int]:
+        return tuple(int(hex_value[i:i + 2], 16) for i in (1, 3, 5))
+
+    # Cold graphite base: BG #0a0e14 -> blue-dominant, still translucent-ish.
+    r, g, b, a = PALETTE["plate_bg"]
+    assert (r, g, b) == rgb(theme.BG) == (10, 14, 20)
+    assert b > g > r and 200 <= a <= 245
+    assert PALETTE["border"][:3] == rgb(theme.GOLD_DIM)  # lighter than BORDER_GOLD for the game backdrop
+    assert PALETTE["divider"][:3] == rgb(theme.BORDER)
+    assert PALETTE["accent"][:3] == rgb(theme.GOLD)
+    assert PALETTE["gold_bright"][:3] == rgb(theme.GOLD_BRIGHT)
+    assert PALETTE["text"][:3] == rgb(theme.TEXT)
+    assert PALETTE["text_dim"][:3] == rgb(theme.TEXT_DIM)
+    assert PALETTE["text_muted"][:3] == rgb(theme.TEXT_MUTED)
+    for key, token in (("green", theme.GREEN), ("amber", theme.AMBER), ("blue", theme.BLUE),
+                       ("error", theme.RED), ("teal", theme.CYAN)):
+        assert PALETTE[key][:3] == rgb(token), f"{key} must use the {token} theme token"
+    # No warm "Orokin" cream / saturated yellow left in the old roles.
+    assert PALETTE["gold"] != (255, 208, 116, 255)
+    assert PALETTE["text"] != (246, 238, 220, 250)
+
+
 def test_transparent_render_has_dark_plates_gold_border_and_text(qapp, tmp_path):
     cards = make_cards()
     qimg = render_hud_image(2560, 1440, cards, caption="HavvFrame · тест", ducats={0: 15, 1: None, 2: 15})
@@ -364,12 +395,33 @@ def test_transparent_render_has_dark_plates_gold_border_and_text(qapp, tmp_path)
     assert interior[..., :3].mean() < 80
     assert arr[50, 50, 3] == 0
     assert arr[1400, 2500, 3] == 0
-    # Gold frame / accent / big price pixels and bright text pixels exist in the plate band.
+    # 0.8.0 "Warframe UI": square corners (radius 0) -> the frame reaches the exact
+    # plate corner; the old 10 px rounded plates left the corner pixel transparent.
+    assert arr[y, x, 3] > 120 and arr[y, x + w - 1, 3] > 120, "plates must have square corners"
+    assert arr[y + h - 1, x, 3] > 120 and arr[y + h - 1, x + w - 1, 3] > 120
+    # 1 px muted-gold hairline frame (GOLD_DIM, not the old saturated #ccac68 / 1.6 px).
+    top_border = arr[y, x + w // 2].astype(int)
+    assert top_border[3] > 150
+    assert 100 <= top_border[0] <= 190 and top_border[0] - top_border[2] >= 25
+    # 2 px GOLD accent bar inside the left frame; cold graphite body right after it.
+    for dx in (1, 2):
+        bar_px = arr[y + 60, x + dx].astype(int)
+        assert bar_px[0] > 160 and bar_px[1] > 140 and bar_px[0] - bar_px[2] > 40, "2 px GOLD left bar expected"
+    body_px = arr[y + 60, x + 6].astype(int)
+    assert body_px[2] > body_px[0] and body_px[3] > 180, "cold graphite body (blue > red) expected"
+    # Muted warm gold accents (bar/price/badge) and off-white name text exist in the plate band.
     band = arr[y:y + h, x:x + w]
-    gold = (band[..., 0] > 170) & (band[..., 1] > 130) & (band[..., 2] < 170) & (band[..., 3] > 160)
-    bright = (band[..., :3].min(axis=2) > 190) & (band[..., 3] > 180)
+    rgb16 = band[..., :3].astype(np.int16)
+    gold = (rgb16[..., 0] > 140) & (rgb16[..., 1] > 120) & (rgb16[..., 0] - rgb16[..., 2] > 30) & (band[..., 3] > 160)
+    bright = (rgb16.min(axis=2) > 190) & (band[..., 3] > 180)
     assert int(gold.sum()) > 500, "gold border/price pixels expected"
     assert int(bright.sum()) > 300, "light text pixels expected"
+    # "ВЫ" badge: dark square box with a thin gold hairline + gold text — no gold fill chip.
+    # Card 0 has the local-player badge at the top-right (right inset 12 px, top y+9).
+    badge_inner = arr[y + 11, x + w - 22]
+    badge_top = arr[y + 9, x + w - 22].astype(int)
+    assert int(badge_inner[:3].max()) < 80, "ВЫ badge must be dark, not a gold-yellow fill"
+    assert badge_top[0] > 150 and badge_top[0] - badge_top[2] > 30, "thin gold badge hairline expected"
     # All four plates exist (dark interior in each column).
     for i in range(4):
         px, py, pw, ph = layout.plate_rect(i)
@@ -434,6 +486,28 @@ def test_render_scaled_resolution(qapp, tmp_path):
     x, y, w, h = layout.plate_rect(0)
     assert arr[y + 25:y + 45, x + 30:x + 200, 3].mean() > 150
     assert arr[700, 100, 3] == 0
+
+
+def test_render_ducat_marker_is_a_drawn_diamond(qapp, tmp_path):
+    """0.8.1: the ducat marker is a painted 5 px diamond, not the '◆' glyph (tofu risk)."""
+    img = _to_pil(
+        render_hud_image(2560, 1440, make_cards(), show_caption=False, ducats={0: 15, 1: None, 2: 15}),
+        tmp_path, "ducats.png",
+    )
+    arr = np.asarray(img).astype(np.int16)
+    x, y, _w, _h = ScreenLayout.for_size(2560, 1440).plate_rect(0)
+    cx, mid = x + 15, y + 70  # content x (frame 1 + bar 2 + 12); ducats row centre (61 + 18 / 2)
+    centre = arr[mid, cx + 2]
+    assert centre[3] > 200 and centre[2] > centre[0] + 30, f"BLUE diamond centre expected, got {centre}"
+    # A diamond is not a square (nor a tofu box): the corner of its 5x5 box stays plate-dark.
+    corner = arr[mid - 2, cx]
+    assert corner[2] < 120 and abs(int(corner[0]) - 10) < 30, "ducat marker must be a diamond, not a box"
+    # The "15 дукатов" text is painted right of the marker in the same BLUE.
+    row = arr[mid - 8:mid + 8, cx + 10:cx + 90]
+    blue = (row[..., 2] > 150) & (row[..., 2] > row[..., 0] + 20) & (row[..., 3] > 150)
+    assert int(blue.sum()) > 30, "ducat text pixels expected after the drawn diamond"
+    # The helper string carries no '◆' any more — only the painted marker remains.
+    assert "◆" not in card_ducats_text(make_cards()[0], 15)
 
 
 def test_foreground_helpers_are_safe(qapp):
@@ -545,3 +619,13 @@ def test_paint_loading_draws_a_pill(qapp):
     band = alpha[530:640, 700:1220]
     assert band.max() > 0, "loading pill was not painted"
     assert band[:10, :10].max() == 0, "nothing must be drawn in the corner of the band"
+    # 0.8.1: rectangular status plate (radius 0), not the old rounded pill.
+    ys, xs = np.where(band > 0)
+    top, left = int(ys.min()) + 530, int(xs.min()) + 700
+    assert alpha[top, left] > 0 and alpha[top, left + 6] > 0, "loading plate must have square corners"
+    assert alpha[top + 4, left] > 0, "loading plate must have a square left edge"
+    # thin muted-gold hairline at the top edge + cold graphite body inside
+    edge = img.pixelColor(left + 20, top)
+    body = img.pixelColor(left + 40, top + 5)
+    assert edge.red() > edge.blue() + 20, "loading plate needs a gold hairline frame"
+    assert body.blue() > body.red() and body.blue() < 90, "loading plate body must be cold graphite"

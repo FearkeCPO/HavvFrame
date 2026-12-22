@@ -107,6 +107,14 @@ def test_about_page_and_update_stub(new_window):
     assert __version__ in text
     assert "Обновления ставятся вручную" in text
     assert "Проверяю" not in text and "появится позже" not in text
+    # 0.8.1: «Что нового» на странице — тот же список, что и в AboutDialog.
+    from PySide6.QtWidgets import QLabel
+
+    from havvframe.ui.dialogs import ABOUT_CHANGELOG
+
+    about_texts = " ".join(lab.text() for lab in page.findChildren(QLabel))
+    for item in ABOUT_CHANGELOG:
+        assert item in about_texts
 
 
 def test_inventory_page_tabs_and_search_work_without_db(new_window):
@@ -129,7 +137,14 @@ def test_inventory_page_tabs_and_search_work_without_db(new_window):
 def test_relics_page_modes_and_era_filters_without_db(new_window):
     w = new_window
     page = w._relics_page
+    # 0.8.1: по умолчанию «Мои реликвии» (первый таб), затем «Все реликвии»; вид — «Средний».
+    assert page._mode == "mine"
+    assert list(page._mode_buttons) == ["mine", "all"]
+    assert page._mode_buttons["mine"].property("active") is True
+    assert page._size == "medium" and page._size_sel.value() == "medium"
+    page.set_mode("all")
     assert page._mode == "all"
+    assert page._mode_buttons["all"].property("active") is True
     page.set_mode("mine")
     assert page._mode == "mine"
     page.set_era("Axi")
@@ -194,11 +209,13 @@ def test_size_selector_and_price_badges_units(qapp):
 def test_block_size_syncs_between_pages_and_config(new_window):
     w = new_window
     ip, rp = w._inventory_page, w._relics_page
-    assert ip._size == "small" and rp._size == "small"
+    # 0.8.1: Inventory стартует со «Списка» (small), Relics — со «Среднего» (medium).
+    assert ip._size == "small" and rp._size == "medium"
+    assert rp._size_sel.value() == "medium"
     ip._size_sel.set_value("medium", emit=True)
     assert ip._size == "medium"
     assert w._controller.config.item_view_size == "medium"
-    w.show_page("relics")  # sync_size picks the config value up
+    w.show_page("relics")  # 0.8.1: sync_size — no-op для RelicsPage, «Средний» сохраняется
     assert rp._size == "medium" and rp._size_sel.value() == "medium"
     rp._size_sel.set_value("large", emit=True)
     assert rp._size == "large" and w._controller.config.item_view_size == "large"
@@ -404,6 +421,7 @@ def test_inventory_ratio_filter_off_on_other_sorts_and_tabs(new_window):
 def test_relics_search_by_name_era_and_reward(new_window):
     w = new_window
     page = w._relics_page
+    page.set_mode("all")  # 0.8.1: по умолчанию «Мои реликвии»; в фикстуре owned=0
     page._relics = [
         {
             "base_name": "Axi A1", "era": "Axi", "code": "A1", "owned": 0, "vaulted": True,
@@ -454,6 +472,7 @@ def test_relics_search_by_name_era_and_reward(new_window):
 def test_relics_search_respects_era_and_mode(new_window):
     w = new_window
     page = w._relics_page
+    page.set_mode("all")  # 0.8.1: по умолчанию «Мои реликвии»; в фикстуре owned=0
     page._relics = [
         {"base_name": "Axi A1", "era": "Axi", "code": "A1", "owned": 0, "rewards": []},
         {"base_name": "Meso B1", "era": "Meso", "code": "B1", "owned": 0, "rewards": []},
@@ -524,6 +543,7 @@ def test_relics_reverse_and_farm_sort(new_window):
 def test_relics_direction_toggle_ui(new_window):
     w = new_window
     page = w._relics_page
+    page.set_mode("all")  # 0.8.1: по умолчанию «Мои реликвии»; в фикстуре owned=0
     page._relics = [
         {"base_name": "Axi A1", "era": "Axi", "code": "A1", "owned": 0, "rewards": []},
         {"base_name": "Axi A2", "era": "Axi", "code": "A2", "owned": 0, "rewards": []},
@@ -2229,8 +2249,10 @@ def test_report_platinum_icon_instead_of_pl_text(new_window):
 
 
 # --------------------------------------------------------------------------- 0.7.0: приветствие / быстрый старт
-def test_welcome_dialog_steps(new_window):
-    """0.7.0: WelcomeDialog — три шага; 0.8.0 r2: новые тексты и роли кнопок (один primary)."""
+def test_welcome_dialog_steps(new_window, qapp):
+    """0.8.1: WelcomeDialog — frameless, три шага; шаги не закрывают окно, «НАЧАТЬ»/Esc закрывают."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QLabel, QPushButton
 
     from havvframe.ui.welcome_dialog import WelcomeDialog
@@ -2238,50 +2260,235 @@ def test_welcome_dialog_steps(new_window):
     w = new_window
     ctrl = w._controller
     dlg = WelcomeDialog(ctrl, window=w)
-    titles = [lab.text() for lab in dlg.findChildren(QLabel) if lab.objectName() == "stepTitle"]
-    assert titles == [
-        "Проверь, что всё работает",
-        "Посмотри, как выглядит HUD",
-        "Запусти Warframe",
-    ]
-    texts = [lab.text() for lab in dlg.findChildren(QLabel)]
-    assert any("Проверь, что всё работает" in s for s in texts)
-    assert any("Посмотри, как выглядит HUD" in s for s in texts)
-    assert any("Запусти Warframe" in s for s in texts)
-    # 0.8.0 r2: один primary на диалог — «НАЧАТЬ»; шаг 03 — secondary, остальные — ghost.
-    roles = {b.text(): b.objectName() for b in dlg.findChildren(QPushButton)}
-    assert roles["ПРОВЕРИТЬ ГОТОВНОСТЬ"] == "ghost"
-    assert roles["Демо HUD"] == "ghost"
-    assert roles["ЗАПУСТИТЬ WARFRAME"] == "secondary"
-    assert roles["НАЧАТЬ"] == "primary"
-    assert [
-        b.text() for b in dlg.findChildren(QPushButton) if b.objectName() == "primary"
-    ] == ["НАЧАТЬ"]
-
-    called: list[str] = []
-    ctrl.run_demo = lambda: called.append("demo")
-    btn = next(b for b in dlg.findChildren(QPushButton) if b.text() == "Демо HUD")
-    btn.click()
-    assert called == ["demo"]
-    assert not dlg.isVisible()  # шаг закрывает приветствие
-
-    # шаг 03 (secondary, не primary) запускает игру и закрывает приветствие
-    ctrl.launch_game = lambda: called.append("launch")
-    dlg2 = WelcomeDialog(ctrl, window=w)
+    accepted: list[int] = []
+    dlg.accepted.connect(lambda: accepted.append(1))
     try:
-        next(b for b in dlg2.findChildren(QPushButton) if b.text() == "ЗАПУСТИТЬ WARFRAME").click()
-        assert called == ["demo", "launch"]
-        assert not dlg2.isVisible()
+        # 0.8.1: frameless-окно, «Демо HUD» из приветствия убран (остался в Настройках → Система).
+        assert bool(dlg.windowFlags() & Qt.WindowType.FramelessWindowHint)
+        titles = [lab.text() for lab in dlg.findChildren(QLabel) if lab.objectName() == "stepTitle"]
+        assert titles == [
+            "Проверь, что всё работает",
+            "Проверь AlecaFrame",
+            "Запусти Warframe",
+        ]
+        roles = {b.text(): b.objectName() for b in dlg.findChildren(QPushButton)}
+        assert "Демо HUD" not in roles
+        assert roles["ПРОВЕРИТЬ ГОТОВНОСТЬ"] == "ghost"
+        assert roles["ПРОВЕРИТЬ ALECAFRAME"] == "ghost"
+        assert roles["ЗАПУСТИТЬ WARFRAME"] == "secondary"
+        assert roles["НАЧАТЬ"] == "primary"
+        # скрытые действия шага 02 (появляются только при неудачной проверке AlecaFrame)
+        assert roles["ЗАПУСТИТЬ ALECAFRAME"] == "secondary"
+        assert roles["ИСПОЛЬЗОВАТЬ LEDGERX"] == "ghost"
+        assert [
+            b.text() for b in dlg.findChildren(QPushButton) if b.objectName() == "primary"
+        ] == ["НАЧАТЬ"]
+
+        dlg.show()
+        qapp.processEvents()
+        assert dlg.isVisible() is True
+        assert dlg._aleca_actions.isVisible() is False
+        assert dlg._launch_extra.isVisible() is False
+        assert all(not lab.isVisible() for lab in dlg._step_done.values())
+
+        called: list[str] = []
+        opened: list[str] = []
+        seen_visible: list[bool] = []
+
+        def _open_selfcheck():
+            # MF1: welcome уже скрыт в момент вызова open_selfcheck_dialog (SelfCheck поверх).
+            seen_visible.append(dlg.isVisible())
+            opened.append("selfcheck")
+
+        w.open_selfcheck_dialog = _open_selfcheck
+        ctrl.launch_game = lambda: called.append("launch")
+
+        # шаг 01: открывает проверку готовности; при None-моке welcome возвращается, но НЕ помечается.
+        next(b for b in dlg.findChildren(QPushButton) if b.text() == "ПРОВЕРИТЬ ГОТОВНОСТЬ").click()
+        assert opened == ["selfcheck"]
+        assert seen_visible == [False]  # hide() до вызова SelfCheck
+        assert dlg.isVisible() is True and accepted == []
+        assert dlg._step_done["selfcheck"].isVisible() is False  # MF2: без результата бейджа нет
+
+        # шаг 03 (secondary): запускает игру, окно не закрывает; «ГОТОВО» не ставится (MF2).
+        next(b for b in dlg.findChildren(QPushButton) if b.text() == "ЗАПУСТИТЬ WARFRAME").click()
+        assert called == ["launch"]
+        assert dlg.isVisible() is True and accepted == []
+        assert dlg._step_done["launch"].isVisible() is False
+        assert dlg._launch_extra.isVisible() is True
+        assert dlg._launch_status.text() == (
+            "Команда запуска отправлена. Если игра не открылась — Настройки → Система."
+        )
+
+        # «НАЧАТЬ» — единственный путь с accepted: закрывает, result()==1.
+        dlg._btn_start.click()
+        assert accepted == [1]
+        assert dlg.isVisible() is False
+        assert dlg.result() == 1
+    finally:
+        dlg.close()
+
+    # Esc закрывает БЕЗ accepted: result()==0 (приветствие покажется в следующий раз).
+    dlg2 = WelcomeDialog(ctrl, window=w)
+    accepted2: list[int] = []
+    dlg2.accepted.connect(lambda: accepted2.append(1))
+    try:
+        dlg2.show()
+        qapp.processEvents()
+        assert dlg2.isVisible() is True
+        QTest.keyClick(dlg2, Qt.Key.Key_Escape)
+        qapp.processEvents()
+        assert dlg2.isVisible() is False
+        assert accepted2 == []
+        assert dlg2.result() == 0
     finally:
         dlg2.close()
 
-    # шаг 01 открывает проверку готовности
-    opened: list[str] = []
-    w.open_selfcheck_dialog = lambda: opened.append("selfcheck")
-    dlg3 = WelcomeDialog(ctrl, window=w)
+
+def test_welcome_selfcheck_badge_waits_for_dialog(new_window, qapp):
+    """0.8.1 MF1/MF2: welcome скрыт, пока открыт SelfCheck; «ГОТОВО» — только за all-ok."""
+    from PySide6.QtWidgets import QDialog, QPushButton
+
+    from havvframe.ui.welcome_dialog import WelcomeDialog
+
+    class _FakeSelfCheck(QDialog):
+        def __init__(self, checks, parent=None):
+            super().__init__(parent)
+            self._checks = list(checks)
+
+    ok = [{"id": "catalog", "title": "Каталог", "level": "ok", "ok": True, "detail": "", "hint": ""}]
+    warn = ok + [{"id": "aleca", "title": "AlecaFrame", "level": "warn", "ok": False,
+                  "detail": "", "hint": ""}]
+    fail = ok + [{"id": "ocr", "title": "OCR", "level": "fail", "ok": False,
+                  "detail": "", "hint": ""}]
+
+    w = new_window
+    ctrl = w._controller
+    dlg = WelcomeDialog(ctrl, window=w)
+    fake = _FakeSelfCheck(ok, w)
     try:
-        next(b for b in dlg3.findChildren(QPushButton) if b.text() == "ПРОВЕРИТЬ ГОТОВНОСТЬ").click()
-        assert opened == ["selfcheck"]
-        assert not dlg3.isVisible()
+        w.open_selfcheck_dialog = lambda: (fake.show(), fake)[1]
+        dlg.show()
+        qapp.processEvents()
+        btn = next(b for b in dlg.findChildren(QPushButton) if b.text() == "ПРОВЕРИТЬ ГОТОВНОСТЬ")
+
+        btn.click()
+        qapp.processEvents()
+        # MF1: пока SelfCheck открыт, welcome скрыт — диалог проверки поверх и активен.
+        assert dlg.isVisible() is False
+        assert fake.isVisible() is True
+        assert qapp.activeWindow() is fake
+        assert dlg._step_done["selfcheck"].isVisible() is False  # ждём finished
+
+        # all-ok → после закрытия SelfCheck welcome снова видим/активен, бейдж «ГОТОВО» стоит.
+        fake.accept()
+        qapp.processEvents()
+        assert fake.isVisible() is False
+        assert dlg.isVisible() is True
+        assert dlg.isActiveWindow() is True
+        assert dlg._step_done["selfcheck"].isVisible() is True
+
+        # warn → бейджа нет; повторный клик по той же заглушке работает (finished не дублируется).
+        fake._checks = list(warn)
+        btn.click()
+        qapp.processEvents()
+        assert dlg.isVisible() is False and fake.isVisible() is True
+        fake.reject()
+        qapp.processEvents()
+        assert dlg.isVisible() is True
+        assert dlg._step_done["selfcheck"].isVisible() is False
+
+        # fail → бейджа нет.
+        fake._checks = list(fail)
+        btn.click()
+        qapp.processEvents()
+        fake.accept()
+        qapp.processEvents()
+        assert dlg.isVisible() is True
+        assert dlg._step_done["selfcheck"].isVisible() is False
+
+        # пустой список проверок → бейджа нет.
+        fake._checks = []
+        btn.click()
+        qapp.processEvents()
+        fake.reject()
+        qapp.processEvents()
+        assert dlg.isVisible() is True
+        assert dlg._step_done["selfcheck"].isVisible() is False
+
+        # QDialog без _checks → результат не считается all-ok, бейджа нет.
+        plain = QDialog(w)
+        w.open_selfcheck_dialog = lambda: (plain.show(), plain)[1]
+        btn.click()
+        qapp.processEvents()
+        assert dlg.isVisible() is False and plain.isVisible() is True
+        plain.accept()
+        qapp.processEvents()
+        assert dlg.isVisible() is True
+        assert dlg._step_done["selfcheck"].isVisible() is False
     finally:
-        dlg3.close()
+        fake.close()
+        dlg.close()
+
+
+def test_welcome_dialog_alecaframe_step(new_window, qapp):
+    """0.8.1: шаг 02 — проверка AlecaFrame, запуск и переключение на LedgerX."""
+    from PySide6.QtWidgets import QPushButton
+
+    from havvframe.ui.welcome_dialog import WelcomeDialog
+
+    w = new_window
+    ctrl = w._controller
+    dlg = WelcomeDialog(ctrl, window=w)
+    accepted: list[int] = []
+    dlg.accepted.connect(lambda: accepted.append(1))
+    try:
+        dlg.show()
+        qapp.processEvents()
+        btn = next(b for b in dlg.findChildren(QPushButton) if b.text() == "ПРОВЕРИТЬ ALECAFRAME")
+
+        # ok (FakeController по умолчанию: state ok, mode alecaframe).
+        btn.click()
+        assert dlg._aleca_status.text() == "AlecaFrame на связи — данные свежие."
+        assert dlg._aleca_status.isVisible() is True
+        assert dlg._aleca_actions.isVisible() is False
+        assert dlg._step_done["alecaframe"].isVisible() is True
+        assert dlg.isVisible() is True
+
+        # не-ok: статус с причиной, действия «запустить»/«LedgerX» показаны, бейдж скрыт.
+        ctrl.inventory_health_override = {
+            "alecaframe": {"state": "missing", "message": "файл AlecaFrame не найден"},
+        }
+        btn.click()
+        assert dlg._aleca_status.text() == "AlecaFrame не отвечает (файл AlecaFrame не найден)."
+        assert dlg._aleca_actions.isVisible() is True
+        assert dlg._step_done["alecaframe"].isVisible() is False
+        assert dlg.isVisible() is True
+
+        # запуск AlecaFrame: успех → «Запускаю…», неудача → «Не нашёл…»; действия остаются.
+        ctrl.launch_alecaframe = lambda: True
+        dlg._btn_launch_aleca.click()
+        assert dlg._aleca_status.text() == "Запускаю AlecaFrame… Это может занять несколько секунд."
+        assert dlg._aleca_actions.isVisible() is True
+        ctrl.launch_alecaframe = lambda: False
+        dlg._btn_launch_aleca.click()
+        assert dlg._aleca_status.text() == "Не нашёл AlecaFrame — открой её вручную через Overwolf."
+        assert dlg._aleca_actions.isVisible() is True
+
+        # «ИСПОЛЬЗОВАТЬ LEDGERX»: переключает источник, скрывает действия, ставит бейдж.
+        dlg._btn_use_ledgerx.click()
+        assert ("set_inventory_mode", "ledgerx") in ctrl.calls
+        assert ctrl.inventory_mode() == "ledgerx"
+        assert dlg._aleca_status.text() == "Включён встроенный учёт (LedgerX) — можно продолжать."
+        assert dlg._aleca_actions.isVisible() is False
+        assert dlg._step_done["alecaframe"].isVisible() is True
+        assert dlg.isVisible() is True
+
+        # повторная проверка в режиме LedgerX: режим важнее state.
+        btn.click()
+        assert dlg._aleca_status.text() == "Включён встроенный учёт (LedgerX)."
+        assert dlg._aleca_actions.isVisible() is False
+        assert dlg._step_done["alecaframe"].isVisible() is True
+        assert dlg.isVisible() is True and accepted == []
+    finally:
+        dlg.close()

@@ -1048,6 +1048,43 @@ class HavvFrameApp(QObject):
             + ("LedgerX — собственный учёт" if value == "ledgerx" else "AlecaFrame")
         )
 
+    def launch_alecaframe(self) -> bool:
+        """0.8.1: запустить AlecaFrame (Overwolf) — из приветствия и подсказок.
+
+        Сначала ярлык из меню «Пуск» (Overwolf\AlecaFrame.lnk), затем OverwolfLauncher.exe.
+        Возвращает True, если запуск удалось инициировать (окно откроется не мгновенно).
+        """
+        if sys.platform != "win32":
+            return False
+        candidates: list[Path] = []
+        try:
+            appdata = os.environ.get("APPDATA") or ""
+            if appdata:
+                candidates.append(
+                    Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+                    / "Overwolf" / "AlecaFrame.lnk"
+                )
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            for env in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
+                base = os.environ.get(env) or ""
+                if base:
+                    candidates.append(Path(base) / "Overwolf" / "OverwolfLauncher.exe")
+        except Exception:  # noqa: BLE001
+            pass
+        startfile = getattr(os, "startfile", None)
+        if not callable(startfile):
+            return False
+        for cand in candidates:
+            try:
+                if cand.is_file():
+                    startfile(str(cand))
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+        return False
+
     def set_ledger_enabled(self, enabled: bool) -> None:
         enabled = bool(enabled)
         if bool(getattr(self.config, "ledger_enabled", True)) == enabled:

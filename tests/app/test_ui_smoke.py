@@ -298,9 +298,15 @@ def test_about_button_opens_about_dialog(window, qapp):
     assert f"версия {__version__}" in dlg.version_text
     # 0.8.0 (B7/S12): канон «Что нового» — текущий выпуск, один список с About-страницей.
     assert f"v{__version__}" in dlg.changelog_text
-    assert "v0.8.0" in dlg.changelog_text
-    assert "Новый облик" in dlg.changelog_text
-    assert "Журнал учёта" in dlg.changelog_text
+    # 0.8.1: заголовок версии динамический — привязан к __version__, не к «v0.8.0».
+    assert f"ЧТО НОВОГО В v{__version__}" in dlg.changelog_text
+    assert "v0.8.1" in dlg.changelog_text
+    assert "Приветствие: без системной рамки" in dlg.changelog_text
+    assert "Вместо «Демо HUD» — проверка AlecaFrame" in dlg.changelog_text
+    assert "HUD и демо перерисованы в новом стиле" in dlg.changelog_text
+    assert "Реликвии открываются на «Моих реликвиях»" in dlg.changelog_text
+    assert "Новый облик" not in dlg.changelog_text
+    assert "Журнал учёта" not in dlg.changelog_text
     for item in ABOUT_CHANGELOG:
         assert item in dlg.changelog_text
     assert "Один экземпляр" not in dlg.changelog_text

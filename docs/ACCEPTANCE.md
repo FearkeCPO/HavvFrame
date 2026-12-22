@@ -1760,3 +1760,80 @@ vs поле «выкл»; «выполнено» строчными; «СЕГО�
 `PriceLegend`; три формулировки счётчика «показано/найдено»; `ui_066_report` и `_full` сняты
 на разных данных (10 vs 9 позиций); нет экранов загрузки/сетевых ошибок и DPI 125–150 %;
 предметный арт/орнамент для «настоящего Warframe»; светлая тема — не сейчас.
+
+
+## 62. v0.8.1 (2026-12-22): приветствие, HUD/демо, дефолты реликвий
+
+Владелец принял 0.8.0 и попросил 5 правок (кратко):
+1. Приветствие — без системной рамки; шаги не должны закрывать окно, закрывает только «Начать».
+2. Вместо «Демо HUD» — проверка AlecaFrame: запустить её или перейти на встроенный учёт (LedgerX).
+3. HUD и демо — в новом стиле 0.8.0: холодный графит, тонкое золото, квадратные панели.
+4. Реликвии — открывать на «Моих реликвиях» в среднем виде; «Все реликвии» — рядом.
+5. «Что нового» — 4 пункта 0.8.1 одним списком на странице и в диалоге.
+
+### Что сделано
+
+- **WelcomeDialog** (`welcome_dialog.py`): `Qt.Dialog | FramelessWindowHint` — без системной
+  шапки/крестика, 1 px `BORDER_GOLD` от `DIALOG_QSS`; drag за фон; Esc/Alt+F4 → `reject()`
+  (без `accepted`, `welcome_seen` не ставится — приветствие покажется снова). Шаги 01–03
+  больше не закрывают окно; единственная primary «НАЧАТЬ» → `accept()` → `welcome_seen`.
+  Пройденные шаги получают бейдж «ГОТОВО» (`#badge` tone=success): 01 — после закрытия
+  SelfCheck, 03 — после клика, 02 — при `ok`/`LedgerX`.
+- **Шаг 02 «Проверь AlecaFrame»** (вместо «Демо HUD»): «ПРОВЕРИТЬ ALECAFRAME» →
+  `inventory_health()`; `ok` → зелёный «AlecaFrame на связи — данные свежие.»; `mode=ledgerx`
+  → зелёный «Включён встроенный учёт (LedgerX).»; иначе amber «AlecaFrame не отвечает (…)» +
+  «ЗАПУСТИТЬ ALECAFRAME» (secondary) и «ИСПОЛЬЗОВАТЬ LEDGERX» (ghost →
+  `set_inventory_mode("ledgerx")`). После запуска — «Запускаю AlecaFrame…» или «Не нашёл
+  AlecaFrame — открой её вручную через Overwolf.». «Демо HUD» остался в Настройках → «Система»
+  и в трее.
+- **`app.launch_alecaframe()`**: ярлык меню «Пуск» (`%APPDATA%\…\Overwolf\AlecaFrame.lnk`),
+  затем `OverwolfLauncher.exe` в `ProgramFiles(x86)`/`ProgramFiles`/`LOCALAPPDATA`; `True`,
+  если `os.startfile` инициирован; не Windows/не найдено → `False`.
+- **HUD + демо** (`overlay/hud.py`): холодный графит `rgba(10,14,20,238)`, 1 px рамка
+  `GOLD_DIM #8e7e55` + 2 px `GOLD`-бар слева, radius 0, без sheen/градиентов; Fira Sans —
+  имя 14/600, цена 26/700 tabular, marks 11.5/600; Exo 2 — бейджи и хвост цены; «ВЫ» —
+  тёмный бейдж с золотой рамкой, «?» — amber; marks — квадраты 3.5 px; loading — прямоугольная
+  пластина с 5 px квадратом и тремя квадратными точками; caption — с 4 px квадрат-маркером.
+  `docs/dev/hud_demo_final.png` перегенерирован; `docs/screenshots/hud_demo.png` обновлён
+  через sanitize (ники заблюрены), добавлены `hud_demo_1440.png`, `hud_states.png`,
+  `hud_loading.png`; `hud_live.png`/`hud_live_2p.png` — архивные живые кадры 0.4.x.
+- **Реликвии** (`pages_relics.py`): первая вкладка и дефолт — «Мои реликвии» (`mine`),
+  «Все реликвии» рядом; вид по умолчанию — «Средний» (4 колонки на 1200 px, 3 на 1000 px),
+  `AppConfig.item_view_size` не задаёт размер реликвий при открытии; выбор вида/вкладки
+  сохраняется в сессии; пустые «Мои реликвии» → пустое состояние + ghost «ПОКАЗАТЬ ВСЕ
+  РЕЛИКВИИ» (вкладка «Все реликвии», эра «Все»). Скриншоты: `ui_relics.png` — дефолт,
+  `ui_relics_mine_empty.png`, `ui_relics_1000.png`; обновлены `ui_relics_large/_selected/
+  _search/_narrow/_empty/_list`.
+- **«Что нового»**: `dialogs.ABOUT_CHANGELOG` и страница «О программе» — один список из 4
+  пунктов 0.8.1; About-диалог — «ЧТО НОВОГО В v0.8.1»; скриншоты About и About-диалога пересняты.
+- **Доки/скриншоты**: README (HUD-блок, Welcome, «Реликвии», «Возможности (0.8.1)», архивные
+  `hud_live*`), CHANGELOG `[0.8.1]`, DESIGN (раздел 0.8.1), PUBLISHING/architecture — 0.8.1,
+  `docs/dev/hud.md` §4.5 — новая палитра/шрифты HUD.
+
+### Тесты
+
+- **739 passed, 1 skipped** (collected 740); HUD vision **174 passed**. +4 новых:
+  `test_welcome_selfcheck_badge_waits_for_dialog`, `test_welcome_dialog_alecaframe_step`,
+  `test_palette_is_cold_graphite_with_restrained_gold`; обновлены `test_welcome_dialog_steps`,
+  сверка About-диалога с `ABOUT_CHANGELOG` и HUD-тесты (палитра = токены, radius 0, 1 px рамка,
+  2 px бар).
+- Чистый клон — _TBD (заполняет lead)_ (ожидается 728 passed, 11 skipped).
+- Артефакты 0.8.1 (`HavvFrame-0.8.1-setup.exe`, `HavvFrame-0.8.1-portable.zip`,
+  `SHA256SUMS.txt`) — _TBD (lead)_.
+
+### Риски / must-fix
+
+- **`launch_alecaframe()` — эвристика**: ярлык Start Menu `Overwolf\AlecaFrame.lnk` или
+  `OverwolfLauncher.exe` в стандартных путях; живой desktop-тест не запускался — проверена
+  только логика (unit/UI-тесты, `os.startfile`). При нестандартной установке — честное «Не
+  нашёл AlecaFrame — открой её вручную через Overwolf.».
+- **Живой кадр HUD 0.8.1 не переснят**: проверено офлайн-демо (`hud_demo.png` /
+  `hud_demo_1440.png`), стендом состояний (`hud_states.png`), загрузкой (`hud_loading.png`) и
+  vision-тестами (174 passed).
+- **M1** (кликабельная ссылка на GitHub Releases) остаётся открытым — публичного URL ещё нет;
+  M2/M3 закрыты в финале 0.8.0.
+- **Остальные want-fix UX-раунда 2** — в 0.8.2/0.9: WFM-бейдж (иконка осталась), «ты/вы»,
+  пустоты «Оповещений»/«Оверлея» и пути в «СОСТОЯНИИ», бейджи реликвий в списке, «Средняя
+  цена»/«?», дубль баланса «Платины», «Вид» при выборе и 1000 px инвентаря, «×» курса,
+  «1 ОК» в selfcheck, пустой график без действия, разряды тысяч, «СЕГОДНЯ — СВЕТЛЕЕ»,
+  иконка «Реликвии» в сайдбаре; предметный арт/орнамент; светлая тема — не сейчас.

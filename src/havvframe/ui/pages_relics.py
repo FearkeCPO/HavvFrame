@@ -1,4 +1,16 @@
-"""Relics page (0.8.0 round 2 «Warframe UI»): «РЕЛИКВИИ» — kicker + H1, ≤3 control rows, list/grid, rail.
+"""Relics page (0.8.1 «Warframe UI»): «РЕЛИКВИИ» — kicker + H1, ≤3 control rows, list/grid, rail.
+
+0.8.1 defaults (owner feedback — "just fix the initial order"):
+- the FIRST tab is «МОИ РЕЛИКВИИ» (key ``mine``) and it is the default: the page opens on the
+  player's own relics (``owned > 0``), «ВСЕ РЕЛИКВИИ» (key ``all``) is one click away; the
+  choice is kept while the page lives (reloads / page switches do not reset it);
+- the default view size is «СРЕДНИЙ» (``medium``) — 4 tile columns at 1200 px (3 at 1000 px) —
+  regardless of the shared ``item_view_size`` config; СПИСОК / СРЕДНИЙ / БОЛЬШОЙ stay available
+  (``_on_size`` still writes the user's pick to the config, so the Inventory page keeps following it;
+  ``sync_size`` is a no-op hook so the config never overrides the «Средний» default on open);
+- empty «Мои реликвии» (no owned relics, or none in the chosen era) shows a clear empty state with a
+  ghost CTA «ПОКАЗАТЬ ВСЕ РЕЛИКВИИ» → switches to tab «Все реликвии» (era reset to «Все»);
+  an empty search shows «СБРОСИТЬ ПОИСК» which clears only the query and keeps the current tab/era.
 
 Layout follows the Inventory page / ANALYSIS §5.4 (same language as ref6), round-2 critique:
 - header: gold CAPS kicker «КОЛЛЕКЦИЯ РЕЛИКВИЙ» + H1 «РЕЛИКВИИ» (Forum CAPS, GOLD_BRIGHT) + ghost
@@ -17,11 +29,14 @@ Layout follows the Inventory page / ANALYSIS §5.4 (same language as ref6), roun
   the rail header shows «СОВПАЛО: N» and the first hit is auto-selected; the tooltip marks them «→»;
 - rail empty state: large translucent emblem (``icons.make_watermark_pixmap``) + «ВЫБЕРИТЕ РЕЛИКВИЮ»
 + «Чтобы посмотреть доступные награды, выберите реликвию слева.»;
+  when the shown list is EMPTY the rail never asks to pick a relic — it shows a state-aware hint:
+  no owned relics → «ПОКА НЕЧЕГО ПОКАЗАТЬ» + «В инвентаре нет реликвий — открой «Все реликвии»…»;
+  empty search → «НИЧЕГО НЕ НАЙДЕНО» + «Измени запрос или сбрось поиск.»; empty era → «В ЭТОЙ ЭРЕ ПУСТО»;
 - rail selected: name, era / ×N, badges (tier, «В ХРАНИЛИЩЕ», «НА WFM»), rewards grouped by rarity
   (Rare/Uncommon/Common with RARITY_* squares) and platinum prices, «СРЕДНЯЯ ЦЕНА» + platinum mark,
   ghost «СНЯТЬ ВЫДЕЛЕНИЕ». Clicking a row/tile selects it, clicking again clears the selection.
-- empty search: message + ghost «СБРОСИТЬ ПОИСК» (clears query and filters); non-search emptiness offers
-  «ПОКАЗАТЬ ВСЕ РЕЛИКВИИ».
+- empty search: message + ghost «СБРОСИТЬ ПОИСК» (clears only the query; the current tab/era stay);
+  «ПОКАЗАТЬ ВСЕ РЕЛИКВИИ» (switches to ``all``).
 - 1000 px: list rows become two-line (name + ×N, then era + compact badges), table head hidden;
   the grid stays 3 columns without horizontal scrolling.
 
@@ -286,7 +301,9 @@ class RelicsPage(QWidget):
         super().__init__(parent)
         self.setObjectName("page")
         self._controller = controller
-        self._mode = "all"
+        #: 0.8.1 (owner feedback): the page opens on «Мои реликвии»; «Все реликвии» is the 2nd tab.
+        #: Kept while the page object lives — reloads / page switches do not reset it.
+        self._mode = "mine"
         self._era = "all"
         self._sort = "default"
         #: 0.3.10: reverse (ascending) direction for the price sorts — cheapest first.
@@ -295,7 +312,9 @@ class RelicsPage(QWidget):
         self._relics: list[dict[str, Any]] = []
         self._stale = True
         self._sort_dirty = False
-        self._size = normalize_size(getattr(getattr(controller, "config", None), "item_view_size", "small"))
+        #: 0.8.1 (owner feedback): «Средний» by default — NOT the shared ``item_view_size`` config.
+        #: The switcher (СПИСОК / СРЕДНИЙ / БОЛЬШОЙ) still works via ``_on_size``.
+        self._size = "medium"
         self._view: list[dict[str, Any]] = []
         self._prices: dict[str, dict[str, Any]] = {}
         self._mode_buttons: dict[str, QPushButton] = {}
@@ -362,10 +381,11 @@ class RelicsPage(QWidget):
         root.addSpacing(3)
 
         # row 1: mode tabs + collection counters --------------------------------------
+        # 0.8.1: «Мои реликвии» first (default), then «Все реликвии»; keys stay mine/all.
         tabs_row = QHBoxLayout()
         tabs_row.setContentsMargins(0, 0, 0, 0)
         tabs_row.setSpacing(4)
-        for key, label in (("all", "Все реликвии"), ("mine", "Мои реликвии")):
+        for key, label in (("mine", "Мои реликвии"), ("all", "Все реликвии")):
             b = QPushButton(theme.caps(label))
             b.setObjectName("tab")
             b.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -693,8 +713,8 @@ class RelicsPage(QWidget):
         self._query = (text or "").strip().casefold()
         self._rebuild()
 
-    def _reset_filters(self) -> None:
-        """Empty-state CTA: clear the query (and era/mode) and show everything again."""
+    def _clear_search_field(self) -> None:
+        """Clear the search box without emitting textChanged (callers rebuild once)."""
         self._query = ""
         try:
             self._search.blockSignals(True)
@@ -706,6 +726,15 @@ class RelicsPage(QWidget):
                 self._search.blockSignals(False)
             except Exception:  # noqa: BLE001
                 pass
+
+    def _reset_search(self) -> None:
+        """Empty-search CTA «СБРОСИТЬ ПОИСК»: clear the query only; keep the current tab/era."""
+        self._clear_search_field()
+        self._rebuild()
+
+    def _show_all_relics(self) -> None:
+        """Empty «Мои реликвии» CTA «ПОКАЗАТЬ ВСЕ РЕЛИКВИИ»: switch to tab ``all`` (era «Все»)."""
+        self._clear_search_field()
         if self._era != "all":
             self._era = "all"
             self._paint_toggles(self._era_buttons, "all")
@@ -768,11 +797,15 @@ class RelicsPage(QWidget):
         self._rebuild()
 
     def sync_size(self) -> None:
-        want = normalize_size(getattr(getattr(self._controller, "config", None), "item_view_size", self._size))
-        if want != self._size:
-            self._size = want
-            self._size_sel.set_value(want, emit=False)
-            self._rebuild()
+        """Public hook kept for ``main_window.show_page`` — intentionally a no-op in 0.8.1.
+
+        The relic tab opens in «Средний» by default and keeps the user's own choice for the
+        lifetime of the page.  ``_on_size`` still persists a pick to the shared config
+        (``item_view_size``) so the Inventory page continues to follow it; pulling that config
+        back here would replace the owner-approved «Средний» default with the inventory's
+        «Список» on the very first open.
+        """
+        return
 
     def _icon_px(self) -> int:
         return int(_ICON_PX.get(self._size, 28))
@@ -1018,6 +1051,37 @@ class RelicsPage(QWidget):
         wm.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         return wm
 
+    def _rail_empty_texts(self) -> tuple[str, str]:
+        """CAPS heading + one-sentence hint for the rail when no relic details are shown.
+
+        0.8.1 (design round 3): the hint must match what the list actually shows —
+        an empty «Мои реликвии» / empty search / empty era must not ask to "выберите
+        реликвию" when there is nothing to choose from.
+        """
+        if not self._relics:
+            return (
+                "Пока нечего показать",
+                "Загрузи инвентарь (кэш AlecaFrame) или нажми «Обновить».",
+            )
+        if self._view:
+            # the list has rows, none selected → invite to pick one (as before).
+            return (_RAIL_EMPTY_TITLE, _RAIL_EMPTY_HINT)
+        if self._query:
+            return ("Ничего не найдено", "Измени запрос или сбрось поиск.")
+        if self._mode == "mine" and self._era != "all":
+            return (
+                "В этой эре пусто",
+                "В этой эре нет твоих реликвий — выбери другую эру или открой «Все реликвии».",
+            )
+        if self._mode == "mine":
+            return (
+                "Пока нечего показать",
+                "В инвентаре нет реликвий — открой «Все реликвии» или обнови инвентарь.",
+            )
+        if self._era != "all":
+            return ("В этой эре пусто", "В этой эре нет реликвий — выбери другую эру.")
+        return ("Пока нечего показать", "Загрузи инвентарь (кэш AlecaFrame) или обнови данные.")
+
     def _rebuild_rail(self) -> None:
         lay = getattr(self, "_rail_layout", None)
         if lay is None:
@@ -1029,40 +1093,28 @@ class RelicsPage(QWidget):
                 if (r.get("base_name") or "") == self._selected:
                     relic = r
                     break
-        if relic is None:
+        # Nothing to show details for: no selection, OR the current list is empty
+        # (mine without owned / empty search / empty era) → context-aware hint + watermark.
+        if relic is None or not self._view:
             self._selected = None
+            title, hint = self._rail_empty_texts()
             # W5: big translucent emblem + CAPS heading + one-sentence hint.
             lay.addStretch(1)
             lay.addWidget(self._make_watermark(), 0, Qt.AlignmentFlag.AlignHCenter)
             lay.addSpacing(8)
-            if self._relics:
-                cap = QLabel(theme.caps(_RAIL_EMPTY_TITLE))
-                cap.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
-                cap.setWordWrap(True)
-                cap.setStyleSheet(_caps_qss(theme.GOLD, 11.5, 1.0))
-                lay.addWidget(cap)
-                sub = QLabel(_RAIL_EMPTY_HINT)
-                sub.setObjectName("muted")
-                sub.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
-                sub.setWordWrap(True)
-                sub.setStyleSheet(
-                    f"color: {theme.TEXT_MUTED}; font-size: 11.5px; background: transparent;"
-                )
-                lay.addWidget(sub)
-            else:
-                cap = QLabel(theme.caps("Нет данных о реликвиях"))
-                cap.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
-                cap.setWordWrap(True)
-                cap.setStyleSheet(_caps_qss(theme.GOLD, 11.5, 1.0))
-                lay.addWidget(cap)
-                sub = QLabel("Загрузи инвентарь (кэш AlecaFrame) или нажми «Обновить».")
-                sub.setObjectName("muted")
-                sub.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
-                sub.setWordWrap(True)
-                sub.setStyleSheet(
-                    f"color: {theme.TEXT_MUTED}; font-size: 11.5px; background: transparent;"
-                )
-                lay.addWidget(sub)
+            cap = QLabel(theme.caps(title))
+            cap.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+            cap.setWordWrap(True)
+            cap.setStyleSheet(_caps_qss(theme.GOLD, 11.5, 1.0))
+            lay.addWidget(cap)
+            sub = QLabel(hint)
+            sub.setObjectName("muted")
+            sub.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+            sub.setWordWrap(True)
+            sub.setStyleSheet(
+                f"color: {theme.TEXT_MUTED}; font-size: 11.5px; background: transparent;"
+            )
+            lay.addWidget(sub)
             lay.addStretch(1)
             return
 
@@ -1330,22 +1382,32 @@ class RelicsPage(QWidget):
         v.setContentsMargins(24, 28, 24, 24)
         v.setSpacing(8)
         v.addStretch(1)
+        cb: Any = None
         if self._query:
             title = f"Ничего не найдено по запросу «{self._query}»"
             hint = "Попробуй «Axi A1», «Акси» или название награды — например, «Бёрстон»."
             btn_text = "Сбросить поиск"
+            cb = self._reset_search
         elif self._mode == "mine" and self._era != "all":
             title = "В этой эре нет твоих реликвий"
             hint = "Выбери другую эру или покажи все реликвии."
             btn_text = "Показать все реликвии"
+            cb = self._show_all_relics
         elif self._mode == "mine":
             title = "В инвентаре пока нет реликвий"
             hint = "Загрузи инвентарь (кэш AlecaFrame) или открой «Все реликвии»."
             btn_text = "Показать все реликвии"
+            cb = self._show_all_relics
+        elif self._era != "all":
+            title = "В этой эре нет реликвий"
+            hint = "Выбери другую эру или покажи все реликвии."
+            btn_text = "Показать все реликвии"
+            cb = self._show_all_relics
         else:
             title = "Здесь пусто"
             hint = "Загрузи инвентарь (кэш AlecaFrame) или обнови данные."
             btn_text = ""
+            cb = None
         t = QLabel(title)
         t.setWordWrap(True)
         t.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1357,9 +1419,9 @@ class RelicsPage(QWidget):
         h.setAlignment(Qt.AlignmentFlag.AlignCenter)
         h.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-size: 11.5px; background: transparent;")
         v.addWidget(h)
-        if btn_text and self._relics:
+        if btn_text and cb is not None:
             v.addSpacing(4)
-            btn = self._ghost_button(btn_text, self._reset_filters)
+            btn = self._ghost_button(btn_text, cb)
             row = QHBoxLayout()
             row.setContentsMargins(0, 0, 0, 0)
             row.addStretch(1)

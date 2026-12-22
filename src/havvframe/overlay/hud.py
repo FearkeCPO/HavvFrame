@@ -1,10 +1,14 @@
 """Click-through, topmost, no-activate PySide6 HUD for relic rewards.
 
-The overlay is a transparent full-screen Qt tool window that draws one dark
-translucent plate with a gold border under each reward column (1–4 cards;
-reference geometry: x 637–1914, y 730–862 at 2560×1440, see
-:mod:`havvframe.vision.screen`).  Plates follow the actual number of columns
-(``len(cards)``, or an explicit ``ScreenLayout``) and scale with the screen
+The overlay is a transparent full-screen Qt tool window that draws one cold
+graphite translucent plate under each reward column (1–4 cards; reference
+geometry: x 637–1914, y 730–862 at 2560×1440, see
+:mod:`havvframe.vision.screen`).  Since 0.8.1 the plates follow the 0.8.0
+"Warframe UI" design system: square corners (radius 0), a 1 px muted-gold
+hairline frame, one 2 px GOLD bar on the left, no gradients/glow/gold fills;
+Fira Sans for names/prices/marks and Exo 2 for short CAPS labels (badges,
+the price tail), all from :mod:`havvframe.ui.theme`.  Plates follow the actual
+number of columns (``len(cards)``, or an explicit ``ScreenLayout``) and scale with the screen
 resolution and the Warframe UI scale (``Flash.FlashDrawScale`` from EE.cfg).
 ``offset_x``/``offset_y`` (reference px at 2560×1440, scaled by the layout)
 shift plates and caption together — see ``set_offset``.
@@ -14,7 +18,8 @@ Per plate (top to bottom):
     low-confidence recognition;
   * big platinum price (cheapest online sell order), or "уточняется…" / "?" /
     "нет online";
-  * ducats ("◆ 15 дукатов");
+  * ducats (a painted 5 px diamond + "15 дукатов"; no Unicode glyph — the '◆' used to
+    fall back to a tofu box depending on the font fallback);
   * up to two inventory mark lines from ``ItemMarks.summary_lines``
     ("Уже есть: 2 шт.", "В кузнице", "Не хватает 2 из 4: …", "Освоено").
 
@@ -238,30 +243,54 @@ def window_from_point(x: int, y: int) -> int:
 
 
 # ---- palette & pure display helpers ---------------------------------------
+# 0.8.0 "Warframe UI": cold graphite surfaces + restrained gold, 1 px hairlines,
+# square shapes.  Values mirror the design tokens in ``havvframe.ui.theme``
+# (BG #0a0e14 / BG_PANEL #11161e / BG_CARD #151b24, BORDER_GOLD #69624c,
+# GOLD_DIM #8e7e55, GOLD #c9b57e, GOLD_BRIGHT #f2e2b0, TEXT #ecebe7,
+# TEXT_DIM #a9a89f, TEXT_MUTED #8b8a82; GREEN/RED/AMBER/CYAN/BLUE).  The HUD
+# sits over the game instead of the app's own dark background, so the gold
+# hairline uses GOLD_DIM (a little lighter than BORDER_GOLD) to stay legible.
+# Alpha keeps the plates translucent enough to feel like the game's reward
+# panels while text stays readable on bright scenes.
 PALETTE = {
-    "plate_bg": (8, 12, 18, 230),
-    "plate_sheen": (38, 48, 64, 92),
-    "border": (204, 172, 104, 238),
-    "accent": (224, 188, 112, 245),
-    "text": (246, 238, 220, 250),
-    "text_dim": (166, 177, 194, 240),
-    "gold": (255, 208, 116, 255),
-    "gold_dim": (232, 201, 143, 240),
-    "muted_gold": (208, 184, 136, 235),
-    "unknown": (240, 198, 118, 245),
-    "ducat": (200, 212, 230, 245),
-    "green": (152, 219, 166, 250),
-    "blue": (167, 199, 235, 250),
-    "amber": (243, 201, 133, 250),
-    "teal": (135, 214, 205, 250),
-    "caption": (238, 224, 192, 224),
-    "shadow": (0, 0, 0, 190),
-    "badge_bg": (212, 176, 102, 242),
-    "badge_text": (18, 22, 28, 255),
-    "badge_q_bg": (84, 64, 34, 238),
+    # surfaces
+    "plate_bg": (10, 14, 20, 238),          # BG #0a0e14, cold graphite
+    "plate_shadow": (0, 0, 0, 82),          # 2 px hard drop strip (no blur/glow)
+    "divider": (42, 52, 65, 235),           # BORDER #2a3441 — hairline above marks
+    # lines / accents
+    "border": (142, 126, 85, 235),          # GOLD_DIM #8e7e55 — 1 px frame
+    "accent": (201, 181, 126, 247),         # GOLD #c9b57e — 2 px left bar
+    # text / gold
+    "text": (236, 235, 231, 250),           # TEXT #ecebe7 — item name
+    "text_dim": (169, 168, 159, 245),       # TEXT_DIM #a9a89f — secondary
+    "text_muted": (139, 138, 130, 240),     # TEXT_MUTED #8b8a82 — captions/tails
+    "gold": (201, 181, 126, 255),           # GOLD #c9b57e
+    "gold_bright": (242, 226, 176, 255),    # GOLD_BRIGHT #f2e2b0 — price
+    "gold_dim": (142, 126, 85, 240),        # GOLD_DIM #8e7e55
+    "caption": (169, 168, 159, 242),        # TEXT_DIM
+    "caption_mark": (201, 181, 126, 240),   # GOLD — 4 px section marker
+    "caption_shadow": (0, 0, 0, 175),       # 1 px text shadow, caption over game
+    # semantic status
+    "green": (143, 195, 156, 250),          # GREEN #8fc39c — already owned / mastered
+    "amber": (217, 184, 119, 250),          # AMBER #d9b877 — foundry / unsure
+    "blue": (143, 179, 217, 250),           # BLUE #8fb3d9 — set progress
+    "teal": (127, 184, 195, 250),           # CYAN #7fb8c3
+    "ducat": (143, 179, 217, 248),          # BLUE #8fb3d9 — ducats (currency/info)
+    "unknown": (217, 184, 119, 252),        # AMBER — uncertain price
+    "error": (222, 146, 130, 252),          # RED #de9282 — price error
+    # badges (square, dark fill + 1 px border; no gold fills)
+    "badge_bg": (21, 27, 36, 245),          # BG_CARD #151b24
+    "badge_border": (201, 181, 126, 215),   # GOLD #c9b57e hairline
+    "badge_text": (242, 226, 176, 255),     # GOLD_BRIGHT
+    "badge_q_bg": (24, 24, 22, 232),        # cold near-black
+    "badge_q_border": (217, 184, 119, 170), # AMBER hairline
+    "badge_q_text": (217, 184, 119, 255),   # AMBER
+    # loading dots (square, not circles)
+    "dot_on": (242, 226, 176, 255),
+    "dot_off": (142, 126, 85, 105),
 }
 
-#: Pill shown right after the reward screen opens, while OCR is still running.
+#: Small status plate shown right after the reward screen opens, while OCR is still running.
 LOADING_TEXT = "HavvFrame · идёт подсчёт"
 
 DEFAULT_CAPTION = "HavvFrame · цены Warframe.Market · типичная online"
@@ -368,14 +397,19 @@ def card_ducats(card: RewardCard, catalog: Any = None) -> Optional[int]:
 
 
 def card_ducats_text(card: RewardCard, ducats: Optional[int] = None) -> str:
-    """'◆ 15 дукатов' / '◆ без дукатов' / '' when the card is not confidently matched."""
+    """'15 дукатов' / 'без дукатов' / '' when the card is not confidently matched.
+
+    The ducat marker is *drawn* (a 5 px diamond in ``paint_hud``), not a glyph, so
+    the string carries no ``◆`` prefix — that symbol rendered as a tofu box under
+    the wrong font fallback (probe screenshots 0.8.1 design round 3).
+    """
     if card.status != "ok":
         return ""
     if ducats is None:
-        return "◆ дукаты: —"
+        return "дукаты: —"
     if ducats > 0:
-        return f"◆ {int(ducats)} дукатов"
-    return "◆ без дукатов"
+        return f"{int(ducats)} дукатов"
+    return "без дукатов"
 
 
 def _shorten_mark_line(line: str) -> str:
@@ -436,18 +470,34 @@ def marks_color(line: str) -> tuple[int, int, int, int]:
 
 
 # ---- painting --------------------------------------------------------------
-def _font(px: float, weight: str = "normal"):
+def _font(
+    px: float,
+    weight: str = "normal",
+    *,
+    caps: bool = False,
+    tracking: float = 0.0,
+    tabular: bool = False,
+):
+    """HUD font: Fira Sans for names/prices/marks, Exo 2 for short CAPS labels.
+
+    0.8.0 "Warframe UI": body/numbers are Fira Sans (OFL), short CAPS badges and
+    micro-labels are Exo 2; both are registered through ``theme.load_fonts()``
+    (falls back to Segoe UI if the theme/fonts are unavailable).  ``tracking``
+    is absolute letter spacing in px — only for CAPS labels; ``tabular`` turns
+    on tabular digits (``tnum``) for prices.
+    """
     from PySide6.QtGui import QFont
 
-    family = "Segoe UI"
-    try:  # 0.7.0: единый шрифт с окном (Golos Text, OFL) — HUD в стиле приложения
+    body, caps_family = "Segoe UI", "Segoe UI"
+    try:
         from havvframe.ui import theme
 
         theme.load_fonts()
-        family = theme.FONT_BODY
-    except Exception:  # noqa: BLE001
+        body = theme.FONT_BODY
+        caps_family = getattr(theme, "FONT_CAPS", body)
+    except Exception:  # noqa: BLE001 — theme unavailable: keep Segoe UI fallback
         pass
-    f = QFont(family)
+    f = QFont(caps_family if caps else body)
     f.setPixelSize(max(8, int(round(px))))
     f.setWeight(
         {
@@ -456,6 +506,13 @@ def _font(px: float, weight: str = "normal"):
             "medium": QFont.Weight.Medium,
         }.get(weight, QFont.Weight.Normal)
     )
+    if tracking:
+        f.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, float(tracking))
+    if tabular:
+        try:
+            f.setFeature(QFont.Tag("tnum"), 1)
+        except Exception:  # noqa: BLE001 — PySide6 < 6.7
+            pass
     return f
 
 
@@ -489,6 +546,11 @@ def paint_hud(
 ) -> None:
     """Draw the HUD plates onto an existing QPainter (widget or QImage).
 
+    0.8.0 "Warframe UI": cold graphite translucent plates (BG #0a0e14), square
+    corners (radius 0), a 1 px muted-gold hairline (GOLD_DIM) and one 2 px GOLD
+    bar on the left; no gradients, no gold fills, no glow.  Names/prices/marks
+    are Fira Sans; short CAPS badges and the price tail are Exo 2.
+
     ``offset_x``/``offset_y`` are in reference pixels (2560×1440, UI 100%) and
     are multiplied by the layout scale, so they shift the same physical
     distance on 1080p/4K/UI 125% screens.  ``layout`` overrides the geometry
@@ -496,8 +558,8 @@ def paint_hud(
     layout is derived from ``width``/``height``, ``len(cards)`` and the resolved
     UI scale.  Plates are drawn for at most 4 cards.
     """
-    from PySide6.QtCore import QRectF, Qt
-    from PySide6.QtGui import QBrush, QLinearGradient, QPainterPath, QPen, QFontMetricsF
+    from PySide6.QtCore import QPointF, QRectF, Qt
+    from PySide6.QtGui import QFontMetricsF, QPen, QPolygonF
 
     if not cards:
         return
@@ -511,82 +573,89 @@ def paint_hud(
     s = min(sx, sy)
     dx = float(offset_x) * s
     dy = float(offset_y) * s
-    radius = 10.0 * s
+    # Hairlines stay 1 physical px at 1080p / 1440p / UI 125%; 2 px on 4K.
+    line = float(max(1, int(round(s))))
+    bar_w = max(2.0, 2.0 * sx)
 
-    # --- caption above the leftmost plate -----------------------------------
+    # --- caption above the leftmost plate: 4 px gold square + Fira 11.5 ------
     if show_caption and caption:
         x_first = layout.columns[0][0] + int(round(5 * sx)) + dx
         x_last = layout.columns[-1][2] - int(round(5 * sx)) + dx
-        cap_font = _font(11.0 * s, "demibold")
+        mark = 4.0 * s
+        gap = 8.0 * s
+        # 11.5 px at 1440p; never below 11 px (informative text stays readable at 1080p).
+        cap_font = _font(max(11.0, 11.5 * s), "medium")
         fm_cap = QFontMetricsF(cap_font)
-        cap = fm_cap.elidedText(caption, Qt.TextElideMode.ElideRight, int(x_last - x_first))
-        base_y = layout.plate_top - 8.0 * sy + dy
+        base_y = layout.plate_top - 9.0 * sy + dy
+        cap_x = x_first + mark + gap
+        avail = max(10.0, x_last - cap_x)
+        cap = fm_cap.elidedText(caption, Qt.TextElideMode.ElideRight, int(avail))
+        # gold section marker on the cap-height centre of the line
+        p.fillRect(QRectF(x_first, base_y - 8.0 * s, mark, mark), _rgba("caption_mark"))
         p.setFont(cap_font)
-        p.setPen(_c(PALETTE["shadow"]))
-        p.drawText(int(x_first) + 1, int(base_y) + 1, cap)
-        p.setPen(_c(PALETTE["caption"]))
-        p.drawText(int(x_first), int(base_y), cap)
+        p.setPen(_rgba("caption_shadow"))
+        p.drawText(QPointF(cap_x + 1.0, base_y + 1.0), cap)
+        p.setPen(_rgba("caption"))
+        p.drawText(QPointF(cap_x, base_y), cap)
 
     for idx, card in enumerate(cards):
         x, y, w, h = layout.plate_rect(idx, plate_height=layout.plate_height)
         x += dx
         y += dy
         r = QRectF(x, y, w, h)
-        path = QPainterPath()
-        path.addRoundedRect(r, radius, radius)
 
-        # soft drop shadow + dark translucent body + subtle top sheen
-        p.fillPath(path.translated(0, 2 * sy), _c((0, 0, 0, 90)))
-        p.fillPath(path, _rgba("plate_bg"))
-        grad = QLinearGradient(0, y, 0, y + h * 0.62)
-        grad.setColorAt(0.0, _rgba("plate_sheen"))
-        grad.setColorAt(1.0, _c((38, 48, 64, 0)))
-        p.fillPath(path, QBrush(grad))
-
-        # gold frame + left accent strip
-        p.setPen(QPen(_rgba("border"), max(1.0, 1.6 * s)))
+        # cold graphite body + 2 px hard shadow strip (readability on bright
+        # scenes; no blur/glow/gradient) + 1 px muted-gold hairline + gold left bar
+        p.fillRect(r.translated(0, 2.0 * sy), _rgba("plate_shadow"))
+        p.fillRect(r, _rgba("plate_bg"))
+        p.setPen(QPen(_rgba("border"), line))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawPath(path)
-        p.fillRect(QRectF(x + 6 * sx, y + 11 * sy, 3 * sx, h - 22 * sy), _rgba("accent"))
+        p.drawRect(r.adjusted(line / 2.0, line / 2.0, -line / 2.0, -line / 2.0))
+        p.fillRect(QRectF(x + line, y + line, bar_w, h - 2.0 * line), _rgba("accent"))
 
-        cx = x + 15.0 * sx
-        cw = w - 27.0 * sx
+        cx = x + line + bar_w + 12.0 * sx
+        cw = w - (cx - x) - 13.0 * sx
 
-        # ---------------- name row + badge ----------------------------------
+        # ---------------- name row + square badge ---------------------------
         name_top = y + 8.0 * sy
         name_h = 20.0 * sy
         badge = card_badge(card)
         badge_w = 0.0
         if badge:
-            bfont = _font(9.5 * s, "bold")
+            bfont = _font(9.5 * s, "bold", caps=True, tracking=0.9 * s)
             bfm = QFontMetricsF(bfont)
-            badge_w = bfm.horizontalAdvance(badge) + 11.0 * sx
-            bw = badge_w
+            bpad = 6.0 * sx
+            bw = bfm.horizontalAdvance(badge) + 2.0 * bpad
             bh = 17.0 * sy
-            bx = x + w - 11.0 * sx - bw
+            bx = x + w - 12.0 * sx - bw
             by = name_top + 1.0 * sy
-            bpath = QPainterPath()
-            bpath.addRoundedRect(QRectF(bx, by, bw, bh), 5.0 * s, 5.0 * s)
+            br = QRectF(bx, by, bw, bh)
             if badge == "ВЫ":
-                p.fillPath(bpath, _rgba("badge_bg"))
+                # dark fill + thin gold frame + gold text (no yellow chip)
+                p.fillRect(br, _rgba("badge_bg"))
+                p.setPen(QPen(_rgba("badge_border"), line))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRect(br.adjusted(line / 2.0, line / 2.0, -line / 2.0, -line / 2.0))
                 p.setPen(_rgba("badge_text"))
             else:
-                p.fillPath(bpath, _rgba("badge_q_bg"))
-                p.setPen(QPen(_rgba("border"), max(1.0, 1.0 * s)))
-                p.drawPath(bpath)
-                p.setPen(_rgba("gold"))
+                # "?" (low confidence): amber hairline + amber glyph, same square box
+                p.fillRect(br, _rgba("badge_q_bg"))
+                p.setPen(QPen(_rgba("badge_q_border"), line))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRect(br.adjusted(line / 2.0, line / 2.0, -line / 2.0, -line / 2.0))
+                p.setPen(_rgba("badge_q_text"))
             p.setFont(bfont)
-            p.drawText(QRectF(bx, by, bw, bh), Qt.AlignmentFlag.AlignCenter, badge)
-            badge_w += 6.0 * sx
+            p.drawText(br, Qt.AlignmentFlag.AlignCenter, badge)
+            badge_w = bw + 5.0 * sx
 
         heading = card_heading(card)
         if card.status == "ambiguous":
-            name_color = _c((232, 208, 168, 245))
+            name_color = _rgba("amber")
         elif card.status == "unknown":
-            name_color = _c((196, 186, 170, 238))
+            name_color = _rgba("text_dim")
         else:
             name_color = _rgba("text")
-        nfont = _font(14.5 * s, "demibold")
+        nfont = _font(15.0 * s, "demibold")
         nfm = QFontMetricsF(nfont)
         max_name = max(20.0, cw - badge_w)
         name_txt = nfm.elidedText(heading, Qt.TextElideMode.ElideRight, int(max_name))
@@ -597,26 +666,24 @@ def paint_hud(
         price_h = 32.0 * sy
         big, suffix, tail, kind = price_parts(card)
         if kind == "price":
-            num_font = _font(26.0 * s, "bold")
+            num_font = _font(26.0 * s, "bold", tabular=True)
             suf_font = _font(12.0 * s, "demibold")
-            tail_font = _font(10.0 * s, "medium")
+            tail_font = _font(10.0 * s, "demibold", caps=True, tracking=0.7 * s)
             nfm = QFontMetricsF(num_font)
             sfm = QFontMetricsF(suf_font)
             tfm = QFontMetricsF(tail_font)
             base_y = _baseline(nfm, price_top, price_h)
-            wnum = _draw_text(p, cx, base_y, big, num_font, _rgba("gold"))
+            wnum = _draw_text(p, cx, base_y, big, num_font, _rgba("gold_bright"))
             xs = cx + wnum + 4.0 * sx
-            wsuf = _draw_text(p, xs, base_y, suffix, suf_font, _rgba("gold_dim"))
-            xt = xs + wsuf + 7.0 * sx
-            if tail and xt + tfm.horizontalAdvance(tail) <= cx + cw + 2.0 * sx:
-                _draw_text(p, xt, base_y, tail, tail_font, _rgba("text_dim"))
-            elif tail and tail.startswith("типичная"):
-                # Narrow plate: drop "типичная online" rather than overflow the frame.
-                pass
+            wsuf = _draw_text(p, xs, base_y, suffix, suf_font, _rgba("gold"))
+            xt = xs + wsuf + 8.0 * sx
+            tail_txt = tail.upper() if tail else ""
+            if tail_txt and xt + tfm.horizontalAdvance(tail_txt) <= cx + cw + 1.0 * sx:
+                _draw_text(p, xt, base_y, tail_txt, tail_font, _rgba("text_muted"))
         else:
             if kind == "pending":
                 tfont = _font(16.0 * s, "demibold")
-                col = _rgba("gold_dim")
+                col = _rgba("gold")  # price is on its way — the only "live" state
             elif kind == "unknown":
                 tfont = _font(25.0 * s, "bold")
                 col = _rgba("unknown")
@@ -625,7 +692,7 @@ def paint_hud(
                 col = _rgba("text_dim")
             else:  # error
                 tfont = _font(23.0 * s, "bold")
-                col = _rgba("unknown")
+                col = _rgba("error")
             tfm = QFontMetricsF(tfont)
             base_y = _baseline(tfm, price_top, price_h)
             wtxt = _draw_text(p, cx, base_y, big, tfont, col)
@@ -643,29 +710,48 @@ def paint_hud(
         if dtext:
             dfont = _font(12.5 * s, "demibold")
             dfm = QFontMetricsF(dfont)
-            _draw_text(p, cx, _baseline(dfm, d_top, d_h), dtext, dfont, _rgba("ducat"))
+            # Drawn 5 px diamond instead of the "◆" glyph: the glyph came from a
+            # fallback font and turned into a tofu box in some render paths.
+            rx, ry = 2.5 * s, 2.8 * s
+            d_mid = d_top + d_h / 2.0
+            diamond = QPolygonF([
+                QPointF(cx + rx, d_mid - ry),
+                QPointF(cx + 2.0 * rx, d_mid),
+                QPointF(cx + rx, d_mid + ry),
+                QPointF(cx, d_mid),
+            ])
+            p.save()
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(_rgba("ducat"))
+            p.drawPolygon(diamond)
+            p.restore()
+            tx = cx + 2.0 * rx + 8.0 * s
+            _draw_text(p, tx, _baseline(dfm, d_top, d_h), dtext, dfont, _rgba("ducat"))
 
         # ---------------- inventory marks (up to 2 lines) -------------------
         mlines = card_marks_lines(card, limit=2)
         if mlines:
+            # hairline divider + a 4 px semantic square per line (no bullets/fills)
+            p.fillRect(QRectF(cx, y + 81.0 * sy, cw, line), _rgba("divider"))
             total = card_marks_total(card)
             mfont = _font(11.5 * s, "demibold")
             mfm = QFontMetricsF(mfont)
-            m_top = y + 83.0 * sy
-            line_h = 16.5 * sy
-            for j, line in enumerate(mlines):
-                txt = line
+            m_top = y + 86.0 * sy
+            line_h = 16.0 * sy
+            sq = 3.5 * s
+            for j, mark_text in enumerate(mlines):
+                txt = mark_text
                 if j == len(mlines) - 1 and total > len(mlines):
                     txt = f"{txt}  +{total - len(mlines)}"
-                dot_col = _c(marks_color(line))
-                base_y = _baseline(mfm, m_top + j * line_h, line_h)
+                dot_col = _c(marks_color(mark_text))
+                row_top = m_top + j * line_h
+                p.fillRect(QRectF(cx, row_top + (line_h - sq) / 2.0, sq, sq), dot_col)
+                maxw = cw - 10.0 * sx
+                elided = mfm.elidedText(txt, Qt.TextElideMode.ElideRight, int(maxw))
+                base_y = _baseline(mfm, row_top, line_h)
                 p.setFont(mfont)
                 p.setPen(dot_col)
-                p.drawText(int(cx), int(base_y), "•")
-                maxw = cw - 12.0 * sx
-                elided = mfm.elidedText(txt, Qt.TextElideMode.ElideRight, int(maxw))
-                p.setPen(dot_col)
-                p.drawText(int(cx + 12.0 * sx), int(base_y), elided)
+                p.drawText(int(cx + 10.0 * sx), int(base_y), elided)
 
 
 def paint_loading(
@@ -679,56 +765,61 @@ def paint_loading(
     offset_x: float = 0,
     offset_y: float = 0,
 ) -> None:
-    """Small pill shown as soon as the reward screen opens while OCR is running.
+    """Small rectangular status plate shown while OCR is running.
 
-    Sits where the plates will appear (same ``plate_top`` reference, centred) so
-    the player sees the app is working ("HavvFrame · идёт подсчёт…"); the plates
-    replace it as soon as the cards are recognised.  ``dots`` (0..3) animates the
-    ellipsis without changing the pill width.
+    0.8.0 style: cold graphite rectangle (radius 0), 1 px muted-gold frame,
+    2 px GOLD bar on the left, Fira 13 text and three square gold dots (no
+    pill, no circles, no glow).  Sits where the plates will appear (same
+    ``plate_top`` reference, centred) so the player sees the app is working;
+    ``dots`` (0..3) animates the ellipsis without changing the width.
     """
     from PySide6.QtCore import QRectF, Qt
-    from PySide6.QtGui import QFontMetricsF, QPainterPath, QPen
+    from PySide6.QtGui import QFontMetricsF, QPen
 
     layout = ScreenLayout.for_size(width, height, ui_scale=ui_scale, card_count=1)
     sx, sy = layout.scale_x, layout.scale_y
     s = min(sx, sy)
     if s <= 0:
         return
-    font = _font(13.0 * s, "demibold")
+    line = float(max(1, int(round(s))))
+    bar_w = max(2.0, 2.0 * sx)
+    font = _font(max(11.0, 13.0 * s), "demibold")  # never below 11 px at 1080p
     fm = QFontMetricsF(font)
     text_w = fm.horizontalAdvance(text)
-    dot_r = 2.6 * s
+    mark = 5.0 * s
+    mark_gap = 9.0 * s
+    dot = 4.0 * s
     dot_gap = 5.0 * s
-    dot_d = dot_r * 2.0
-    dots_w = 3.0 * dot_d + 2.0 * dot_gap
+    dots_w = 3.0 * dot + 2.0 * dot_gap
     pad_x = 18.0 * s
-    w = pad_x * 2.0 + text_w + 10.0 * s + dots_w
-    h = 36.0 * s
+    w = pad_x * 2.0 + mark + mark_gap + text_w + 12.0 * s + dots_w
+    h = 38.0 * s
     x = (width - w) / 2.0 + float(offset_x) * s
     y = layout.plate_top + 6.0 * sy + float(offset_y) * s
-    path = QPainterPath()
-    path.addRoundedRect(QRectF(x, y, w, h), h / 2.0, h / 2.0)
-    p.fillPath(path.translated(0, 2.0 * sy), _c((0, 0, 0, 90)))
-    p.fillPath(path, _rgba("plate_bg"))
-    p.setPen(QPen(_rgba("border"), max(1.0, 1.4 * s)))
+    r = QRectF(x, y, w, h)
+    p.fillRect(r.translated(0, 2.0 * sy), _rgba("plate_shadow"))
+    p.fillRect(r, _rgba("plate_bg"))
+    p.setPen(QPen(_rgba("border"), line))
     p.setBrush(Qt.BrushStyle.NoBrush)
-    p.drawPath(path)
+    p.drawRect(r.adjusted(line / 2.0, line / 2.0, -line / 2.0, -line / 2.0))
+    p.fillRect(QRectF(x + line, y + line, bar_w, h - 2.0 * line), _rgba("accent"))
+    tx = x + pad_x + mark + mark_gap
+    # 5 px gold square marker + Fira text
+    p.fillRect(QRectF(x + pad_x, y + (h - mark) / 2.0, mark, mark), _rgba("gold"))
     p.setFont(font)
-    p.setPen(_rgba("gold"))
+    p.setPen(_rgba("gold_bright"))
     p.drawText(
-        QRectF(x + pad_x, y, text_w + 2.0 * s, h),
+        QRectF(tx, y, text_w + 2.0 * s, h),
         Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
         text,
     )
     cy = y + h / 2.0
-    dx0 = x + pad_x + text_w + 10.0 * s + dot_r
+    dx0 = tx + text_w + 12.0 * s
     shown = max(0, min(3, int(dots)))
     for i in range(3):
-        cx = dx0 + i * (dot_d + dot_gap)
-        alpha = 255 if i < shown else 80
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(_c((255, 208, 116, alpha)))
-        p.drawEllipse(QRectF(cx - dot_r, cy - dot_r, dot_d, dot_d))
+        cx = dx0 + i * (dot + dot_gap)
+        col = _rgba("dot_on") if i < shown else _rgba("dot_off")
+        p.fillRect(QRectF(cx, cy - dot / 2.0, dot, dot), col)
 
 
 def render_hud_image(

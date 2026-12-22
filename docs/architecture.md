@@ -109,6 +109,11 @@ payload, "alecaframe")` → нормализация → `inventory_*` в SQLite
 **Демо** (`run_demo`): тот же recognizer по встроенному скриншоту (`assets/fixtures/
 reward_user_0324.png`) → те же marks/цены → HUD на 15 с; `_last_layout` тоже передаётся.
 
+**Запуск AlecaFrame (0.8.1):** `HavvFrameApp.launch_alecaframe() -> bool` — `os.startfile` по
+ярлыку меню «Пуск» (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Overwolf\AlecaFrame.lnk`),
+иначе `OverwolfLauncher.exe` в `ProgramFiles(x86)` / `ProgramFiles` / `LOCALAPPDATA`; `True`,
+если запуск инициирован, иначе/не Windows → `False`. Используется шагом 02 `WelcomeDialog`.
+
 **Самопроверка** (`core/selfcheck.py`): `run_selfcheck(app=None, **overrides)` → список
 `{id,title,ok,level,detail,hint}`: `catalog`, `data_dir`, `screen`, `ocr`, `game_path`, `ee_log`,
 `dbwin`, `alecaframe`, `market`. В приложении — worker-поток, сигнал `selfcheck_done`.
@@ -189,8 +194,11 @@ ui_scale=None)`; `set_cards(cards, layout=_UNSET)` (явный `layout` = `recog
 `set_offset(x, y)`, `set_layout(layout)`, `set_ui_scale(scale)`, `show_overlay/hide_overlay/clear`,
 `update_card`, `set_caption`, `is_visible`, `exstyle`. Окно: topmost/no-activate/layered/transparent/
 toolwindow, `WS_EX_TRANSPARENT` (click-through), фокус не крадётся; плашки — под колонками
-(`layout.plates`), подпись «HavvFrame · цены Warframe.Market · мин. online», бейдж «ВЫ»;
+(`layout.plates`), подпись «HavvFrame · цены Warframe.Market · типичная online», бейдж «ВЫ»;
 скрытие при `focus_lost`/alt-tab; `offset` в reference-px масштабируется.
+С 0.8.1 плашки и загрузка (`paint_loading`) — в стиле 0.8.0: холодный графит
+`rgba(10,14,20,238)`, 1 px `GOLD_DIM` + 2 px `GOLD`-бар, radius 0, Fira Sans / Exo 2,
+квадратные marks/бейджи; `hud_states.png`/`hud_loading.png` — стенд состояний.
 
 **Рынок** (`market/client.py`): `MarketClient(db, catalog, crossplay=False, ttl=45, rate_limit_rps=3.0)`;
 `get_quote`, `cached_quote`, `prefetch`, `set_crossplay`, `close`. `GET
@@ -227,8 +235,14 @@ Warframe / `steamapps\common` / путь к `Warframe.x64.exe`; `WarframeAlready
   профиль-поповер (`ProfilePopup`), Ctrl+Shift+A → `open_admin_panel()`.
 - `ui/pages_inventory.py` — «Инвентарь»: вкладки Прайм хлам / Моды / Мистификаторы / Предметы,
   поиск, сортировка по количеству/цене/названию; цены из `MarketClient.cached_quote()` + prefetch.
-- `ui/pages_relics.py` — «Реликвии»: Все/Мои, эры (Акси/Нео/Мезо/Лит/Реквием/Вангард), сортировки
-  По умолчанию/Золото/Серебро/Бронза/Среднее (цены наград из кэша Market).
+- `ui/pages_relics.py` — «Реликвии»: по умолчанию **«Мои реликвии»** и вид **«Средний»** (0.8.1;
+  «Все реликвии» рядом, выбор живёт в сессии); эры (Акси/Нео/Мезо/Лит/Реквием/Вангард),
+  сортировки По умолчанию/Золото/Серебро/Бронза/Среднее (цены наград из кэша Market); пустые
+  «Мои реликвии» → «ПОКАЗАТЬ ВСЕ РЕЛИКВИИ».
+- `ui/welcome_dialog.py` — приветствие (0.7.0; 0.8.1 — frameless): три шага без закрытия окна
+  (готовность → проверка AlecaFrame → запуск Warframe), бейдж «ГОТОВО», единственная primary
+  «НАЧАТЬ»; Esc/Alt+F4 → `reject()`, `welcome_seen` — только по `accepted`. Шаг 02:
+  `inventory_health()`, `launch_alecaframe()`, `set_inventory_mode("ledgerx")`.
 - `ui/pages_misc.py` — «Настройки» (перенесены настройки/сервисные кнопки), «О программе»
   (версия, честный текст об обновлениях), `ProfilePopup`.
 - `ui/theme.py` — «Warframe UI» (0.8.0): холодный графит + сдержанное золото, токены, `QSS` /
@@ -258,8 +272,9 @@ Warframe / `steamapps\common` / путь к `Warframe.x64.exe`; `WarframeAlready
 фикстурах); `tests/vision` — EE.log, DBWIN, state machine, OCR/матчинг, раскладки 1080p/4K/16:10/
 21:9/UI scale/1–4 карточки, capture, HUD; `tests/market` — Market-клиент (мок HTTP) + opt-in live;
 `tests/app` — конфиг, single-instance, selfcheck, UI smoke, лаунчер, layout propagation.
-Итог v0.8.0 (локально, с research-фикстурами и Tesseract): **735 passed, 1 skipped**; чистый
-клон без `research/` и `assets/tesseract` — см. `docs/ACCEPTANCE.md` §61 (live-тесты и
-Tesseract-тесты пропускаются; перепроверено перед релизом).
+Итог v0.8.1 (локально, с research-фикстурами и Tesseract): **739 passed, 1 skipped**
+(collected 740); HUD vision — **174 passed**; чистый клон без `research/` и `assets/tesseract`
+— см. `docs/ACCEPTANCE.md` §62 (live-тесты и Tesseract-тесты пропускаются; перепроверено перед
+релизом).
 CI: `.github/workflows/ci.yml`
 (core+market — обязательные; vision+app — advisory: ru-RU OCR не гарантирован на windows-latest).

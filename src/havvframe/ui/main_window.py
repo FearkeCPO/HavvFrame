@@ -293,7 +293,12 @@ class MainWindow(QWidget):
 
             dlg = WelcomeDialog(self._controller, window=self)
             self._welcome_dialog = dlg
-            dlg.finished.connect(lambda _r=0: mark())
+            # 0.8.1: the welcome is frameless and its steps no longer close it —
+            # only «НАЧАТЬ» calls accept().  Mark onboarding as seen on accepted
+            # only, so Esc / Alt+F4 without «Начать» does not hide it forever.
+            # (WelcomeDialog is modal already; self._welcome_dialog keeps dlg alive
+            # until it is closed, so the accepted signal is delivered.)
+            dlg.accepted.connect(lambda: mark())
             dlg.show()
             dlg.raise_()
             dlg.activateWindow()
