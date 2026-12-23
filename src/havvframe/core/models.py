@@ -149,7 +149,15 @@ class InventorySnapshot:
     equipment: dict[str, int] = field(default_factory=dict)    # Suits/LongGuns/... game_ref -> instances
     mastery: dict[str, int] = field(default_factory=dict)      # XPInfo game_ref -> xp
     pending: dict[str, int] = field(default_factory=dict)      # recipe game_ref -> completion_ms
+    #: How many foundry rows reserve each recipe ref (PendingRecipes multiplicity).
+    #: Empty for old serialized snapshots -> :meth:`pending_count` falls back to 1 per
+    #: key of ``pending``.
+    pending_counts: dict[str, int] = field(default_factory=dict)
     upgrades: dict[str, int] = field(default_factory=dict)     # Upgrades + RawUpgrades game_ref -> count
+    #: Exact upgrade rank distribution: game_ref -> {rank: copies}.  ``upgrades``
+    #: stays the aggregate; ``None`` (old snapshots) or a missing ref means the
+    #: rank breakdown is unknown and must never be assumed to be rank 0.
+    upgrade_levels: dict[str, dict[int, int]] | None = None
     relic_counts: dict[str, int] = field(default_factory=dict)  # relic uid -> count (all tiers)
     credits: Optional[int] = None
     platinum: Optional[int] = None
@@ -159,6 +167,51 @@ class InventorySnapshot:
     avatar_id: Optional[str] = None          # ActiveAvatarImageType glyph path (0.3.6)
     player_level: Optional[int] = None     # Account mastery rank (AlecaFrame PlayerLevel)
     unmapped: int = 0
+    #: True when every inventory section is accounted for, so the snapshot may
+    #: replace the stored inventory as a whole.  Raw payloads missing sections are
+    #: normalized with ``complete=False``; directly constructed snapshots keep the
+    #: historical full-replace default.
+    complete: bool = True
+    #: 0.9.x: metadata of the live platinum wallet.  ``platinum`` is the anchor plus
+    #: pending operations since it; ``platinum_as_of`` is the newest stamp involved,
+    #: ``platinum_source`` is snapshot / snapshot+pending / pending, and
+    #: ``platinum_confidence`` is exact / derived / unknown.  The other currency
+    #: scalars are still the last snapshot only (their time: ``scalars_as_of``).
+    platinum_as_of: Optional[int] = None
+    platinum_source: str = ""
+    platinum_confidence: str = ""
+    wallet_conflict: bool = False
+    scalars_as_of: Optional[int] = None
+    #: Stage 11: per-field provenance of the non-platinum scalars
+    #: ``{field: {as_of, source, confidence}}`` (``credits``/``ducats``/``endo``/
+    #: ``mastery_xp``/``player_level``).  Present only for known values; the legacy
+    #: ``scalars_as_of`` common watermark stays for backward compatibility.
+    scalars_v1: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def is_empty(self) -> bool:
         return not (self.stacks or self.equipment or self.upgrades or self.mastery)
+
+    def pending_count(self, ref: str) -> int:
+        """Foundry rows reserving ``ref`` (multiplicity-aware, old snapshots -> 0/1)."""
+        if not ref:
+            return 0
+        if ref in self.pending_counts:
+            try:
+                return max(0, int(self.pending_counts.get(ref) or 0))
+            except (TypeError, ValueError):
+                return 0
+        return 1 if ref in self.pending else 0
+
+    def available_count(self, ref: str) -> int:
+        """Copies of ``ref`` not reserved by the foundry: max(stack - pending, 0).
+
+        ``stacks`` stays the raw AlecaFrame/LedgerX contract (LedgerX diffs it), so
+        available quantities are always derived here and never stored in ``stacks``.
+        """
+        if not ref:
+            return 0
+        try:
+            raw = int(self.stacks.get(ref, 0) or 0)
+        except (TypeError, ValueError):
+            raw = 0
+        return max(0, raw - self.pending_count(ref))

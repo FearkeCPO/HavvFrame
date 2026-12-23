@@ -52,6 +52,8 @@ __all__ = [
     "error_codes",
     "error_message",
     "parse_orders",
+    "parse_orders_strict",
+    "validate_orders_list",
 ]
 
 
@@ -279,6 +281,113 @@ def parse_orders(payload: Any) -> list[dict[str, Any]]:
     if not isinstance(data, list):
         return []
     return [dict(o) for o in data if isinstance(o, Mapping)]
+
+
+def _strict_order(raw: Any, index: int) -> dict[str, Any]:
+    """Validate ONE own-order record; raise ``MarketAccountError`` when malformed."""
+    where = f"запись #{index + 1}"
+
+    def bad(reason: str) -> MarketAccountError:
+        return MarketAccountError(
+            f"Warframe.Market вернул некорректный список ордеров ({where}: {reason}).",
+            code="bad_orders",
+        )
+
+    if not isinstance(raw, Mapping):
+        raise bad("не объект")
+    oid = raw.get("id")
+    if isinstance(oid, bool) or not isinstance(oid, (str, int)) or not str(oid).strip():
+        raise bad("id")
+    kind = raw.get("type")
+    if kind not in ("sell", "buy"):
+        raise bad("type")
+    iid = raw.get("itemId")
+    if iid is None:
+        iid = raw.get("item_id")
+    if not isinstance(iid, str) or not iid.strip():
+        raise bad("itemId")
+    qty = raw.get("quantity")
+    if isinstance(qty, bool) or not isinstance(qty, int) or qty < 1:
+        raise bad("quantity")
+    platinum = raw.get("platinum")
+    if isinstance(platinum, bool) or not isinstance(platinum, int) or platinum < 0:
+        raise bad("platinum")
+    visible = raw.get("visible")
+    if visible is not None and not isinstance(visible, bool):
+        raise bad("visible")
+    rank = raw.get("rank")
+    if rank is not None and (
+        isinstance(rank, bool) or not isinstance(rank, int) or rank < 0
+    ):
+        raise bad("rank")
+    per_trade = raw.get("perTrade")
+    if per_trade is None:
+        per_trade = raw.get("per_trade")
+    if per_trade is not None and (
+        isinstance(per_trade, bool) or not isinstance(per_trade, int) or per_trade < 1
+    ):
+        raise bad("perTrade")
+    for key in ("createdAt", "updatedAt"):
+        value = raw.get(key)
+        if value is not None and not isinstance(value, str):
+            raise bad(key)
+    order = dict(raw)
+    order["id"] = str(oid)
+    order["itemId"] = iid.strip()
+    order["quantity"] = qty
+    order["platinum"] = platinum
+    if visible is not None:
+        order["visible"] = visible
+    if rank is not None:
+        order["rank"] = rank
+    if per_trade is not None:
+        order["perTrade"] = per_trade
+    return order
+
+
+def validate_orders_list(orders: Any) -> list[dict[str, Any]]:
+    """Strictly validate a **full** own-orders list (the only basis for a diff).
+
+    Any malformed record, unexpected shape or duplicate id raises instead of
+    degrading to an empty/partial list — an empty success would otherwise look
+    like «all my orders disappeared».
+    """
+    if not isinstance(orders, list):
+        raise MarketAccountError(
+            "Warframe.Market вернул некорректный список ордеров.", code="bad_orders"
+        )
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for index, raw in enumerate(orders):
+        order = _strict_order(raw, index)
+        oid = str(order["id"])
+        if oid in seen:
+            raise MarketAccountError(
+                f"Warframe.Market вернул список с повторяющимся ордером ({oid}).",
+                code="bad_orders",
+            )
+        seen.add(oid)
+        out.append(order)
+    return out
+
+
+def parse_orders_strict(payload: Any) -> list[dict[str, Any]]:
+    """``GET /v2/orders/my`` payload -> validated orders or ``MarketAccountError``.
+
+    The documented v2 shape is ``{"data": Order[]}`` (hidden orders included).
+    Anything else — ``data`` missing/not a list, a non-object record, wrong field
+    types, duplicates — is an error, never an empty success.
+    """
+    if not isinstance(payload, Mapping) or "data" not in payload:
+        raise MarketAccountError(
+            "Warframe.Market вернул некорректный ответ списка ордеров.", code="bad_orders"
+        )
+    data = payload.get("data")
+    if not isinstance(data, list):
+        raise MarketAccountError(
+            "Warframe.Market вернул некорректный список ордеров.", code="bad_orders"
+        )
+    return validate_orders_list(data)
 
 
 def order_item_id(order: Mapping[str, Any]) -> str:
@@ -635,7 +744,9 @@ class MarketAccount:
         status = self._status(resp)
         if not (200 <= status < 300):
             raise self._fail(resp)
-        return parse_orders(self._json(resp))
+        # Stage 6: a malformed/partial payload must be an error, never an empty
+        # success (which would make every own order look «sold»).
+        return parse_orders_strict(self._json(resp))
 
     # ------------------------------------------------------------------ write: sell orders (0.4.3)
     def _require_login(self) -> None:

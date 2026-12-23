@@ -52,6 +52,11 @@ from .data import INVENTORY_TABS, arcane_cells, inventory_rows
 from .icons import wfm_logo_pixmap
 from .item_icons import key_for as icon_key_for
 from .item_icons import preferred_path as preferred_icon_path
+from .stack_reconcile_dialog import StackReconcileDialog
+from .upgrade_reconcile_dialog import UpgradeReconcileDialog
+from .equip_reconcile_dialog import EquipReconcileDialog
+from .profile_reconcile_dialog import ProfileReconcileDialog
+from .foundry_reconcile_dialog import FoundryReconcileDialog
 from .widgets import (
     SIZE_COLUMNS,
     SIZE_ICON,
@@ -434,8 +439,19 @@ class InventoryPage(QWidget):
         self._rows: list[dict[str, Any]] = []
         #: 0.8.3: (cell key, item id, arcane rank | None, price label) — per-cell refresh
         self._price_labels: list[tuple[str, str, Optional[int], QLabel]] = []
+        #: LedgerX rows with an unknown rank breakdown: the price timer must skip them
+        self._unknown_rank_keys: set[str] = set()
         self._icon_labels: dict[str, list[QLabel]] = {}
         self._tab_buttons: dict[str, QPushButton] = {}
+        #: Stage 8: the currently open «Сверить стеки» dialog (if any)
+        self._stack_dialog: Optional[Any] = None
+        #: Stage 9: the currently open «Сверить моды и ранги» dialog (if any)
+        self._upgrade_dialog: Optional[Any] = None
+        #: Stage 10: the currently open «Сверить оборудование» dialog (if any)
+        self._equip_dialog: Optional[Any] = None
+        self._profile_dialog: Optional[Any] = None
+        #: Stage 12: the currently open «Сверить кузницу» dialog (if any)
+        self._foundry_dialog: Optional[Any] = None
         self._icons = getattr(controller, "icons", None)
         if self._icons is not None:
             try:
@@ -494,6 +510,36 @@ class InventoryPage(QWidget):
         self._btn_refresh.setToolTip("Обновить инвентарь из игры")
         self._btn_refresh.clicked.connect(self._on_refresh)
         head.addWidget(self._btn_refresh, 0, Qt.AlignmentFlag.AlignVCenter)
+        # Stage 8: manual stack reconciliation — enabled only in LedgerX mode (see
+        # _update_stack_reconcile_button); never offered on top of the AlecaFrame source.
+        self._btn_stack_reconcile = QPushButton("Сверить стеки")
+        self._btn_stack_reconcile.setObjectName("ghost")
+        self._btn_stack_reconcile.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_stack_reconcile.clicked.connect(self._on_stack_reconcile)
+        head.addWidget(self._btn_stack_reconcile, 0, Qt.AlignmentFlag.AlignVCenter)
+        # Stage 9: manual upgrade/ranks reconciliation — LedgerX only (same gate).
+        self._btn_upgrade_reconcile = QPushButton("Сверить моды и ранги")
+        self._btn_upgrade_reconcile.setObjectName("ghost")
+        self._btn_upgrade_reconcile.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_upgrade_reconcile.clicked.connect(self._on_upgrade_reconcile)
+        head.addWidget(self._btn_upgrade_reconcile, 0, Qt.AlignmentFlag.AlignVCenter)
+        # Stage 10: manual equipment-count reconciliation — LedgerX only (same gate).
+        self._btn_equip_reconcile = QPushButton("Сверить оборудование")
+        self._btn_equip_reconcile.setObjectName("ghost")
+        self._btn_equip_reconcile.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_equip_reconcile.clicked.connect(self._on_equip_reconcile)
+        head.addWidget(self._btn_equip_reconcile, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._btn_profile_reconcile = QPushButton("Сверить валюты и профиль")
+        self._btn_profile_reconcile.setObjectName("ghost")
+        self._btn_profile_reconcile.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_profile_reconcile.clicked.connect(self._on_profile_reconcile)
+        head.addWidget(self._btn_profile_reconcile, 0, Qt.AlignmentFlag.AlignVCenter)
+        # Stage 12: manual foundry/pending reconciliation — LedgerX only (same gate).
+        self._btn_foundry_reconcile = QPushButton("Сверить кузницу")
+        self._btn_foundry_reconcile.setObjectName("ghost")
+        self._btn_foundry_reconcile.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_foundry_reconcile.clicked.connect(self._on_foundry_reconcile)
+        head.addWidget(self._btn_foundry_reconcile, 0, Qt.AlignmentFlag.AlignVCenter)
         # 0.4.1: Warframe.Market orders — ALWAYS visible; opens the Market page
         # (login if needed, then the «Мои ордера» tab).  The count is added when
         # logged in (sync_account).  .text() stays sentence-case (tests), displayed CAPS.
@@ -953,6 +999,35 @@ class InventoryPage(QWidget):
             return few
         return many
 
+    @staticmethod
+    def _rank_unknown(row: dict[str, Any]) -> bool:
+        """True when a LedgerX upgrade row/cell has no known rank breakdown.
+
+        Applies to every rank-relevant tab (arcanes AND mods), not only to the
+        arcane-cell UI: such a row has no price, is not selectable/sellable and
+        is never prefetched as a rank-0 item.
+        """
+        if row.get("ranks_known") is False:
+            return True
+        if "ranks_known" in row:
+            return row.get("rank") is None
+        return "rank" in row and row.get("rank") is None
+
+    @staticmethod
+    def _has_stock(row: dict[str, Any]) -> bool:
+        """True when the row has at least one copy available for sale.
+
+        A LedgerX arcane cell with unknown ranks (``ranks_known=False`` /
+        ``rank=None``) is NOT sellable — it must never be treated as rank 0.
+        """
+        if InventoryPage._rank_unknown(row):
+            return False
+        try:
+            count = row["count"] if "count" in row else 1
+            return int(count) > 0
+        except (TypeError, ValueError, KeyError):
+            return False
+
     def _set_widget_selected(self, iid: str, mark: bool) -> None:
         mark = bool(mark)
         for w in self._item_widgets.get(iid, []):
@@ -990,6 +1065,8 @@ class InventoryPage(QWidget):
         key = self._row_key(row)
         if not key:
             return
+        if not self._has_stock(row):
+            return
         if self._listed_order(row) is not None:
             if key in self._selected:
                 self._selected.discard(key)
@@ -1018,7 +1095,9 @@ class InventoryPage(QWidget):
         return [
             r
             for r in self._all_rows
-            if self._row_key(r) in self._selected and self._listed_order(r) is None
+            if self._row_key(r) in self._selected
+            and self._listed_order(r) is None
+            and self._has_stock(r)
         ]
 
     def _update_selection_bar(self) -> None:
@@ -1245,6 +1324,14 @@ class InventoryPage(QWidget):
             arcanes = self._tab == "arcanes"
             items = []
             for r in rows:
+                try:
+                    cnt = int(r.get("count") or 0)
+                except (TypeError, ValueError):
+                    cnt = 0
+                if cnt <= 0:
+                    continue  # pending-only blueprint / stale zero row: never sellable
+                if self._rank_unknown(r):
+                    continue  # unknown rank (arcanes or mods): no price / no sale as rank 0
                 unit = self._cell_unit(r)
                 if arcanes and r.get("rank") is not None:
                     price = _round_platinum(unit)  # half-up integer for the WFM order
@@ -1253,7 +1340,7 @@ class InventoryPage(QWidget):
                 item: dict[str, Any] = {
                     "item_id": str(r.get("id") or ""),
                     "name": str(r.get("ru_name") or ""),
-                    "count": max(1, int(r.get("count") or 1)),
+                    "count": cnt,
                     "price": price,
                     "icon": preferred_icon_path(r),
                 }
@@ -1379,7 +1466,11 @@ class InventoryPage(QWidget):
                 pass
         self._selected.clear()  # 0.4.6: selection does not survive tab switch / reload
         try:
-            rows = inventory_rows(self._controller.db, self._tab)
+            # 0.6.0: in LedgerX mode the table reads the live ledger read-model,
+            # never the stale AlecaFrame/import archive in ``inventory_*``.
+            mode_fn = getattr(self._controller, "inventory_mode", None)
+            mode = str(mode_fn() if callable(mode_fn) else "alecaframe") or "alecaframe"
+            rows = inventory_rows(self._controller.db, self._tab, mode=mode)
             if self._tab == "arcanes":
                 rows = arcane_cells(rows)  # 0.8.3: aggregated item rows → (item, rank) cells
             self._all_rows = rows
@@ -1387,6 +1478,307 @@ class InventoryPage(QWidget):
             self._all_rows = []
         self._rebuild()
         self._stale = False
+        self._update_stack_reconcile_button()
+        self._update_upgrade_reconcile_button()
+        self._update_equip_reconcile_button()
+        self._update_profile_reconcile_button()
+        self._update_foundry_reconcile_button()
+
+    # ------------------------------------------------------------------ stack reconcile (stage 8)
+    def _update_stack_reconcile_button(self) -> None:
+        btn = getattr(self, "_btn_stack_reconcile", None)
+        if btn is None:
+            return
+        mode_fn = getattr(self._controller, "inventory_mode", None)
+        try:
+            mode = str(mode_fn() if callable(mode_fn) else "alecaframe")
+        except Exception:  # noqa: BLE001
+            mode = "alecaframe"
+        ledgerx = mode == "ledgerx"
+        btn.setEnabled(ledgerx)
+        btn.setToolTip(
+            "Ручная сверка стеков LedgerX: только стеки; моды, снаряжение, кузница и "
+            "валюты не проверяются"
+            if ledgerx
+            else "Доступно только в режиме встроенного учёта LedgerX "
+            "(Настройки → Инвентарь и учёт)"
+        )
+
+    def _on_stack_dialog_finished(self, _result: int = 0) -> None:
+        dialog = self.sender()
+        if dialog is None or self._stack_dialog is dialog:
+            self._stack_dialog = None
+            if dialog is not None:
+                try:
+                    dialog.deleteLater()  # free the whole widget tree, not just hide it
+                except Exception:  # noqa: BLE001
+                    pass
+        try:
+            self.reload()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_stack_reconcile(self) -> None:
+        mode_fn = getattr(self._controller, "inventory_mode", None)
+        try:
+            mode = str(mode_fn() if callable(mode_fn) else "alecaframe")
+        except Exception:  # noqa: BLE001
+            mode = "alecaframe"
+        if mode != "ledgerx":
+            self._update_stack_reconcile_button()
+            return
+        existing = self._stack_dialog
+        if existing is not None:
+            try:
+                if existing.isVisible():
+                    existing.raise_()
+                    existing.activateWindow()
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+        dialog = StackReconcileDialog(self._controller, self)
+        # The dialog holds hundreds of spin boxes: free it (not just hide it) as soon
+        # as it closes, and drop the page's reference in the finished handler.
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self._stack_dialog = dialog
+        dialog.finished.connect(self._on_stack_dialog_finished)
+        dialog.show()
+
+    # ------------------------------------------------------------------ upgrade reconcile (stage 9)
+    def _update_upgrade_reconcile_button(self) -> None:
+        btn = getattr(self, "_btn_upgrade_reconcile", None)
+        if btn is None:
+            return
+        mode_fn = getattr(self._controller, "inventory_mode", None)
+        try:
+            mode = str(mode_fn() if callable(mode_fn) else "alecaframe")
+        except Exception:  # noqa: BLE001
+            mode = "alecaframe"
+        ledgerx = mode == "ledgerx"
+        btn.setEnabled(ledgerx)
+        btn.setToolTip(
+            "Ручная сверка рангов модов и аркан LedgerX: только upgrade-ранги (без ривенов); "
+            "стеки, снаряжение, кузница и валюты не проверяются"
+            if ledgerx
+            else "Доступно только в режиме встроенного учёта LedgerX "
+            "(Настройки → Инвентарь и учёт)"
+        )
+
+    def _on_upgrade_dialog_finished(self, _result: int = 0) -> None:
+        dialog = self.sender()
+        if dialog is None or self._upgrade_dialog is dialog:
+            self._upgrade_dialog = None
+            if dialog is not None:
+                try:
+                    dialog.deleteLater()  # free the whole widget tree, not just hide it
+                except Exception:  # noqa: BLE001
+                    pass
+        try:
+            self.reload()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_upgrade_reconcile(self) -> None:
+        mode_fn = getattr(self._controller, "inventory_mode", None)
+        try:
+            mode = str(mode_fn() if callable(mode_fn) else "alecaframe")
+        except Exception:  # noqa: BLE001
+            mode = "alecaframe"
+        if mode != "ledgerx":
+            self._update_upgrade_reconcile_button()
+            return
+        existing = self._upgrade_dialog
+        if existing is not None:
+            try:
+                if existing.isVisible():
+                    existing.raise_()
+                    existing.activateWindow()
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+        dialog = UpgradeReconcileDialog(self._controller, self)
+        # The dialog holds many spin boxes per rank: free it (not just hide it) as
+        # soon as it closes, and drop the page's reference in the finished handler.
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self._upgrade_dialog = dialog
+        dialog.finished.connect(self._on_upgrade_dialog_finished)
+        dialog.show()
+
+    # ------------------------------------------------------------------ equip reconcile (stage 10)
+    def _update_equip_reconcile_button(self) -> None:
+        btn = getattr(self, "_btn_equip_reconcile", None)
+        if btn is None:
+            return
+        mode_fn = getattr(self._controller, "inventory_mode", None)
+        try:
+            mode = str(mode_fn() if callable(mode_fn) else "alecaframe")
+        except Exception:  # noqa: BLE001
+            mode = "alecaframe"
+        ledgerx = mode == "ledgerx"
+        btn.setEnabled(ledgerx)
+        btn.setToolTip(
+            "Ручная сверка количества собранных экземпляров LedgerX: только агрегатные "
+            "equip-counts (без XP/инстансов/модов/кузницы); стеки, ранги и валюты не "
+            "проверяются"
+            if ledgerx
+            else "Доступно только в режиме встроенного учёта LedgerX "
+            "(Настройки → Инвентарь и учёт)"
+        )
+
+    def _on_equip_dialog_finished(self, _result: int = 0) -> None:
+        dialog = self.sender()
+        if dialog is None or self._equip_dialog is dialog:
+            self._equip_dialog = None
+            if dialog is not None:
+                try:
+                    dialog.deleteLater()  # free the whole widget tree, not just hide it
+                except Exception:  # noqa: BLE001
+                    pass
+        try:
+            self.reload()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_equip_reconcile(self) -> None:
+        mode_fn = getattr(self._controller, "inventory_mode", None)
+        try:
+            mode = str(mode_fn() if callable(mode_fn) else "alecaframe")
+        except Exception:  # noqa: BLE001
+            mode = "alecaframe"
+        if mode != "ledgerx":
+            self._update_equip_reconcile_button()
+            return
+        existing = self._equip_dialog
+        if existing is not None:
+            try:
+                if existing.isVisible():
+                    existing.raise_()
+                    existing.activateWindow()
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+        dialog = EquipReconcileDialog(self._controller, self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self._equip_dialog = dialog
+        dialog.finished.connect(self._on_equip_dialog_finished)
+        dialog.show()
+
+    # ------------------------------------------------------------------ profile reconcile (stage 11)
+    def _update_profile_reconcile_button(self) -> None:
+        btn = getattr(self, "_btn_profile_reconcile", None)
+        if btn is None:
+            return
+        mode_fn = getattr(self._controller, "inventory_mode", None)
+        try:
+            mode = str(mode_fn() if callable(mode_fn) else "alecaframe")
+        except Exception:  # noqa: BLE001
+            mode = "alecaframe"
+        ledgerx = mode == "ledgerx"
+        btn.setEnabled(ledgerx)
+        btn.setToolTip(
+            "Ручная сверка пяти полей LedgerX: platinum/credits/ducats/endo/player_level "
+            "на момент; mastery_xp, аватар, лоадаут, кузница и инвентарь не проверяются"
+            if ledgerx
+            else "Доступно только в режиме встроенного учёта LedgerX "
+            "(Настройки → Инвентарь и учёт)"
+        )
+
+    def _on_profile_dialog_finished(self, _result: int = 0) -> None:
+        dialog = self.sender()
+        if dialog is None or self._profile_dialog is dialog:
+            self._profile_dialog = None
+            if dialog is not None:
+                try:
+                    dialog.deleteLater()  # free the whole widget tree, not just hide it
+                except Exception:  # noqa: BLE001
+                    pass
+        try:
+            self.reload()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_profile_reconcile(self) -> None:
+        mode_fn = getattr(self._controller, "inventory_mode", None)
+        try:
+            mode = str(mode_fn() if callable(mode_fn) else "alecaframe")
+        except Exception:  # noqa: BLE001
+            mode = "alecaframe"
+        if mode != "ledgerx":
+            self._update_profile_reconcile_button()
+            return
+        existing = self._profile_dialog
+        if existing is not None:
+            try:
+                if existing.isVisible():
+                    existing.raise_()
+                    existing.activateWindow()
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+        dialog = ProfileReconcileDialog(self._controller, self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self._profile_dialog = dialog
+        dialog.finished.connect(self._on_profile_dialog_finished)
+        dialog.show()
+
+    # ------------------------------------------------------------------ foundry reconcile (stage 12)
+    def _update_foundry_reconcile_button(self) -> None:
+        btn = getattr(self, "_btn_foundry_reconcile", None)
+        if btn is None:
+            return
+        mode_fn = getattr(self._controller, "inventory_mode", None)
+        try:
+            mode = str(mode_fn() if callable(mode_fn) else "alecaframe")
+        except Exception:  # noqa: BLE001
+            mode = "alecaframe"
+        ledgerx = mode == "ledgerx"
+        btn.setEnabled(ledgerx)
+        btn.setToolTip(
+            "Ручная сверка кузницы LedgerX: только заказы по чертежам (число заказов и "
+            "время только для одного заказа; без job-id/ItemId); ингредиенты/результаты, "
+            "снаряжение, ранги и валюты не проверяются; снимок может заменить"
+            if ledgerx
+            else "Доступно только в режиме встроенного учёта LedgerX "
+            "(Настройки → Инвентарь и учёт)"
+        )
+
+    def _on_foundry_dialog_finished(self, _result: int = 0) -> None:
+        dialog = self.sender()
+        if dialog is None or self._foundry_dialog is dialog:
+            self._foundry_dialog = None
+            if dialog is not None:
+                try:
+                    dialog.deleteLater()  # free the whole widget tree, not just hide it
+                except Exception:  # noqa: BLE001
+                    pass
+        try:
+            self.reload()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_foundry_reconcile(self) -> None:
+        mode_fn = getattr(self._controller, "inventory_mode", None)
+        try:
+            mode = str(mode_fn() if callable(mode_fn) else "alecaframe")
+        except Exception:  # noqa: BLE001
+            mode = "alecaframe"
+        if mode != "ledgerx":
+            self._update_foundry_reconcile_button()
+            return
+        existing = self._foundry_dialog
+        if existing is not None:
+            try:
+                if existing.isVisible():
+                    existing.raise_()
+                    existing.activateWindow()
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+        dialog = FoundryReconcileDialog(self._controller, self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self._foundry_dialog = dialog
+        dialog.finished.connect(self._on_foundry_dialog_finished)
+        dialog.show()
 
     def set_tab(self, key: str) -> None:
         if key == self._tab:
@@ -1604,6 +1996,8 @@ class InventoryPage(QWidget):
         """
         if q is None or not getattr(q, "arcane", False):
             return None
+        if rank is None:
+            return None
         fn = getattr(q, "arcane_unit", None)
         if not callable(fn):
             return None
@@ -1625,6 +2019,8 @@ class InventoryPage(QWidget):
         Arcanes — ``quote.arcane_unit(rank)`` (None while there is no rank-aware
         quote); other tabs — the old ``int(q.platinum)`` → float.
         """
+        if self._rank_unknown(row):
+            return None  # unknown LedgerX rank (mods too): never show a price
         iid = row.get("id")
         if self._tab == "arcanes":
             q = self._cached_quote(iid)
@@ -1634,6 +2030,8 @@ class InventoryPage(QWidget):
 
     def _cell_unit(self, row: dict[str, Any]) -> Optional[float]:
         """0.8.3: unit price for the cart / sale — arcane rank price, else the old unit."""
+        if self._rank_unknown(row):
+            return None
         if self._tab == "arcanes":
             return self._cell_price(row)
         return self._unit_price(row.get("id"))
@@ -1646,6 +2044,8 @@ class InventoryPage(QWidget):
         their own slice exists; r = 1..max−1 is always an estimate.
         """
         if q is None or not getattr(q, "arcane", False):
+            return False
+        if rank is None:
             return False
         fn = getattr(q, "arcane_estimated", None)
         if callable(fn):
@@ -1671,6 +2071,8 @@ class InventoryPage(QWidget):
 
     def _cell_estimated(self, row: dict[str, Any]) -> bool:
         """0.8.3 r2: is the shown cell price an estimate (gets the «≈ » prefix)?"""
+        if self._rank_unknown(row):
+            return False
         if self._tab != "arcanes":
             return False
         return self._arcane_estimated(self._cached_quote(row.get("id")), row.get("rank"))
@@ -1752,7 +2154,11 @@ class InventoryPage(QWidget):
         if self._only_sellable:
             # «ТОЛЬКО ПРОДАВАЕМОЕ»: a stack already listed on WFM cannot be sold again
             rows = [
-                r for r in rows if int(r.get("count") or 0) > 0 and self._listed_order(r) is None
+                r
+                for r in rows
+                if int(r.get("count") or 0) > 0
+                and self._listed_order(r) is None
+                and not self._rank_unknown(r)
             ]
         rows = list(rows)
         unknown: list[dict[str, Any]] = []
@@ -1790,8 +2196,8 @@ class InventoryPage(QWidget):
         if sort == "name":
             rows.sort(key=lambda r: (r.get("ru_name") or ""))
         elif sort == "price":
-            rows.sort(key=lambda r: (-(self._price(r.get("id")) or -1), -(r.get("count") or 0)))
-            rows.sort(key=lambda r: 0 if self._price(r.get("id")) is not None else 1)
+            rows.sort(key=lambda r: (-(self._cell_price(r) or -1), -(r.get("count") or 0)))
+            rows.sort(key=lambda r: 0 if self._cell_price(r) is not None else 1)
         elif sort == "rank":
             # 0.3.14: highest arcane rank first, then more copies, then name.
             rows.sort(
@@ -1821,6 +2227,8 @@ class InventoryPage(QWidget):
                 return 0
 
         def _rk(r: dict[str, Any]) -> int:
+            if r.get("rank") is None:
+                return -1  # unknown rank sorts below every real rank
             try:
                 return int(r.get("rank") or 0)
             except (TypeError, ValueError):
@@ -1889,6 +2297,9 @@ class InventoryPage(QWidget):
             except Exception:  # noqa: BLE001
                 pass
         self._rows = self._sorted_rows()
+        self._unknown_rank_keys = {
+            self._row_key(r) for r in self._rows if self._rank_unknown(r)
+        }
         self._last_unpriced = (self._filter_stats or {}).get("unknown")
         limit = int(SIZE_LIMIT.get(self._size, MAX_ROWS))
         shown = self._rows[:limit]
@@ -2243,6 +2654,8 @@ class InventoryPage(QWidget):
         """0.8.3: explain the arcane price (market vs formula estimate); old text otherwise."""
         if self._tab != "arcanes":
             return self._PRICE_TIP_OLD
+        if rank is None:
+            return "Ранг неизвестен — цена и продажа недоступны"
         if q is None or not getattr(q, "arcane", False):
             return "Цена ещё не загружена"
         try:
@@ -2308,6 +2721,8 @@ class InventoryPage(QWidget):
         )
 
     def _price_tooltip(self, row: dict[str, Any]) -> str:
+        if self._rank_unknown(row):
+            return "Ранг неизвестен — цена и продажа недоступны"
         if self._tab != "arcanes":
             return self._PRICE_TIP_OLD
         rank = row.get("rank")
@@ -2376,10 +2791,15 @@ class InventoryPage(QWidget):
             )
         else:
             rank_note = self._rank_text(row)
-            w.setToolTip(
-                f"{row.get('ru_name') or ''} · клик — выбрать для продажи"
-                + (f" · {rank_note}" if rank_note else "")
-            )
+            if self._rank_unknown(row):
+                w.setToolTip(
+                    f"{row.get('ru_name') or ''} · ранг неизвестен — продажа недоступна"
+                )
+            else:
+                w.setToolTip(
+                    f"{row.get('ru_name') or ''} · клик — выбрать для продажи"
+                    + (f" · {rank_note}" if rank_note else "")
+                )
         self._item_widgets.setdefault(iid, []).append(w)
         w.setFixedHeight(42)
         # 0.8.3 r2 (MF1): compact columns at the 1000×660 minimum window so the short
@@ -2561,6 +2981,8 @@ class InventoryPage(QWidget):
     @staticmethod
     def _cell_short(row: dict[str, Any]) -> str:
         """0.8.3: short cell label for the rail / BatchSellDialog: «макс. · 5 ур.» / «4 ур.»."""
+        if InventoryPage._rank_unknown(row):
+            return "ранг неизвестен"
         if "is_maxed" not in row:
             return ""
         try:
@@ -2580,6 +3002,8 @@ class InventoryPage(QWidget):
         Legacy aggregate rows (no ``is_maxed``) keep the old «ур. 5 (+4)» wording —
         it stays as the fallback for aggregates/other callers.
         """
+        if InventoryPage._rank_unknown(row):
+            return "ранг неизвестен"
         ranks = row.get("ranks") or {}
         if not ranks:
             return ""
@@ -2627,7 +3051,15 @@ class InventoryPage(QWidget):
         badge.setFixedHeight(18)
         badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         _force_caps(badge)
+        if self._rank_unknown(row):
+            badge.setProperty("tone", "muted")
+            badge.setToolTip("Ранг неизвестен — цена и продажа недоступны")
+            return badge
         if cell:
+            if row.get("rank") is None:
+                badge.setProperty("tone", "muted")
+                badge.setToolTip("Ранг неизвестен — цена и продажа недоступны")
+                return badge
             badge.setProperty("tone", "gold" if row.get("is_maxed") else "muted")
             rank = top
             lines = [f"Уровень прокачки: {rank} из {mr}"]
@@ -2784,6 +3216,8 @@ class InventoryPage(QWidget):
         """
         by_id: dict[str, dict[str, Any]] = {}
         for r in rows:
+            if self._rank_unknown(r):
+                continue  # unknown rank (arcanes or mods): no price request at all
             iid, slug = r.get("id"), r.get("slug")
             if not iid or not slug:
                 continue
@@ -2807,9 +3241,10 @@ class InventoryPage(QWidget):
         if not self.isVisible():
             return
         changed = False
+        unknown_keys = getattr(self, "_unknown_rank_keys", set())
         for _key, item_id, rank, label in self._price_labels:
-            if not item_id:
-                continue
+            if not item_id or _key in unknown_keys:
+                continue  # unknown rank: never paint a cached price into the row
             p = self._peek_cell_price(item_id, rank)  # 0.8.3: per-rank price for arcane cells
             est = self._peek_cell_estimated(item_id, rank)  # MF2: «≈» for formula estimates
             want = self._price_text(p, est)

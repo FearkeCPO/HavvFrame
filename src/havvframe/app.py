@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
@@ -32,10 +32,29 @@ from .game.ee_log import EELogEvent, EELogWatcher
 from .game.debug_output import DebugOutputWatcher, event_timestamp
 from .game.state_machine import OPEN, READY, RewardStateMachine
 from .inventory.alecaframe import AlecaFrameWatcher, read_alecaframe
-from .inventory.ledger import InventoryLedger
+from .inventory.ledger import (
+    EQUIP_RECONCILE_MAX_QTY,
+    FOUNDRY_RECONCILE_MAX_COMPLETION_MS,
+    FOUNDRY_RECONCILE_MAX_COUNT,
+    UPGRADE_RECONCILE_MAX_QTY,
+    EquipReconcileConflict,
+    EquipReconcileError,
+    FoundryReconcileConflict,
+    FoundryReconcileError,
+    InventoryLedger,
+    retention_cutoff,
+    ProfileReconcileConflict,
+    ProfileReconcileError,
+    StackReconcileConflict,
+    StackReconcileError,
+    UpgradeReconcileConflict,
+    UpgradeReconcileError,
+)
+from .inventory.rankable import is_rankable_item, item_max_rank
 from .inventory.service import InventoryService
-from .market.account import MarketAccount
+from .market.account import MarketAccount, MarketAccountError, validate_orders_list
 from .market.client import MarketClient
+from .market.wf_order_store import WfOrderStore, sale_total
 from .overlay.hud import HudOverlay
 from .vision.reward_parser import RewardRecognizer
 from .vision.screen import ScreenLayout
@@ -138,6 +157,20 @@ class HavvFrameApp(QObject):
     tesseract_done = Signal(bool)
     #: Emitted on the Qt main thread when a background readiness check finishes.
     selfcheck_done = Signal(object)
+    #: Stage 7: emitted on the main thread when a background DB backup/integrity
+    #: check finishes: (action "backup"|"check", ok, message for the UI).
+    db_maintenance_done = Signal(str, bool, str)
+    #: Stage 7: emitted on the main thread when a fresh platinum report result
+    #: (or a report error) was applied; the UI reads ``cached_platinum_report()``
+    #: / ``platinum_report_error()`` — never the ledger on the UI thread.
+    report_changed = Signal()
+    #: Stage 13: manual LedgerX history cleanup finished (worker → main thread).
+    #: ``ok=True`` carries the prune result (counts + backup path); ``ok=False``
+    #: carries ``{"ok": False, "error": "..."}``.
+    ledger_retention_done = Signal(bool, object)
+    #: Stage 13: latest background retention preview result (token, payload) for
+    #: the dialog; older/closed-dialog previews are dropped (latest-wins).
+    ledger_retention_preview_done = Signal(int, object)
 
     # Internal signals used to hop from worker threads to the Qt main thread.
     _ee_event = Signal(object)
@@ -150,6 +183,10 @@ class HavvFrameApp(QObject):
     _quote_ready = Signal(int, int, object)
     _quote_failed = Signal(int, int, str)
     _selfcheck_done = Signal(int, object)
+    _report_done = Signal(int, object)
+    _db_maintenance_done = Signal(str, bool, str)
+    _retention_done = Signal(bool, object)
+    _retention_preview_done = Signal(int, object)
     #: 0.4.0: worker -> main thread for account calls (kind, payload).
     _account_result = Signal(str, object)
 
@@ -163,8 +200,12 @@ class HavvFrameApp(QObject):
         super().__init__(parent)
         self.config = config if config is not None else load_config()
         self._shutdown = False
+        self._started = False
 
         self.db = Database()
+        # Stage 6: persistent WFM last-seen orders + pending sale observations
+        # (separate tables: InventoryLedger.clear() must never wipe them).
+        self._wf_store = WfOrderStore(self.db)
         self.catalog = Catalog(self.db)
         self.matcher = RewardMatcher(self.catalog)
         self.inventory = InventoryService(self.db, self.catalog)
@@ -196,17 +237,22 @@ class HavvFrameApp(QObject):
         try:
             # 0.6.0: первый запуск после обновления — заложить базу LedgerX из уже
             # сохранённого снимка инвентаря (из БД), чтобы LedgerX сразу был не пуст.
-            if not self.ledger.stats().get("has_state") and not self.snapshot.is_empty():
+            # В режиме ledgerx архив AlecaFrame не является источником правды: пустая
+            # книга остаётся пустой (не подменяем её молча строками архива).
+            if (
+                self.inventory_mode() != "ledgerx"
+                and not self.ledger.stats().get("has_state")
+                and not self.snapshot.is_empty()
+            ):
                 self.ledger.apply_snapshot(self.snapshot, source="seed")
                 log.info("LedgerX seeded from stored inventory snapshot")
         except Exception:  # noqa: BLE001
             log.debug("ledger seed failed", exc_info=True)
         try:
             if self.inventory_mode() == "ledgerx":
-                view = self.ledger.to_snapshot()
-                if not view.is_empty():
-                    self.inventory.replace_snapshot(view)
-                    self.snapshot = view
+                # LedgerX is a live read model (ledger_state), not a copy in inventory_*.
+                self.inventory.set_live_view(self._ledger_view_snapshot)
+                self.snapshot = self.inventory.load_snapshot(refresh=True)
         except Exception:  # noqa: BLE001
             log.debug("ledger view at startup failed", exc_info=True)
         self.market = MarketClient(
@@ -234,6 +280,26 @@ class HavvFrameApp(QObject):
         # 0.6.10: наши PATCH количества («Изменить» / частичная продажа) — id → ожидаемое qty;
         # такое изменение количества продажей не считается.
         self._wf_update_expected: dict[str, int] = {}
+        # New-sell reservations not (yet) visible in _my_orders: POSTs in flight
+        # (item_id -> copies) and successfully created orders waiting for the next
+        # own-orders refresh.  A failed/timed-out POST may still have created an
+        # order (server side), so it is held in _wf_sell_uncertain until an
+        # /orders/my request started AFTER that failure answers.  Each entry carries
+        # the own-orders request generation it was settled under ("gen"); older
+        # in-flight responses (seq <= gen) never release newer reservations.
+        # _sellable_quantity subtracts all three so the same copies can never be
+        # listed twice without a fresh /orders/my call.
+        # Keys: item_id for stack items (legacy), (item_id, rank|None) for
+        # rankable upgrade items (mods/arcanes) — see _sell_reserve_key.
+        self._wf_sell_inflight: dict[Any, int] = {}
+        self._wf_sell_unreflected: list[dict[str, Any]] = []
+        self._wf_sell_uncertain: list[dict[str, Any]] = []
+        self._wf_sell_seq = 0
+        # Highest /orders/my request generation already applied to _my_orders.
+        # A slower, older response (seq <= applied) is ignored entirely.
+        self._wf_orders_applied_seq = 0
+        # Pending observation ids already announced in this session (no poll spam).
+        self._wf_pending_notified: set[int] = set()
         self._last_orders_poll = 0.0
         self._last_report_notice_check = 0.0
         try:
@@ -312,6 +378,23 @@ class HavvFrameApp(QObject):
         self._demo_active = False
         self._demo_timer: Optional[QTimer] = None
         self._selfcheck_token = 0
+        # Stage 7: latest-wins background platinum report (never computed on the
+        # UI thread) + background DB backup/integrity actions.
+        self._report_token = 0
+        self._report_last_good: Optional[dict[str, Any]] = None
+        self._report_error = ""
+        self._db_ops_busy = False
+        self._retention_preview_token = 0
+        #: Stage 8: the one currently open manual stack-reconcile session (single-use).
+        self._stack_reconcile_session: Optional[str] = None
+        #: Stage 9: the one currently open manual upgrade/ranks-reconcile session.
+        self._upgrade_reconcile_session: Optional[str] = None
+        #: Stage 10: the one currently open manual equipment-reconcile session.
+        self._equip_reconcile_session: Optional[str] = None
+        #: Stage 11: the one currently open manual profile/currency-reconcile session.
+        self._profile_reconcile_session: Optional[str] = None
+        #: Stage 12: the one currently open manual foundry/pending-reconcile session.
+        self._foundry_reconcile_session: Optional[str] = None
 
         self._ee_watcher: Optional[EELogWatcher] = None
         self._dbwin: Optional[DebugOutputWatcher] = None
@@ -347,10 +430,15 @@ class HavvFrameApp(QObject):
         self._quote_failed.connect(self._handle_quote_failed)
         self._selfcheck_done.connect(self._handle_selfcheck_done)
         self._account_result.connect(self._handle_account_result)
+        self._report_done.connect(self._handle_report_done)
+        self._db_maintenance_done.connect(self._handle_db_maintenance_done)
+        self._retention_done.connect(self._handle_ledger_retention_done)
+        self._retention_preview_done.connect(self._handle_ledger_retention_preview_done)
 
     # ------------------------------------------------------------------ lifecycle
     def start(self) -> None:
         """Start watchers and timers (call after the QApplication exists)."""
+        self._started = True
         self._tick_timer.start()
         self._apply_tesseract_env()
         if self.config.overlay_enabled:
@@ -365,20 +453,16 @@ class HavvFrameApp(QObject):
         if self._shutdown:
             return
         self._shutdown = True
+        self._started = False
         self._selfcheck_token += 1
+        self._report_token += 1  # invalidate in-flight report workers
         self._tick_timer.stop()
         self._open_watchdog.stop()
         if self._demo_timer is not None:
             self._demo_timer.stop()
             self._demo_timer = None
         self.stop_ee_watcher()
-        watcher = self._aleca_watcher
-        self._aleca_watcher = None
-        if watcher is not None:
-            try:
-                watcher.stop()
-            except Exception:  # noqa: BLE001
-                pass
+        self._stop_aleca_watcher()
         try:
             self.market.close()
         except Exception:  # noqa: BLE001
@@ -533,6 +617,10 @@ class HavvFrameApp(QObject):
                 pass
 
     def _start_aleca_watcher(self) -> None:
+        # LedgerX is the source of truth in ``ledgerx`` mode: the AlecaFrame watcher
+        # must neither run nor deliver payloads (they are ignored in _apply_inventory).
+        if self.inventory_mode() == "ledgerx":
+            return
         if self._aleca_watcher is not None:
             return
         self._aleca_watcher = AlecaFrameWatcher(
@@ -543,6 +631,17 @@ class HavvFrameApp(QObject):
         )
         self._aleca_watcher.start()
         log.info("AlecaFrame watcher started (%s)", self._aleca_file)
+
+    def _stop_aleca_watcher(self) -> None:
+        """Stop the AlecaFrame watcher (idempotent; no watcher → no-op)."""
+        watcher = self._aleca_watcher
+        self._aleca_watcher = None
+        if watcher is None:
+            return
+        try:
+            watcher.stop()
+        except Exception:  # noqa: BLE001
+            pass
 
     # ------------------------------------------------------------------ thread hops
     def _on_ee_event_thread(self, ev: EELogEvent) -> None:
@@ -1014,17 +1113,27 @@ class HavvFrameApp(QObject):
         value = str(getattr(self.config, "inventory_mode", "alecaframe") or "alecaframe").lower()
         return value if value in ("alecaframe", "ledgerx") else "alecaframe"
 
+    def _ledger_view_snapshot(self) -> InventorySnapshot:
+        """Live LedgerX read model → snapshot (never falls back to the Aleca archive)."""
+        try:
+            return self.ledger.to_snapshot()
+        except Exception:  # noqa: BLE001
+            log.debug("ledger view snapshot failed", exc_info=True)
+            return InventorySnapshot(source="ledgerx")
+
     def _apply_inventory_view(self) -> None:
         """0.6.0: показать инвентарь из выбранного источника (LedgerX / AlecaFrame)."""
         if self.inventory_mode() == "ledgerx":
+            # Read-model over ledger_state: InventoryService (marks, summary, sell
+            # limits) and the UI rows both look at the same live book.  inventory_*
+            # stays the untouched AlecaFrame/import archive.
+            self.inventory.set_live_view(self._ledger_view_snapshot)
             try:
-                view = self.ledger.to_snapshot()
+                self.snapshot = self.inventory.load_snapshot(refresh=True)
             except Exception:  # noqa: BLE001
-                view = None
-            if view is not None:
-                self.inventory.replace_snapshot(view)
-                self.snapshot = view
+                self.snapshot = InventorySnapshot(source="ledgerx")
         else:
+            self.inventory.set_live_view(None)
             try:
                 self.snapshot = self.inventory.load_snapshot(refresh=True)
             except Exception:  # noqa: BLE001
@@ -1045,6 +1154,19 @@ class HavvFrameApp(QObject):
             return
         self.config.inventory_mode = value
         self._persist_config()
+        # A mode switch invalidates any open reconcile token (stack and upgrades).
+        self._stack_reconcile_session = None
+        self._upgrade_reconcile_session = None
+        self._equip_reconcile_session = None
+        self._profile_reconcile_session = None
+        self._foundry_reconcile_session = None
+        # LedgerX does not read AlecaFrame: stop the watcher while ledgerx is active
+        # and start it again on return (only when the app is running and the source
+        # allows AlecaFrame).  A repeated same-mode call is a no-op above.
+        if value == "ledgerx":
+            self._stop_aleca_watcher()
+        elif self._started and self.config.inventory_source in ("auto", "alecaframe"):
+            self._start_aleca_watcher()
         self._apply_inventory_view()
         self.notice.emit(
             "Источник инвентаря: "
@@ -1108,6 +1230,30 @@ class HavvFrameApp(QObject):
             st["recent"] = self.ledger.events(limit=5)
         except Exception:  # noqa: BLE001
             st["recent"] = []
+        try:
+            st["stack_reconcile"] = self.ledger.stack_reconcile_status()
+        except Exception:  # noqa: BLE001
+            st["stack_reconcile"] = None
+        try:
+            st["upgrade_reconcile"] = self.ledger.upgrade_reconcile_status()
+        except Exception:  # noqa: BLE001
+            st["upgrade_reconcile"] = None
+        try:
+            st["equip_reconcile"] = self.ledger.equip_reconcile_status()
+        except Exception:  # noqa: BLE001
+            st["equip_reconcile"] = None
+        try:
+            st["profile_reconcile"] = self.ledger.profile_reconcile_status()
+        except Exception:  # noqa: BLE001
+            st["profile_reconcile"] = None
+        try:
+            st["foundry_reconcile"] = self.ledger.foundry_reconcile_status()
+        except Exception:  # noqa: BLE001
+            st["foundry_reconcile"] = None
+        try:
+            st["last_retention"] = self.ledger.last_retention_status()
+        except Exception:  # noqa: BLE001
+            st["last_retention"] = None
         return st
 
     def platinum_report(self) -> dict[str, Any]:
@@ -1116,6 +1262,321 @@ class HavvFrameApp(QObject):
             return self.ledger.platinum_report()
         except Exception:  # noqa: BLE001
             return {}
+
+    # ------------------------------------------------------------------ Stage 7: background report
+    def request_platinum_report(self) -> int:
+        """Start a background platinum report; returns the request token (latest-wins).
+
+        The full Python scan over ``ledger_plat``/``ledger_balance`` runs in a
+        worker thread; the result is applied on the main thread only when its
+        token is still the newest (a slower older request never overwrites a
+        newer one).  A failure keeps the last good report and stores the error.
+        """
+        self._report_token += 1
+        token = self._report_token
+
+        def work() -> None:
+            try:
+                rep = self.ledger.platinum_report()
+                payload: dict[str, Any] = {"ok": True, "report": rep}
+            except Exception as exc:  # noqa: BLE001
+                log.warning("platinum report failed: %s", type(exc).__name__)
+                payload = {"ok": False, "error": str(exc) or type(exc).__name__}
+            if not self._shutdown:
+                self._report_done.emit(token, payload)
+
+        threading.Thread(target=work, name="havvframe-platinum-report", daemon=True).start()
+        return token
+
+    def _handle_report_done(self, token: int, payload: object) -> None:
+        # Main thread.  Stale results (an older request finished later) are dropped.
+        if self._shutdown or token != self._report_token:
+            return
+        data = payload if isinstance(payload, dict) else {}
+        if data.get("ok") and isinstance(data.get("report"), dict):
+            self._report_last_good = data["report"]
+            self._report_error = ""
+        else:
+            # Never replace the last good report with an empty success.
+            self._report_error = str(data.get("error") or "неизвестная ошибка")
+        self.report_changed.emit()
+
+    def cached_platinum_report(self) -> dict[str, Any]:
+        """Last successfully computed report (JSON dict; ``{}`` before the first one)."""
+        rep = self._report_last_good
+        return dict(rep) if isinstance(rep, dict) else {}
+
+    def platinum_report_error(self) -> str:
+        """Error of the latest report request (``""`` when the last one succeeded)."""
+        return str(self._report_error or "")
+
+    # ------------------------------------------------------------------ Stage 7: ledger maintenance
+    def acknowledge_wallet_conflict(self) -> bool:
+        """Clear the platinum wallet conflict (accept the current balance as anchor).
+
+        The anchor/pending/history stay as they are; the next status/report
+        refresh sees the conflict as resolved.  Refused when the wallet has no
+        valid anchor (e.g. ``invalid_wallet``) or there is no conflict.
+        """
+        try:
+            ok = bool(self.ledger.acknowledge_wallet_conflict())
+        except Exception as exc:  # noqa: BLE001
+            log.warning("wallet conflict acknowledge failed: %s", type(exc).__name__)
+            self.error.emit(f"Не удалось подтвердить баланс платины: {type(exc).__name__}")
+            return False
+        if not ok:
+            return False
+        try:
+            self._apply_inventory_view()  # emits inventory_changed + status_changed
+        except Exception:  # noqa: BLE001
+            self.status_changed.emit()
+        self.notice.emit("Баланс платины подтверждён — конфликт снят")
+        return True
+
+    def clear_ledger(self) -> bool:
+        """Full LedgerX reset (all ledger_* tables incl. wallet/journal/balance).
+
+        ``inventory_*``, ``wf_*``, config/catalog and ``PRAGMA user_version`` are
+        untouched.  In AlecaFrame mode the book may be reseeded from the stored
+        archive on the next start (expected); in ledgerx it stays empty until a
+        new full snapshot arrives.
+        """
+        if self._shutdown:
+            return False
+        try:
+            self.ledger.clear()
+        except Exception as exc:  # noqa: BLE001
+            log.error("ledger clear failed: %s", type(exc).__name__)
+            self.error.emit(f"Не удалось сбросить учёт LedgerX: {type(exc).__name__}")
+            return False
+        # The old book is gone: every open reconcile session (stack and upgrade)
+        # must be invalidated even if its token was taken on an empty book.
+        self._stack_reconcile_session = None
+        self._upgrade_reconcile_session = None
+        self._equip_reconcile_session = None
+        self._profile_reconcile_session = None
+        self._foundry_reconcile_session = None
+        # Cached report/error belong to the old book: they must not be shown again.
+        self._report_token += 1
+        self._report_last_good = None
+        self._report_error = ""
+        try:
+            self._apply_inventory_view()
+        except Exception:  # noqa: BLE001
+            self.status_changed.emit()
+        self.report_changed.emit()
+        self.notice.emit("Учёт LedgerX сброшен полностью")
+        return True
+
+    # ------------------------------------------------------------------ Stage 7: DB backup / integrity
+    def start_database_backup(self, dest: Optional[str | Path] = None) -> bool:
+        """Save an online SQLite backup in a worker thread (see ``Database.backup``).
+
+        ``dest=None`` uses ``app_data_dir()/backups/havvframe-backup-<timestamp>.sqlite``.
+        Completion is announced on the main thread via ``db_maintenance_done``.
+        """
+        if self._shutdown or self._db_ops_busy:
+            return False
+        try:
+            if dest is None:
+                default_dir = paths.app_data_dir() / "backups"
+                default_dir.mkdir(parents=True, exist_ok=True)
+                dest = default_dir / f"havvframe-backup-{time.strftime('%Y%m%d-%H%M%S')}.sqlite"
+            target = Path(dest)
+        except Exception as exc:  # noqa: BLE001
+            self.db_maintenance_done.emit(
+                "backup", False, f"Не удалось сохранить резервную копию: {exc}"
+            )
+            return False
+        self._db_ops_busy = True
+
+        def work() -> None:
+            try:
+                saved = self.db.backup(target)
+                payload = ("backup", True, f"Резервная копия сохранена: {saved}")
+            except Exception as exc:  # noqa: BLE001
+                payload = ("backup", False, f"Не удалось сохранить резервную копию: {exc}")
+            if not self._shutdown:
+                self._db_maintenance_done.emit(*payload)
+
+        threading.Thread(target=work, name="havvframe-db-backup", daemon=True).start()
+        return True
+
+    def start_database_check(self) -> bool:
+        """Run a full integrity check on a temp online copy in a worker thread."""
+        if self._shutdown or self._db_ops_busy:
+            return False
+        self._db_ops_busy = True
+
+        def work() -> None:
+            try:
+                result = self.db.check_integrity()
+            except Exception as exc:  # noqa: BLE001
+                payload = ("check", False, f"Не удалось проверить базу: {exc}")
+            else:
+                messages = [str(m) for m in (result.get("messages") or [])]
+                if result.get("ok"):
+                    payload = ("check", True, "Проверка целостности: OK")
+                else:
+                    payload = (
+                        "check",
+                        False,
+                        "Проверка целостности: " + "; ".join(messages)[:500],
+                    )
+            if not self._shutdown:
+                self._db_maintenance_done.emit(*payload)
+
+        threading.Thread(target=work, name="havvframe-db-integrity", daemon=True).start()
+        return True
+
+    def _handle_db_maintenance_done(self, action: str, ok: bool, message: str) -> None:
+        if self._shutdown:
+            return
+        self._db_ops_busy = False
+        self.db_maintenance_done.emit(str(action), bool(ok), str(message))
+
+    # ------------------------------------------------------------------ Stage 13: manual history retention
+    def ledger_history_retention_preview(self, days: int) -> dict[str, Any]:
+        """Dry-run retention counts for the dialog (no backup, no writes)."""
+        try:
+            before_ts = retention_cutoff(days, now=time.time())
+            stats = dict(self.ledger.history_retention_stats(before_ts))
+        except Exception as exc:  # noqa: BLE001
+            out: dict[str, Any] = {"ok": False, "error": str(exc) or type(exc).__name__}
+            if isinstance(days, int) and not isinstance(days, bool):
+                out["days"] = int(days)
+            return out
+        stats["ok"] = True
+        stats["days"] = int(days)
+        return stats
+
+    def request_ledger_history_retention_preview(self, days: int) -> int:
+        """Start a background dry-run retention preview (latest-wins token).
+
+        The read-only scan runs in a worker thread on a private read-only SQLite
+        connection (no write lock, no shared Database lock held during the scan).
+        Each call gets a new token; only the newest result is forwarded on the
+        main thread via ``ledger_retention_preview_done(token, payload)``.
+        Closing the dialog calls :meth:`cancel_ledger_history_retention_preview`.
+        """
+        self._retention_preview_token += 1
+        token = self._retention_preview_token
+
+        def work() -> None:
+            try:
+                payload = self.ledger_history_retention_preview(days)
+            except Exception as exc:  # noqa: BLE001
+                payload = {"ok": False, "error": str(exc) or type(exc).__name__}
+            if not self._shutdown:
+                self._retention_preview_done.emit(token, payload)
+
+        threading.Thread(
+            target=work, name="havvframe-ledger-retention-preview", daemon=True
+        ).start()
+        return token
+
+    def cancel_ledger_history_retention_preview(self) -> None:
+        """Drop every in-flight preview result (dialog closed or reopened)."""
+        self._retention_preview_token += 1
+
+    def _handle_ledger_retention_preview_done(self, token: int, payload: object) -> None:
+        # Main thread.  Stale results (an older request finished later) are dropped.
+        if self._shutdown or token != self._retention_preview_token:
+            return
+        data = payload if isinstance(payload, dict) else {}
+        self.ledger_retention_preview_done.emit(int(token), data)
+
+    def prune_ledger_history(self, days: int) -> dict[str, Any]:
+        """Synchronous orchestration: backup FIRST, then prune (run in a worker).
+
+        Validates ``days`` (plain int >= 1), computes the absolute cutoff from
+        the current wall clock and creates the automatic backup in
+        ``app_data_dir()/backups/havvframe-pre-retention-<timestamp>.sqlite``.
+        A backup failure raises before any DELETE code runs.  Returns the prune
+        result (counts, cutoff, backup path, new epoch) with ``days`` added.
+        """
+        before_ts = retention_cutoff(days, now=time.time())
+        backup_dir = paths.app_data_dir() / "backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        micros = int((time.time() % 1.0) * 1_000_000)
+        backup_path = backup_dir / (
+            f"havvframe-pre-retention-{stamp}-{micros:06d}.sqlite"
+        )
+        result = self.ledger.prune_history(before_ts, backup=backup_path)
+        result["days"] = int(days)
+        return result
+
+    def start_ledger_history_prune(self, days: int) -> bool:
+        """Run :meth:`prune_ledger_history` in a worker thread.
+
+        Returns ``False`` while another DB maintenance/retention worker is busy
+        or the app is shutting down (a repeated click never starts a second
+        run).  An invalid ``days`` raises :class:`LedgerRetentionError`
+        immediately, before any thread/backup.  Completion is announced on the
+        main thread via ``ledger_retention_done``; the result is always routed
+        through the internal queued signal (no widget access in the worker).
+        """
+        retention_cutoff(days, now=time.time())
+        if self._shutdown or self._db_ops_busy:
+            return False
+        self._db_ops_busy = True
+
+        def work() -> None:
+            try:
+                result = self.prune_ledger_history(days)
+                payload: dict[str, Any] = dict(result)
+                payload["ok"] = True
+                ok = True
+            except Exception as exc:  # noqa: BLE001
+                log.warning("ledger history retention failed: %s", type(exc).__name__)
+                payload = {"ok": False, "error": str(exc) or type(exc).__name__}
+                ok = False
+            if not self._shutdown:
+                self._retention_done.emit(ok, payload)
+
+        threading.Thread(
+            target=work, name="havvframe-ledger-retention", daemon=True
+        ).start()
+        return True
+
+    def _handle_ledger_retention_done(self, ok: bool, payload: object) -> None:
+        # Main thread (queued from the worker).
+        if self._shutdown:
+            return
+        self._db_ops_busy = False
+        data = payload if isinstance(payload, dict) else {}
+        if not ok:
+            error = str(data.get("error") or "неизвестная ошибка")
+            self.error.emit(f"Не удалось очистить старую историю LedgerX: {error}")
+            self.ledger_retention_done.emit(False, {"ok": False, "error": error})
+            return
+        # Any open reconcile token belongs to the previous epoch (when rows were
+        # deleted); drop the sessions so no dialog can try to use it after prune.
+        self._stack_reconcile_session = None
+        self._upgrade_reconcile_session = None
+        self._equip_reconcile_session = None
+        self._profile_reconcile_session = None
+        self._foundry_reconcile_session = None
+        # A report cached/in-flight before prune may contain deleted history.
+        self._report_token += 1
+        self._retention_preview_token += 1
+        try:
+            self._apply_inventory_view()
+        except Exception:  # noqa: BLE001
+            self.status_changed.emit()
+        try:
+            self.request_platinum_report()
+        except Exception:  # noqa: BLE001
+            pass
+        backup = str(data.get("backup") or "")
+        if data.get("changed"):
+            self.notice.emit(
+                "Старая история LedgerX очищена; резервная копия: " + (backup or "—")
+            )
+        else:
+            self.notice.emit("Старая история LedgerX: удалять было нечего")
+        self.ledger_retention_done.emit(True, data)
 
     # ------------------------------------------------------------------ 0.6.7: цели / ручные операции / уведомления
     def mark_welcome_seen(self) -> None:
@@ -1143,6 +1604,13 @@ class HavvFrameApp(QObject):
         except Exception:  # noqa: BLE001
             return False
         self.notice.emit(("Расход" if d < 0 else "Доход") + f" записан: {abs(d)} пл.")
+        if self.inventory_mode() == "ledgerx":
+            # 0.9.x: the ledger read-model carries the live wallet platinum — refresh
+            # it so the open inventory/profile view sees the new balance too.
+            try:
+                self._apply_inventory_view()
+            except Exception:  # noqa: BLE001
+                pass
         try:
             self._check_platinum_goals()
         except Exception:  # noqa: BLE001
@@ -1202,7 +1670,8 @@ class HavvFrameApp(QObject):
         if not any(goals.values()):
             return
         try:
-            rep = self.ledger.platinum_report()
+            # Stage 7: cheap SQL aggregate — the full report scan stays off the UI thread.
+            earned_by = self.ledger.earned_in_periods()
         except Exception:  # noqa: BLE001
             return
         ids = self._platinum_period_ids()
@@ -1217,7 +1686,7 @@ class HavvFrameApp(QObject):
             if goal <= 0:
                 continue
             try:
-                earned = int((rep.get(keys[k]) or {}).get("earned") or 0)
+                earned = int(earned_by.get(keys[k]) or 0)
             except Exception:  # noqa: BLE001
                 earned = 0
             if earned >= goal and seen.get(k) != ids[k]:
@@ -1254,22 +1723,17 @@ class HavvFrameApp(QObject):
             except Exception:  # noqa: BLE001
                 pass
             return
-        try:
-            rep = self.ledger.platinum_report()
-        except Exception:  # noqa: BLE001
-            return
         y_earned = 0
         y_count = 0
         try:
             yday = today - _dt.timedelta(days=1)
             ys = time.mktime((yday.year, yday.month, yday.day, 0, 0, 0, 0, 0, -1))
             ye = ys + 86400
-            for t in self.ledger.plat_tx(limit=1000):
-                ts = float(t.get("ts") or 0)
-                if ys <= ts < ye:
-                    y_count += 1
-                    if int(t.get("delta") or 0) > 0:
-                        y_earned += int(t["delta"])
+            # Stage 7: SQL aggregate over ledger_plat instead of a full report scan
+            # (and no 1000-row limit that could hide yesterday's operations).
+            summary = self.ledger.plat_range_summary(ys, ye)
+            y_earned = int(summary.get("earned") or 0)
+            y_count = int(summary.get("count") or 0)
         except Exception:  # noqa: BLE001
             pass
         try:
@@ -1352,18 +1816,32 @@ class HavvFrameApp(QObject):
             known = ref in state.get("stack", {}) or ref in state.get("upgrade", {})
         except Exception:  # noqa: BLE001
             known = False
-        if not known:
-            try:
-                item = self.catalog.find_item_by_game_ref(ref)
-                if item and item.get("game_ref"):
-                    norm = normalize_game_ref(item.get("game_ref"))
-                    if norm:
-                        ref = norm
-            except Exception:  # noqa: BLE001
-                pass
+        item: Any = None
+        try:
+            item = self.catalog.find_item_by_game_ref(ref)
+            if not known and item and item.get("game_ref"):
+                norm = normalize_game_ref(item.get("game_ref"))
+                if norm:
+                    ref = norm
+        except Exception:  # noqa: BLE001
+            item = None
+        # The reward must land in the same LedgerX section as the normalized
+        # inventory: Upgrades/RawUpgrades refs (mods/arcanes/lenses under
+        # /Lotus/Upgrades/) -> "upgrade"; resources/blueprints/parts -> "stack".
+        # Otherwise the next snapshot reports a false stack deficit plus an
+        # upgrade drop for the same reward.
+        try:
+            from .inventory.normalizer import is_upgrade_ref
+
+            section = "upgrade" if is_upgrade_ref(ref, item) else "stack"
+        except Exception:  # noqa: BLE001
+            section = "stack"
         try:
             changed = self.ledger.add_event(
-                "stack", ref, 1, reason="reward", source="ee_log", detail=str(path)[:200]
+                section, ref, 1, reason="reward", source="ee_log", detail=str(path)[:200],
+                # Relic rewards that are mods are unranked copies.  Passing the exact
+                # rank keeps a known LedgerX breakdown instead of invalidating it.
+                rank=0 if section == "upgrade" else None,
             )
         except Exception:  # noqa: BLE001
             log.warning("ledger reward event failed")
@@ -1471,21 +1949,36 @@ class HavvFrameApp(QObject):
         if len(q) < 2:
             return []
         try:
-            rows = self.db.query(
-                "SELECT game_ref, ru_name, en_name FROM items "
-                "WHERE game_ref IS NOT NULL AND game_ref != '' AND ("
-                "lower(coalesce(ru_name,'')) LIKE ? OR lower(coalesce(en_name,'')) LIKE ?) "
-                "ORDER BY ru_name LIMIT ?",
-                (f"%{q}%", f"%{q}%", int(limit)),
+            # SQLite's lower()/LIKE are ASCII-only: Russian names would not match a
+            # lowercase query, so filter case-insensitively in Python instead.
+            all_rows = self.db.query(
+                "SELECT game_ref, ru_name, en_name, category FROM items "
+                "WHERE game_ref IS NOT NULL AND game_ref != ''"
             )
         except Exception:  # noqa: BLE001
             return []
+        matched = [
+            r
+            for r in all_rows
+            if q in str(r.get("ru_name") or "").casefold()
+            or q in str(r.get("en_name") or "").casefold()
+        ]
+        matched.sort(
+            key=lambda r: (
+                str(r.get("ru_name") or r.get("en_name") or "").casefold(),
+                str(r.get("game_ref") or ""),
+            )
+        )
+        try:
+            limit_n = max(1, int(limit))
+        except (TypeError, ValueError):
+            limit_n = 10
         try:
             state = self.ledger.state().get("stack", {})
         except Exception:  # noqa: BLE001
             state = {}
         out: list[dict[str, Any]] = []
-        for r in rows:
+        for r in matched[:limit_n]:
             ref = str(r.get("game_ref") or "")
             if not ref:
                 continue
@@ -1493,7 +1986,66 @@ class HavvFrameApp(QObject):
                 {
                     "ref": ref,
                     "name": str(r.get("ru_name") or r.get("en_name") or ref),
+                    "en_name": str(r.get("en_name") or ""),
+                    "category": str(r.get("category") or ""),
                     "qty": int(state.get(ref, 0) or 0),
+                }
+            )
+        return out
+
+    def ledger_search_rankable_items(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
+        """Catalog RU/EN search limited to rankable items with a known max_rank.
+
+        Used to add a missing mod/arcane to the manual upgrade-ranks reconcile.
+        Lenses/helmets/skins (``category=other``), prime parts (even with a
+        meaningless stored max_rank), rivens and every item with NULL/zero
+        ``max_rank`` are excluded — never guess a rank cap.  Returns ``ref``,
+        ``name``, ``en_name``, ``category``, ``max_rank`` (and the current total).
+        """
+        q = str(query or "").strip().casefold()
+        if len(q) < 2:
+            return []
+        try:
+            all_rows = self.db.query(
+                "SELECT game_ref, ru_name, en_name, category, max_rank, tags_json FROM items "
+                "WHERE game_ref IS NOT NULL AND game_ref != ''"
+            )
+        except Exception:  # noqa: BLE001
+            return []
+        matched = [
+            r
+            for r in all_rows
+            if q in str(r.get("ru_name") or "").casefold()
+            or q in str(r.get("en_name") or "").casefold()
+        ]
+        matched = [r for r in matched if item_max_rank(r) is not None]
+        matched.sort(
+            key=lambda r: (
+                str(r.get("ru_name") or r.get("en_name") or "").casefold(),
+                str(r.get("game_ref") or ""),
+            )
+        )
+        try:
+            limit_n = max(1, int(limit))
+        except (TypeError, ValueError):
+            limit_n = 10
+        try:
+            upgrades = self.ledger.state().get("upgrade", {})
+        except Exception:  # noqa: BLE001
+            upgrades = {}
+        out: list[dict[str, Any]] = []
+        for r in matched[:limit_n]:
+            ref = str(r.get("game_ref") or "")
+            if not ref:
+                continue
+            out.append(
+                {
+                    "ref": ref,
+                    "name": str(r.get("ru_name") or r.get("en_name") or ref),
+                    "en_name": str(r.get("en_name") or ""),
+                    "category": str(r.get("category") or ""),
+                    "max_rank": int(item_max_rank(r) or 0),
+                    "qty": int(upgrades.get(ref, 0) or 0),
                 }
             )
         return out
@@ -1516,62 +2068,1208 @@ class HavvFrameApp(QObject):
             self.notice.emit("Ручная правка: количество обновлено")
         return ok
 
-    # ------------------------------------------------------------------ 0.6.4: продажи WFM
-    def _ledger_wf_orders_changed(self, new_orders: list[dict[str, Any]]) -> None:
-        """0.6.4: сравнить новые ордера с прошлыми: исчез/уменьшился sell-ордер = продажа."""
-        if not bool(getattr(self.config, "ledger_enabled", True)):
-            return
-        if self._orders_fetched_at is None or not self._my_orders:
-            return  # первый список — не с чем сравнивать
-        old = {
-            str(o.get("id")): o
-            for o in self._my_orders
-            if isinstance(o, dict) and o.get("id")
+    # ------------------------------------------------------------------ Stage 8: manual stack reconcile
+    @staticmethod
+    def _stack_row_display_name(ref: str, ru: Any, en: Any) -> str:
+        name = str(ru or en or "").strip()
+        if name:
+            return name
+        base = str(ref or "").rsplit("/", 1)[-1].strip()
+        return base or "Неизвестный предмет"
+
+    def _stack_rows_meta(self, rows: Mapping[str, int]) -> list[dict[str, Any]]:
+        """Enrich the stack map with catalog names/categories (unknown refs never fail)."""
+        refs = list(rows)
+        catalog: dict[str, dict[str, Any]] = {}
+        try:
+            for start in range(0, len(refs), 400):
+                chunk = refs[start:start + 400]
+                if not chunk:
+                    continue
+                marks = ",".join("?" * len(chunk))
+                for r in self.db.query(
+                    "SELECT game_ref, ru_name, en_name, category FROM items "
+                    f"WHERE game_ref IN ({marks})",
+                    tuple(chunk),
+                ):
+                    catalog.setdefault(str(r.get("game_ref") or ""), r)
+        except Exception:  # noqa: BLE001
+            log.debug("stack reconcile catalog lookup failed", exc_info=True)
+        out: list[dict[str, Any]] = []
+        for ref, qty in rows.items():
+            info = catalog.get(str(ref)) or {}
+            ru = info.get("ru_name")
+            en = info.get("en_name")
+            out.append(
+                {
+                    "ref": str(ref),
+                    "name": self._stack_row_display_name(str(ref), ru, en),
+                    "en_name": str(en or ""),
+                    "category": str(info.get("category") or ""),
+                    "qty": int(qty),
+                    "known": bool(str(ru or en or "").strip()),
+                }
+            )
+        out.sort(key=lambda r: (str(r.get("name") or "").casefold(), str(r.get("ref") or "")))
+        return out
+
+    def stack_reconcile_open(self) -> Optional[dict[str, Any]]:
+        """Start a manual stack reconciliation session; None outside LedgerX mode."""
+        if self.inventory_mode() != "ledgerx":
+            return None
+        try:
+            token = self.ledger.stack_reconcile_token()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("stack reconcile token failed: %s", type(exc).__name__)
+            return {"ok": False, "conflict": False, "error": "Не удалось открыть сверку стеков"}
+        try:
+            rows = self._stack_rows_meta(token.get("rows") or {})
+        except Exception:  # noqa: BLE001
+            rows = []
+        sid = str(token.get("session_id") or "")
+        self._stack_reconcile_session = sid
+        return {
+            "ok": True,
+            "token": token,
+            "session_id": sid,
+            "rows": rows,
+            "event_hi": int(token.get("event_hi") or 0),
+            "revision": int(token.get("revision") or 0),
         }
+
+    def stack_reconcile_search(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
+        """Catalog RU/EN search for adding an explicit new stack row (LedgerX only)."""
+        if self.inventory_mode() != "ledgerx":
+            return []
+        try:
+            return [dict(r) for r in self.ledger_search_items(query, limit=limit)]
+        except Exception:  # noqa: BLE001
+            return []
+
+    def stack_reconcile_close(self, session_id: str) -> bool:
+        """Forget the open session (closing the dialog invalidates its token)."""
+        sid = str(session_id or "")
+        if not sid or sid != self._stack_reconcile_session:
+            return False
+        self._stack_reconcile_session = None
+        return True
+
+    def stack_reconcile_commit(self, token: Any, targets: Any) -> dict[str, Any]:
+        """Apply a reviewed draft to the stack section (single-use token).
+
+        The core method owns the SQLite transaction and the optimistic-concurrency
+        checks.  This wrapper only validates the session, turns domain errors into a
+        safe result dict and refreshes the live inventory view after success.  A
+        commit attempt always consumes the session (no automatic retry); the caller
+        must reopen/refresh to get a new token, keeping the draft in the UI.
+        """
+        stale = {
+            "ok": False,
+            "conflict": True,
+            "error": "Сессия сверки устарела — обновите и проверьте снова",
+        }
+        if not isinstance(token, Mapping):
+            return stale
+        sid = str(token.get("session_id") or "")
+        if self.inventory_mode() != "ledgerx":
+            return {
+                "ok": False,
+                "conflict": True,
+                "error": "Сверка стеков доступна только в режиме LedgerX",
+            }
+        if not sid or sid != self._stack_reconcile_session:
+            return stale
+        # Single-use: even a failed commit invalidates this token.
+        self._stack_reconcile_session = None
+        if not isinstance(targets, Mapping):
+            return {"ok": False, "conflict": False, "error": "Неверный список количеств"}
+        expected_rows = token.get("rows")
+        if not isinstance(expected_rows, Mapping):
+            return {"ok": False, "conflict": False, "error": "Повреждённый токен сверки"}
+        try:
+            result = self.ledger.reconcile_stack(
+                expected_rows,
+                targets,
+                token.get("event_hi"),
+                detail="ручная сверка стеков",
+                session_id=sid,
+                revision=token.get("revision", 0),
+                epoch=token.get("epoch"),
+            )
+        except StackReconcileConflict as exc:
+            return {"ok": False, "conflict": True, "error": str(exc) or stale["error"]}
+        except StackReconcileError as exc:
+            return {"ok": False, "conflict": False, "error": str(exc) or "Сверка отклонена"}
+        except Exception as exc:  # noqa: BLE001
+            log.warning("stack reconcile commit failed: %s", type(exc).__name__)
+            return {
+                "ok": False,
+                "conflict": False,
+                "error": f"Не удалось применить сверку: {type(exc).__name__}",
+            }
+        try:
+            self._apply_inventory_view()  # emits inventory_changed + status_changed
+        except Exception:  # noqa: BLE001
+            try:
+                self.status_changed.emit()
+            except Exception:  # noqa: BLE001
+                pass
+        checked = int(result.get("checked_count") or 0)
+        changed = int(result.get("changed_count") or 0)
+        self.notice.emit(
+            f"Стеки сверены вручную: проверено {checked}, изменено {changed}. Только стеки."
+        )
+        return {
+            "ok": True,
+            "conflict": False,
+            "result": dict(result),
+            "checked_count": checked,
+            "changed_count": changed,
+            "confirmed_at": result.get("confirmed_at"),
+        }
+
+    # ------------------------------------------------------------------ Stage 9: manual upgrade/ranks reconcile
+    def _upgrade_rows_meta(self, rows: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """Enrich the token's upgrade map with catalog names/rank caps (read-only)."""
+        refs = [str(ref) for ref in rows]
+        catalog: dict[str, dict[str, Any]] = {}
+        try:
+            for start in range(0, len(refs), 400):
+                chunk = refs[start:start + 400]
+                if not chunk:
+                    continue
+                marks = ",".join("?" * len(chunk))
+                for r in self.db.query(
+                    "SELECT game_ref, ru_name, en_name, category, max_rank, tags_json FROM items "
+                    f"WHERE game_ref IN ({marks})",
+                    tuple(chunk),
+                ):
+                    catalog.setdefault(str(r.get("game_ref") or ""), r)
+        except Exception:  # noqa: BLE001
+            log.debug("upgrade reconcile catalog lookup failed", exc_info=True)
+        out: list[dict[str, Any]] = []
+        for ref, raw in rows.items():
+            if not isinstance(raw, Mapping):
+                continue
+            ref = str(ref)
+            try:
+                total = int(raw.get("total") or 0)
+            except (TypeError, ValueError):
+                continue
+            raw_ranks = raw.get("ranks")
+            ranks: Optional[dict[int, int]] = None
+            if isinstance(raw_ranks, Mapping):
+                ranks = {}
+                for rk, qty in raw_ranks.items():
+                    try:
+                        rk_i, qty_i = int(rk), int(qty)
+                    except (TypeError, ValueError):
+                        continue
+                    if rk_i >= 0 and qty_i > 0:
+                        ranks[rk_i] = qty_i
+            info = catalog.get(ref) or {}
+            rankable = bool(info) and is_rankable_item(info)
+            max_rank = item_max_rank(info) if info else None
+            reason = ""
+            if not info:
+                reason = "Нет в каталоге — только чтение"
+            elif not rankable:
+                reason = "Не мод/аркан — ранги вне сверки (только чтение)"
+            elif max_rank is None:
+                reason = "Максимальный ранг неизвестен (max_rank не задан) — вне MVP"
+            elif total > UPGRADE_RECONCILE_MAX_QTY:
+                reason = "Слишком большое количество — только чтение"
+            out.append(
+                {
+                    "ref": ref,
+                    "name": self._stack_row_display_name(
+                        ref, info.get("ru_name"), info.get("en_name")
+                    ),
+                    "en_name": str(info.get("en_name") or ""),
+                    "category": str(info.get("category") or ""),
+                    "total": total,
+                    "ranks": ranks,
+                    "known": ranks is not None,
+                    "max_rank": max_rank,
+                    "rankable": rankable,
+                    "editable": not reason,
+                    "readonly_reason": reason,
+                }
+            )
+        out.sort(key=lambda r: (str(r.get("name") or "").casefold(), str(r.get("ref") or "")))
+        return out
+
+    def upgrade_reconcile_open(self) -> Optional[dict[str, Any]]:
+        """Start a manual upgrade/ranks reconciliation session; None outside LedgerX."""
+        if self.inventory_mode() != "ledgerx":
+            return None
+        try:
+            token = self.ledger.upgrade_reconcile_token()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("upgrade reconcile token failed: %s", type(exc).__name__)
+            return {"ok": False, "conflict": False, "error": "Не удалось открыть сверку модов и рангов"}
+        try:
+            rows = self._upgrade_rows_meta(token.get("rows") or {})
+        except Exception:  # noqa: BLE001
+            rows = []
+        sid = str(token.get("session_id") or "")
+        self._upgrade_reconcile_session = sid
+        return {
+            "ok": True,
+            "token": token,
+            "session_id": sid,
+            "rows": rows,
+            "event_hi": int(token.get("event_hi") or 0),
+            "revision": int(token.get("revision") or 0),
+        }
+
+    def upgrade_reconcile_search(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
+        """Rankable-only catalog search (known max_rank) for adding a new upgrade ref."""
+        if self.inventory_mode() != "ledgerx":
+            return []
+        try:
+            return [dict(r) for r in self.ledger_search_rankable_items(query, limit=limit)]
+        except Exception:  # noqa: BLE001
+            return []
+
+    def upgrade_reconcile_close(self, session_id: str) -> bool:
+        """Forget the open upgrade session (closing the dialog invalidates its token)."""
+        sid = str(session_id or "")
+        if not sid or sid != self._upgrade_reconcile_session:
+            return False
+        self._upgrade_reconcile_session = None
+        return True
+
+    def upgrade_reconcile_commit(self, token: Any, targets: Any) -> dict[str, Any]:
+        """Apply a reviewed upgrade-ranks draft (single-use token).
+
+        Mirrors ``stack_reconcile_commit``: validate the session, let the ledger
+        own the transaction/optimistic checks, turn domain errors into a safe
+        result dict and refresh the live read model after success.  A failed
+        attempt consumes the session too (no automatic retry).
+        """
+        stale = {
+            "ok": False,
+            "conflict": True,
+            "error": "Сессия сверки устарела — обновите и проверьте снова",
+        }
+        if not isinstance(token, Mapping):
+            return stale
+        sid = str(token.get("session_id") or "")
+        if self.inventory_mode() != "ledgerx":
+            return {
+                "ok": False,
+                "conflict": True,
+                "error": "Сверка модов и рангов доступна только в режиме LedgerX",
+            }
+        if not sid or sid != self._upgrade_reconcile_session:
+            return stale
+        # Single-use: even a failed commit invalidates this token.
+        self._upgrade_reconcile_session = None
+        if not isinstance(targets, Mapping):
+            return {"ok": False, "conflict": False, "error": "Неверный список рангов"}
+        expected_rows = token.get("rows")
+        if not isinstance(expected_rows, Mapping):
+            return {"ok": False, "conflict": False, "error": "Повреждённый токен сверки"}
+        try:
+            result = self.ledger.reconcile_upgrades(
+                expected_rows,
+                targets,
+                token.get("event_hi"),
+                revision=token.get("revision", 0),
+                detail="ручная сверка модов и рангов",
+                session_id=sid,
+            )
+        except UpgradeReconcileConflict as exc:
+            return {"ok": False, "conflict": True, "error": str(exc) or stale["error"]}
+        except UpgradeReconcileError as exc:
+            return {"ok": False, "conflict": False, "error": str(exc) or "Сверка отклонена"}
+        except Exception as exc:  # noqa: BLE001
+            log.warning("upgrade reconcile commit failed: %s", type(exc).__name__)
+            return {
+                "ok": False,
+                "conflict": False,
+                "error": f"Не удалось применить сверку: {type(exc).__name__}",
+            }
+        try:
+            self._apply_inventory_view()  # emits inventory_changed + status_changed
+        except Exception:  # noqa: BLE001
+            try:
+                self.status_changed.emit()
+            except Exception:  # noqa: BLE001
+                pass
+        checked = int(result.get("checked_count") or 0)
+        changed = int(result.get("changed_count") or 0)
+        self.notice.emit(
+            f"Моды и ранги сверены вручную: проверено {checked}, изменено {changed}. "
+            "Только upgrade-ранги (без ривенов)."
+        )
+        return {
+            "ok": True,
+            "conflict": False,
+            "result": dict(result),
+            "checked_count": checked,
+            "changed_count": changed,
+            "confirmed_at": result.get("confirmed_at"),
+        }
+
+    # ------------------------------------------------------------------ Stage 10: manual equipment reconcile
+    def _equip_rows_meta(self, rows: Mapping[str, int]) -> list[dict[str, Any]]:
+        """Enrich the equip count map with catalog names/categories (read-only).
+
+        Only aggregate instance counts are shown: LedgerX stores no instance ids,
+        XP or mods, and market ``category`` / recipe products are NOT a «built»
+        signal — the category is displayed as catalog metadata only.
+        """
+        refs = list(rows)
+        catalog: dict[str, dict[str, Any]] = {}
+        try:
+            for start in range(0, len(refs), 400):
+                chunk = refs[start:start + 400]
+                if not chunk:
+                    continue
+                marks = ",".join("?" * len(chunk))
+                for r in self.db.query(
+                    "SELECT game_ref, ru_name, en_name, category FROM items "
+                    f"WHERE game_ref IN ({marks})",
+                    tuple(chunk),
+                ):
+                    catalog.setdefault(str(r.get("game_ref") or ""), r)
+        except Exception:  # noqa: BLE001
+            log.debug("equip reconcile catalog lookup failed", exc_info=True)
+        out: list[dict[str, Any]] = []
+        for ref, qty in rows.items():
+            ref = str(ref)
+            try:
+                qty_i = int(qty or 0)
+            except (TypeError, ValueError):
+                qty_i = 0
+            if qty_i <= 0:
+                continue
+            info = catalog.get(ref) or {}
+            editable = qty_i <= EQUIP_RECONCILE_MAX_QTY
+            out.append(
+                {
+                    "ref": ref,
+                    "name": self._stack_row_display_name(
+                        ref, info.get("ru_name"), info.get("en_name")
+                    ),
+                    "en_name": str(info.get("en_name") or ""),
+                    "category": str(info.get("category") or ""),
+                    "qty": qty_i,
+                    "known": bool(str(info.get("ru_name") or info.get("en_name") or "").strip()),
+                    "editable": editable,
+                    "readonly_reason": (
+                        ""
+                        if editable
+                        else "Слишком большое количество — только чтение (значение не клампится)"
+                    ),
+                }
+            )
+        out.sort(key=lambda r: (str(r.get("name") or "").casefold(), str(r.get("ref") or "")))
+        return out
+
+    def equip_reconcile_open(self) -> Optional[dict[str, Any]]:
+        """Start a manual equipment-count reconciliation session; None outside LedgerX."""
+        if self.inventory_mode() != "ledgerx":
+            return None
+        try:
+            token = self.ledger.equip_reconcile_token()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("equip reconcile token failed: %s", type(exc).__name__)
+            return {"ok": False, "conflict": False, "error": "Не удалось открыть сверку оборудования"}
+        try:
+            rows = self._equip_rows_meta(token.get("rows") or {})
+        except Exception:  # noqa: BLE001
+            rows = []
+        sid = str(token.get("session_id") or "")
+        self._equip_reconcile_session = sid
+        return {
+            "ok": True,
+            "token": token,
+            "session_id": sid,
+            "rows": rows,
+            "event_hi": int(token.get("event_hi") or 0),
+            "revision": int(token.get("revision") or 0),
+        }
+
+    def equip_reconcile_search(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
+        """Narrow exact-match catalog lookup by ``game_ref`` or exact RU/EN name.
+
+        Only an explicit exact hit may be added to the equipment reconcile draft:
+        no substring / market-category / recipe-product search is offered, because
+        the catalog does not confirm that an item is a built piece of equipment.
+        """
+        if self.inventory_mode() != "ledgerx":
+            return []
+        q = str(query or "").strip().casefold()
+        if not q:
+            return []
+        try:
+            all_rows = self.db.query(
+                "SELECT game_ref, ru_name, en_name, category FROM items "
+                "WHERE game_ref IS NOT NULL AND game_ref != ''"
+            )
+        except Exception:  # noqa: BLE001
+            return []
+        matched = [
+            r
+            for r in all_rows
+            if str(r.get("game_ref") or "").casefold() == q
+            or str(r.get("ru_name") or "").casefold() == q
+            or str(r.get("en_name") or "").casefold() == q
+        ]
+        matched.sort(
+            key=lambda r: (
+                str(r.get("ru_name") or r.get("en_name") or "").casefold(),
+                str(r.get("game_ref") or ""),
+            )
+        )
+        try:
+            limit_n = max(1, int(limit))
+        except (TypeError, ValueError):
+            limit_n = 10
+        out: list[dict[str, Any]] = []
+        for r in matched[:limit_n]:
+            ref = str(r.get("game_ref") or "")
+            if not ref:
+                continue
+            out.append(
+                {
+                    "ref": ref,
+                    "name": str(r.get("ru_name") or r.get("en_name") or ref),
+                    "en_name": str(r.get("en_name") or ""),
+                    "category": str(r.get("category") or ""),
+                }
+            )
+        return out
+
+    def equip_reconcile_close(self, session_id: str) -> bool:
+        """Forget the open equipment session (closing the dialog invalidates its token)."""
+        sid = str(session_id or "")
+        if not sid or sid != self._equip_reconcile_session:
+            return False
+        self._equip_reconcile_session = None
+        return True
+
+    def equip_reconcile_commit(self, token: Any, targets: Any) -> dict[str, Any]:
+        """Apply a reviewed equipment-counts draft (single-use token).
+
+        Mirrors the stack/upgrade wrappers: validate the session, let the ledger
+        own the transaction/optimistic checks, turn domain errors into a safe
+        result dict and refresh the live read model after success.  A failed
+        attempt consumes the session too (no automatic retry).
+        """
+        stale = {
+            "ok": False,
+            "conflict": True,
+            "error": "Сессия сверки устарела — обновите и проверьте снова",
+        }
+        if not isinstance(token, Mapping):
+            return stale
+        sid = str(token.get("session_id") or "")
+        if self.inventory_mode() != "ledgerx":
+            return {
+                "ok": False,
+                "conflict": True,
+                "error": "Сверка оборудования доступна только в режиме LedgerX",
+            }
+        if not sid or sid != self._equip_reconcile_session:
+            return stale
+        # Single-use: even a failed commit invalidates this token.
+        self._equip_reconcile_session = None
+        if not isinstance(targets, Mapping):
+            return {"ok": False, "conflict": False, "error": "Неверный список количеств"}
+        expected_rows = token.get("rows")
+        if not isinstance(expected_rows, Mapping):
+            return {"ok": False, "conflict": False, "error": "Повреждённый токен сверки"}
+        try:
+            result = self.ledger.reconcile_equipment(
+                expected_rows,
+                targets,
+                token.get("event_hi"),
+                revision=token.get("revision", 0),
+                detail="ручная сверка оборудования",
+                session_id=sid,
+            )
+        except EquipReconcileConflict as exc:
+            return {"ok": False, "conflict": True, "error": str(exc) or stale["error"]}
+        except EquipReconcileError as exc:
+            return {"ok": False, "conflict": False, "error": str(exc) or "Сверка отклонена"}
+        except Exception as exc:  # noqa: BLE001
+            log.warning("equip reconcile commit failed: %s", type(exc).__name__)
+            return {
+                "ok": False,
+                "conflict": False,
+                "error": f"Не удалось применить сверку: {type(exc).__name__}",
+            }
+        try:
+            self._apply_inventory_view()  # emits inventory_changed + status_changed
+        except Exception:  # noqa: BLE001
+            try:
+                self.status_changed.emit()
+            except Exception:  # noqa: BLE001
+                pass
+        checked = int(result.get("checked_count") or 0)
+        changed = int(result.get("changed_count") or 0)
+        self.notice.emit(
+            f"Оборудование сверено вручную: проверено {checked}, изменено {changed}. "
+            "Только количество собранных экземпляров."
+        )
+        return {
+            "ok": True,
+            "conflict": False,
+            "result": dict(result),
+            "checked_count": checked,
+            "changed_count": changed,
+            "confirmed_at": result.get("confirmed_at"),
+        }
+
+    # ------------------------------------------------------------------ Stage 11: manual profile/currency reconcile
+    def profile_reconcile_open(self) -> Optional[dict[str, Any]]:
+        """Start a manual profile/currency reconciliation session; None outside LedgerX."""
+        if self.inventory_mode() != "ledgerx":
+            return None
+        try:
+            token = self.ledger.profile_reconcile_token()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("profile reconcile token failed: %s", type(exc).__name__)
+            return {"ok": False, "conflict": False, "error": "Не удалось открыть сверку валют и профиля"}
+        sid = str(token.get("session_id") or "")
+        self._profile_reconcile_session = sid
+        return {
+            "ok": True,
+            "token": token,
+            "session_id": sid,
+            "values": dict(token.get("values") or {}),
+            "provenance": dict(token.get("provenance") or {}),
+            "event_hi": int(token.get("event_hi") or 0),
+            "revision": int(token.get("epoch") or 0),
+        }
+
+    def profile_reconcile_close(self, session_id: str) -> bool:
+        """Forget the open profile session (closing the dialog invalidates its token)."""
+        sid = str(session_id or "")
+        if not sid or sid != self._profile_reconcile_session:
+            return False
+        self._profile_reconcile_session = None
+        return True
+
+    def profile_reconcile_commit(self, token: Any, targets: Any) -> dict[str, Any]:
+        """Apply a reviewed profile/currency draft (single-use token).
+
+        Mirrors the other reconcile wrappers: validate the session, let the
+        ledger own the transaction/optimistic checks, turn domain errors into a
+        safe result dict and refresh the live views after success.  A failed
+        attempt consumes the session too (no automatic retry).  After success
+        the inventory view, the cached/background platinum report and the status
+        signals are refreshed (the wallet anchor/report may have changed).
+        """
+        stale = {
+            "ok": False,
+            "conflict": True,
+            "error": "Сессия сверки устарела — обновите и проверьте снова",
+        }
+        if not isinstance(token, Mapping):
+            return stale
+        sid = str(token.get("session_id") or "")
+        if self.inventory_mode() != "ledgerx":
+            return {
+                "ok": False,
+                "conflict": True,
+                "error": "Сверка валют и профиля доступна только в режиме LedgerX",
+            }
+        if not sid or sid != self._profile_reconcile_session:
+            return stale
+        # Single-use: even a failed commit invalidates this token.
+        self._profile_reconcile_session = None
+        if not isinstance(targets, Mapping):
+            return {"ok": False, "conflict": False, "error": "Неверный список полей профиля"}
+        expected = token.get("values")
+        if not isinstance(expected, Mapping):
+            return {"ok": False, "conflict": False, "error": "Повреждённый токен сверки"}
+        try:
+            result = self.ledger.reconcile_profile(
+                expected,
+                targets,
+                token.get("event_hi"),
+                revision=token.get("epoch", token.get("revision", 0)),
+                session_id=sid,
+                expected_provenance=token.get("provenance"),
+            )
+        except ProfileReconcileConflict as exc:
+            return {"ok": False, "conflict": True, "error": str(exc) or stale["error"]}
+        except ProfileReconcileError as exc:
+            return {"ok": False, "conflict": False, "error": str(exc) or "Сверка отклонена"}
+        except Exception as exc:  # noqa: BLE001
+            log.warning("profile reconcile commit failed: %s", type(exc).__name__)
+            return {
+                "ok": False,
+                "conflict": False,
+                "error": f"Не удалось применить сверку: {type(exc).__name__}",
+            }
+        try:
+            self._apply_inventory_view()  # emits inventory_changed + status_changed
+        except Exception:  # noqa: BLE001
+            try:
+                self.status_changed.emit()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self.request_platinum_report()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.status_changed.emit()
+        except Exception:  # noqa: BLE001
+            pass
+        checked = result.get("checked_fields") or []
+        changed = result.get("changed_fields") or []
+        self.notice.emit(
+            f"Валюты и профиль сверены вручную: подтверждено {len(checked)}, изменено {len(changed)}. "
+            "Только platinum/credits/ducats/endo/player_level на момент сверки."
+        )
+        return {
+            "ok": True,
+            "conflict": False,
+            "result": dict(result),
+            "checked_fields": list(checked),
+            "changed_fields": list(changed),
+            "confirmed_at": result.get("confirmed_at"),
+        }
+
+    # ------------------------------------------------------------------ Stage 12: manual foundry/pending reconcile
+    def _foundry_rows_meta(
+        self, rows: Mapping[str, Any], broken: Any = ()
+    ) -> list[dict[str, Any]]:
+        """Enrich the foundry pending map with catalog names/categories (read-only).
+
+        LedgerX stores only aggregated blueprint orders: a count and one optional
+        completion for the single-order case.  There are no job ids/ItemIds and no
+        ingredients/results; the category is catalog metadata only.  A positive
+        count without a ``pending`` key is flagged (``pending_present`` False) so
+        the UI can materialize the missing membership on the next commit.
+        """
+        refs = [str(ref) for ref in rows]
+        catalog: dict[str, dict[str, Any]] = {}
+        try:
+            for start in range(0, len(refs), 400):
+                chunk = refs[start:start + 400]
+                if not chunk:
+                    continue
+                marks = ",".join("?" * len(chunk))
+                for r in self.db.query(
+                    "SELECT game_ref, ru_name, en_name, category FROM items "
+                    f"WHERE game_ref IN ({marks})",
+                    tuple(chunk),
+                ):
+                    catalog.setdefault(str(r.get("game_ref") or ""), r)
+        except Exception:  # noqa: BLE001
+            log.debug("foundry reconcile catalog lookup failed", exc_info=True)
+        # Membership is read directly from the pending section only: deriving it
+        # from ``ledger.state()`` would be all-or-nothing (one broken qty in ANY
+        # other section used to wipe every flag and make an untouched draft
+        # overwrite a real completion with 0).
+        try:
+            pending_present = {
+                str(r.get("ref") or "")
+                for r in self.db.query(
+                    "SELECT ref FROM ledger_state WHERE section = 'pending'"
+                )
+            }
+        except Exception:  # noqa: BLE001
+            pending_present = set()
+        broken_refs = {str(ref) for ref in (broken or ())}
+        out: list[dict[str, Any]] = []
+        for raw_ref, spec in rows.items():
+            ref = str(raw_ref)
+            if not isinstance(spec, Mapping):
+                continue
+            try:
+                count = int(spec.get("count") or 0)
+            except (TypeError, ValueError):
+                count = 0
+            try:
+                completion = int(spec.get("completion_ms") or 0)
+            except (TypeError, ValueError):
+                completion = 0
+            info = catalog.get(ref) or {}
+            count_editable = 0 <= count <= FOUNDRY_RECONCILE_MAX_COUNT
+            completion_editable = (
+                count == 1
+                and 0 <= completion <= FOUNDRY_RECONCILE_MAX_COMPLETION_MS
+            )
+            reason = ""
+            if not count_editable:
+                reason = (
+                    "Число заказов вне допустимого диапазона — только чтение "
+                    "(значение не клампится)"
+                )
+            elif count == 1 and not completion_editable:
+                reason = (
+                    "Время готовности вне допустимого диапазона — только чтение "
+                    "(значение не клампится)"
+                )
+            out.append(
+                {
+                    "ref": ref,
+                    "name": self._stack_row_display_name(
+                        ref, info.get("ru_name"), info.get("en_name")
+                    ),
+                    "en_name": str(info.get("en_name") or ""),
+                    "category": str(info.get("category") or ""),
+                    "count": count,
+                    "completion_ms": completion,
+                    "known": bool(
+                        str(info.get("ru_name") or info.get("en_name") or "").strip()
+                    ),
+                    "editable": count_editable,
+                    "count_editable": count_editable,
+                    "completion_editable": completion_editable,
+                    "readonly_reason": reason,
+                    "pending_present": ref in pending_present,
+                    "broken": ref in broken_refs,
+                }
+            )
+        out.sort(key=lambda r: (str(r.get("name") or "").casefold(), str(r.get("ref") or "")))
+        return out
+
+    def foundry_reconcile_open(self) -> Optional[dict[str, Any]]:
+        """Start a manual foundry/pending reconciliation session; None outside LedgerX."""
+        if self.inventory_mode() != "ledgerx":
+            return None
+        try:
+            token = self.ledger.foundry_reconcile_token()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("foundry reconcile token failed: %s", type(exc).__name__)
+            return {"ok": False, "conflict": False, "error": "Не удалось открыть сверку кузницы"}
+        try:
+            rows = self._foundry_rows_meta(
+                token.get("rows") or {}, token.get("broken") or ()
+            )
+        except Exception:  # noqa: BLE001
+            rows = []
+        sid = str(token.get("session_id") or "")
+        self._foundry_reconcile_session = sid
+        return {
+            "ok": True,
+            "token": token,
+            "session_id": sid,
+            "rows": rows,
+            "event_hi": int(token.get("event_hi") or 0),
+            "revision": int(token.get("revision") or 0),
+            "now_ms": int(time.time() * 1000),
+        }
+
+    def foundry_reconcile_search(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
+        """Catalog RU/EN search limited to blueprint refs from ``recipe_products``.
+
+        Only a blueprint reference that has a recipe-product row may be offered for
+        adding to the foundry reconcile draft (bounded read-only lookup).  Random
+        stacks/equipment/mods are never returned: the general ``ledger_search_items``
+        is deliberately not used here.
+        """
+        if self.inventory_mode() != "ledgerx":
+            return []
+        q = str(query or "").strip().casefold()
+        if len(q) < 2:
+            return []
+        try:
+            limit_n = max(1, int(limit))
+        except (TypeError, ValueError):
+            limit_n = 10
+        try:
+            recipe_rows = self.db.query(
+                "SELECT DISTINCT blueprint_game_ref FROM recipe_products "
+                "WHERE blueprint_game_ref IS NOT NULL AND blueprint_game_ref != ''"
+            )
+        except Exception:  # noqa: BLE001
+            log.debug("foundry reconcile recipe lookup failed", exc_info=True)
+            return []
+        refs = sorted(
+            {
+                str(r.get("blueprint_game_ref") or "")
+                for r in recipe_rows
+                if str(r.get("blueprint_game_ref") or "")
+            }
+        )
+        catalog: dict[str, dict[str, Any]] = {}
+        try:
+            for start in range(0, len(refs), 400):
+                chunk = refs[start:start + 400]
+                if not chunk:
+                    continue
+                marks = ",".join("?" * len(chunk))
+                for r in self.db.query(
+                    "SELECT game_ref, ru_name, en_name, category FROM items "
+                    f"WHERE game_ref IN ({marks})",
+                    tuple(chunk),
+                ):
+                    catalog[str(r.get("game_ref") or "")] = r
+        except Exception:  # noqa: BLE001
+            log.debug("foundry reconcile blueprint names lookup failed", exc_info=True)
+            catalog = {}
+        out: list[dict[str, Any]] = []
+        for ref in refs:
+            info = catalog.get(ref) or {}
+            ru = str(info.get("ru_name") or "")
+            en = str(info.get("en_name") or "")
+            base = ref.rsplit("/", 1)[-1].strip()
+            name = ru or en or base or ref
+            hay = " ".join((ru, en, ref, base)).casefold()
+            if q not in hay:
+                continue
+            out.append(
+                {
+                    "ref": ref,
+                    "name": name,
+                    "en_name": en,
+                    "category": str(info.get("category") or ""),
+                }
+            )
+        out.sort(
+            key=lambda r: (
+                str(r.get("name") or "").casefold(),
+                str(r.get("ref") or ""),
+            )
+        )
+        return out[:limit_n]
+
+    def foundry_reconcile_close(self, session_id: str) -> bool:
+        """Forget the open foundry session (closing the dialog invalidates its token)."""
+        sid = str(session_id or "")
+        if not sid or sid != self._foundry_reconcile_session:
+            return False
+        self._foundry_reconcile_session = None
+        return True
+
+    def foundry_reconcile_commit(self, token: Any, targets: Any) -> dict[str, Any]:
+        """Apply a reviewed foundry/pending draft (single-use token).
+
+        Mirrors the other reconcile wrappers: validate the session, let the ledger
+        own the transaction/optimistic checks, turn domain errors into a safe
+        result dict and refresh the live read model after success.  A failed
+        attempt consumes the session too (no automatic retry).  No
+        ``ledger_events`` are written and no craft is started/finished.
+        """
+        stale = {
+            "ok": False,
+            "conflict": True,
+            "error": "Сессия сверки устарела — обновите и проверьте снова",
+        }
+        if not isinstance(token, Mapping):
+            return stale
+        sid = str(token.get("session_id") or "")
+        if self.inventory_mode() != "ledgerx":
+            return {
+                "ok": False,
+                "conflict": True,
+                "error": "Сверка кузницы доступна только в режиме LedgerX",
+            }
+        if not sid or sid != self._foundry_reconcile_session:
+            return stale
+        # Single-use: even a failed commit invalidates this token.
+        self._foundry_reconcile_session = None
+        if not isinstance(targets, Mapping):
+            return {"ok": False, "conflict": False, "error": "Неверный список заказов"}
+        expected_rows = token.get("rows")
+        if not isinstance(expected_rows, Mapping):
+            return {"ok": False, "conflict": False, "error": "Повреждённый токен сверки"}
+        try:
+            result = self.ledger.reconcile_foundry(
+                expected_rows,
+                targets,
+                token.get("event_hi"),
+                revision=token.get("revision", 0),
+                detail="ручная сверка кузницы",
+                session_id=sid,
+            )
+        except FoundryReconcileConflict as exc:
+            return {"ok": False, "conflict": True, "error": str(exc) or stale["error"]}
+        except FoundryReconcileError as exc:
+            return {"ok": False, "conflict": False, "error": str(exc) or "Сверка отклонена"}
+        except Exception as exc:  # noqa: BLE001
+            log.warning("foundry reconcile commit failed: %s", type(exc).__name__)
+            return {
+                "ok": False,
+                "conflict": False,
+                "error": f"Не удалось применить сверку: {type(exc).__name__}",
+            }
+        try:
+            self._apply_inventory_view()  # emits inventory_changed + status_changed
+        except Exception:  # noqa: BLE001
+            try:
+                self.status_changed.emit()
+            except Exception:  # noqa: BLE001
+                pass
+        checked = int(result.get("checked_count") or 0)
+        changed = int(result.get("changed_count") or 0)
+        self.notice.emit(
+            f"Кузница сверена вручную: проверено {checked}, изменено {changed}. "
+            "Только заказы по чертежам; крафт не запускался и не завершался."
+        )
+        return {
+            "ok": True,
+            "conflict": False,
+            "result": dict(result),
+            "checked_count": checked,
+            "changed_count": changed,
+            "confirmed_at": result.get("confirmed_at"),
+        }
+
+    # ------------------------------------------------------------------ 0.6.4/этап 6: продажи WFM
+    def _wf_account_key(self) -> str:
+        """Stable WFM user id (from /v2/me, sign-in or TokenStore) — never a nick."""
+        user = self._account_user
+        if not isinstance(user, dict):
+            return ""
+        raw = user.get("id")
+        if raw is None or isinstance(raw, bool):
+            return ""
+        return str(raw).strip()
+
+    def _wf_item_name(self, item_id: str) -> str:
+        try:
+            item = self.catalog.get_item(str(item_id)) if item_id else None
+        except Exception:  # noqa: BLE001
+            item = None
+        if isinstance(item, dict):
+            name = str(item.get("ru_name") or item.get("en_name") or "")
+            if name:
+                return name
+        return str(item_id or "?")
+
+    @staticmethod
+    def _wf_pending_total(platinum: Any, per_trade: Any, qty: Any) -> int:
+        return sale_total(platinum, per_trade, qty)
+
+    def _wf_legacy_orders_hooks(self, new_orders: list[dict[str, Any]]) -> None:
+        """No stable account id: no persistent diff and no sale — only consume our
+        in-memory own-action hints (kept for legacy responses / older callers)."""
         cur = {
             str(o.get("id")): o
             for o in new_orders
-            if isinstance(o, dict) and o.get("id")
+            if isinstance(o, dict) and o.get("id") is not None
         }
-        for oid, order in old.items():
-            if str(order.get("type") or "") != "sell":
+        for oid in list(self._wf_update_expected):
+            exp = self._wf_update_expected.get(oid)
+            o = cur.get(oid)
+            if o is None:
                 continue
-            if oid in self._wf_order_removed:
-                try:
-                    self._wf_order_removed.discard(oid)
-                except Exception:  # noqa: BLE001
-                    pass
-                continue
-            if oid in self._wf_delete_pending or oid in self._wf_sold_pending:
-                continue  # 0.6.10: наша операция ещё в полёте — итог учтёт order_ok
-            if oid in self._wf_update_expected:
-                # 0.6.10: наш PATCH количества (правка «Изменить»/частичная продажа) — не продажа.
-                exp = self._wf_update_expected.pop(oid)
-                now_o = cur.get(oid)
-                if now_o is not None:
-                    try:
-                        if int(now_o.get("quantity") or 0) == int(exp):
-                            continue
-                    except (TypeError, ValueError):
-                        pass
             try:
-                old_qty = int(order.get("quantity") or 0)
+                if int(o.get("quantity") or 0) == int(exp):
+                    self._wf_update_expected.pop(oid, None)
             except (TypeError, ValueError):
-                old_qty = 0
-            now_order = cur.get(oid)
-            if now_order is None:
-                sold = old_qty
-            else:
-                try:
-                    new_qty = int(now_order.get("quantity") or 0)
-                except (TypeError, ValueError):
-                    new_qty = old_qty
-                sold = max(0, old_qty - new_qty)
-            if sold > 0:
-                try:
-                    self._ledger_wf_sale(order, sold)
-                except Exception:  # noqa: BLE001
-                    log.debug("ledger wf sale failed", exc_info=True)
+                continue
+        for oid in list(self._wf_order_removed):
+            if oid not in cur:
+                self._wf_order_removed.discard(oid)
+
+    def _wf_notify_new_pending(self, account: str, ids: list[int]) -> None:
+        fresh = [i for i in ids if i not in self._wf_pending_notified]
+        self._wf_pending_notified.update(ids)
+        if not fresh:
+            return
+        if not bool(getattr(self.config, "notifications_enabled", True)):
+            return
+        try:
+            total = int(self._wf_store.pending_count(account))
+        except Exception:  # noqa: BLE001 - the notice itself is best effort
+            total = len(ids)
+        self.notice.emit(
+            f"Warframe.Market: есть возможные продажи WFM ({total}) — проверьте «Мои ордера»"
+        )
+
+    def _ledger_wf_orders_changed(self, new_orders: list[dict[str, Any]]) -> None:
+        """Stage 6: persistent baseline/pending reconcile for a full valid sell list.
+
+        Never credits a sale or touches LedgerX/platinum — a decrease only opens
+        (or refreshes) a pending observation that the user must confirm/reject.
+        """
+        key = self._wf_account_key()
+        if not key:
+            return
+        now = time.time()
+        cur = {
+            str(o.get("id")): o
+            for o in new_orders
+            if isinstance(o, dict) and o.get("id") is not None
+        }
+        matched: list[str] = []
+        for oid, exp in list(self._wf_update_expected.items()):
+            o = cur.get(oid)
+            if o is None:
+                continue
+            try:
+                if int(o.get("quantity") or 0) == int(exp):
+                    matched.append(oid)
+            except (TypeError, ValueError):
+                continue
+        removals = list(self._wf_order_removed)
+        with self.db.transaction():
+            for oid in matched:
+                self._wf_store.mark_own_updated(
+                    key, oid, int(self._wf_update_expected[oid]), order=cur.get(oid), now=now
+                )
+            for oid in removals:
+                self._wf_store.mark_own_removed(key, oid, now=now)
+            result = self._wf_store.reconcile(key, new_orders, now=now)
+        for oid in matched:
+            self._wf_update_expected.pop(oid, None)
+        for oid in removals:
+            self._wf_order_removed.discard(oid)
+        ids = [int(x) for x in (result.get("pending_new") or []) if x]
+        ids += [int(x) for x in (result.get("pending_updated") or []) if x]
+        self._wf_notify_new_pending(key, ids)
+
+    # ---- stage 6: explicit pending sale confirm/reject (no HTTP) -----------------
+    def _wf_pending_view(self, row: dict[str, Any]) -> dict[str, Any]:
+        delta = max(0, int(row.get("delta_qty") or 0))
+        observed = int(row.get("observed_qty") or 0)
+        baseline = int(row.get("baseline_qty") or 0)
+        platinum = int(row.get("platinum") or 0)
+        per_trade = max(1, int(row.get("per_trade") or 1))
+        reason = str(row.get("reason") or "")
+        if reason == "disappeared":
+            reason_text = "ордер исчез"
+        elif reason == "quantity_reduced":
+            reason_text = f"количество {baseline}→{observed}"
+        else:
+            reason_text = reason or "изменение ордера"
+        return {
+            "id": int(row.get("id") or 0),
+            "obs_id": int(row.get("id") or 0),
+            "order_id": str(row.get("order_id") or ""),
+            "item_id": str(row.get("item_id") or ""),
+            "name": self._wf_item_name(str(row.get("item_id") or "")),
+            "rank": row.get("rank"),
+            "delta_qty": delta,
+            "qty": delta,
+            "delta": delta,
+            "baseline_qty": baseline,
+            "observed_qty": observed,
+            "platinum": platinum,
+            "price": platinum,
+            "per_trade": per_trade,
+            "total": self._wf_pending_total(platinum, per_trade, delta),
+            "reason": reason,
+            "reason_text": reason_text,
+            "first_detected": float(row.get("first_detected") or 0.0),
+            "last_checked": float(row.get("last_checked") or 0.0),
+        }
+
+    def market_pending_sales(self) -> list[dict[str, Any]]:
+        """Pending WFM sale observations for the current account (persisted)."""
+        key = self._wf_account_key()
+        if not key:
+            return []
+        try:
+            rows = self._wf_store.pending_rows(key)
+        except Exception:  # noqa: BLE001 - UI read must not break the page
+            log.error("wf pending observations read failed", exc_info=True)
+            return []
+        return [self._wf_pending_view(r) for r in rows]
+
+    def market_confirm_wf_sale(self, obs_id: int, qty: Optional[int] = None) -> bool:
+        """Confirm a pending observation as a sale — no HTTP, one DB transaction.
+
+        Claims the pending row (pending→applied, rowcount=1), writes the sale via
+        the existing ``_ledger_wf_sale`` logic (inventory −qty, platinum +total,
+        rank/set/perTrade aware), records ``wf_sale_applied`` and lowers the
+        persistent baseline — all atomically.  A repeated confirm is a no-op;
+        any DB error rolls everything back and leaves the observation pending.
+        """
+        key = self._wf_account_key()
+        if not key:
+            return False
+        try:
+            oid_int = int(obs_id)
+        except (TypeError, ValueError):
+            return False
+        try:
+            obs = self._wf_store.get_pending(oid_int, key)
+        except Exception as exc:  # noqa: BLE001 - visible DB error
+            log.error("wf pending observation read failed", exc_info=True)
+            self.error.emit(f"Warframe.Market: не удалось прочитать наблюдение: {exc}")
+            return False
+        if obs is None:
+            return False
+        delta = int(obs.get("delta_qty") or 0)
+        if delta <= 0:
+            return False
+        if qty is None:
+            confirm_qty = delta
+        else:
+            if isinstance(qty, bool) or not isinstance(qty, int):
+                self.error.emit("Warframe.Market: количество должно быть целым числом")
+                return False
+            if qty < 1 or qty > delta:
+                self.error.emit(
+                    f"Warframe.Market: можно подтвердить от 1 до {delta} шт."
+                )
+                return False
+            confirm_qty = qty
+        now = time.time()
+        sale_key = f"wf-sale:{key}:{obs['order_id']}:{oid_int}"
+        order = self._wf_store._order_from_obs(obs)
+        rank = obs.get("rank")
+        info: dict[str, Any] = {}
+        try:
+            with self.db.transaction():
+                # Claim first: a second click / another caller sees rowcount 0.
+                if not self._wf_store.claim_pending(oid_int, key, confirm_qty, sale_key, now):
+                    return False
+                # Unified sale key: ledger events + platinum are deduplicated by it.
+                info = self._write_wf_sale(order, confirm_qty, rank=rank, sale_key=sale_key)
+                if not info.get("duplicate"):
+                    self._wf_store.record_applied(
+                        sale_key,
+                        key,
+                        str(obs["order_id"]),
+                        oid_int,
+                        confirm_qty,
+                        int(obs.get("platinum") or 0),
+                        self._wf_pending_total(
+                            obs.get("platinum"), obs.get("per_trade"), confirm_qty
+                        ),
+                        now,
+                    )
+                self._wf_store.reduce_baseline(obs, confirm_qty, now)
+                remaining = delta - confirm_qty
+                if remaining > 0:
+                    self._wf_store.insert_remainder(obs, remaining, confirm_qty, now)
+        except Exception as exc:  # noqa: BLE001 - transaction rolled back
+            log.error("wf sale confirm failed", exc_info=True)
+            self.error.emit(
+                f"Warframe.Market: не удалось применить продажу — {exc or type(exc).__name__}"
+            )
+            return False
+        self._after_wf_sale(info, explicit=True)
+        self.account_changed.emit()
+        return True
+
+    def market_reject_wf_sale(self, obs_id: int) -> bool:
+        """Reject a pending observation («Не продажа»): baseline := observed, no ledger."""
+        key = self._wf_account_key()
+        if not key:
+            return False
+        try:
+            oid_int = int(obs_id)
+        except (TypeError, ValueError):
+            return False
+        try:
+            ok = self._wf_store.reject(oid_int, key, time.time())
+        except Exception as exc:  # noqa: BLE001 - visible DB error
+            log.error("wf sale reject failed", exc_info=True)
+            self.error.emit(f"Warframe.Market: не удалось отклонить наблюдение: {exc}")
+            return False
+        if not ok:
+            return False
+        self._wf_pending_notified.discard(oid_int)
+        self.notice.emit("Warframe.Market: наблюдение отклонено — это не продажа")
+        self.account_changed.emit()
+        self.status_changed.emit()
+        return True
 
     @staticmethod
     def _wf_sale_category(item: Any) -> str:
@@ -1584,8 +3282,14 @@ class HavvFrameApp(QObject):
             pass
         return "trade"
 
-    def _ledger_wf_sale(self, order: dict[str, Any], sold: int, *, explicit: bool = False) -> None:
-        """0.6.4: продажа через WFM — −sold предмета, +платина (ledger_plat), журнал sale."""
+    def _wf_sale_details(
+        self,
+        order: dict[str, Any],
+        sold: int,
+        *,
+        rank: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Compute amount/name/targets of a WFM sale (no DB writes)."""
         try:
             trade_price = int(order.get("platinum") or 0)
         except (TypeError, ValueError):
@@ -1594,11 +3298,16 @@ class HavvFrameApp(QObject):
             per_trade = max(1, int(order.get("perTrade") or order.get("per_trade") or 1))
         except (TypeError, ValueError):
             per_trade = 1
-        # 0.6.10: WFM «platinum» — цена за трейд (пачку из perTrade шт.), а sold — штуки:
+        # WFM «platinum» — цена за трейд (пачку из perTrade шт.), а sold — штуки:
         # всего = platinum × sold / perTrade (для perTrade=1 — как раньше).
         total = int(trade_price) * int(sold) // per_trade
         unit_price = int(round(total / int(sold))) if int(sold) > 0 else 0
         iid = str(order.get("itemId") or order.get("item_id") or "")
+        # The order carries the sold rank for mods/arcanes.  A missing rank is NOT
+        # rank 0: an upgrade sale without it changes the aggregate only.
+        sale_rank = self._norm_sell_rank(order.get("rank"))
+        if sale_rank is None and rank is not None:
+            sale_rank = self._norm_sell_rank(rank)
         item: Any = None
         try:
             item = self.catalog.get_item(iid) if iid else None
@@ -1617,8 +3326,7 @@ class HavvFrameApp(QObject):
         if not name:
             name = iid or "?"
         detail = f"продажа WFM: {name} ×{int(sold)} за {total} пл."
-        # 0.6.11: цели списания. Для сета WFM продаётся «Комплект» — списываем его ЧАСТИ
-        # (blueprint'ы, qty_required×sold), а не built-root ref (в инвентаре его нет / он — собранный).
+        # Для сета WFM продаётся «Комплект» — списываем его ЧАСТИ, а не built-root.
         is_set = isinstance(item, dict) and (
             bool(item.get("is_set")) or str(item.get("category") or "") == "set"
         )
@@ -1642,64 +3350,175 @@ class HavvFrameApp(QObject):
                 targets = [(ref, int(sold))]  # нет данных о составе — как раньше
         elif ref:
             targets = [(ref, int(sold))]
+        return {
+            "order": order,
+            "sold": int(sold),
+            "trade_price": trade_price,
+            "per_trade": per_trade,
+            "total": total,
+            "unit_price": unit_price,
+            "iid": iid,
+            "sale_rank": sale_rank,
+            "item": item,
+            "name": name,
+            "ref": ref,
+            "detail": detail,
+            "is_set": is_set,
+            "targets": targets,
+            "applied": False,
+            "recorded": False,
+        }
+
+    def _write_wf_sale(
+        self,
+        order: dict[str, Any],
+        sold: int,
+        *,
+        rank: Optional[int] = None,
+        sale_key: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Write the sale to LedgerX inside the caller's transaction.
+
+        ``sale_key`` (stage 6) is the unified sale idempotency key: every target's
+        ``ledger.add_event`` gets a dedupe key derived from it and ``add_plat``
+        gets ``{sale_key}:plat``.  A sale already recorded in ``wf_sale_applied``
+        under this key is not written again.  Raises on DB error (no swallowing)
+        so an outer transaction can roll back; a deduplicated event/platinum is a
+        no-op, not an error.
+        """
+        info = self._wf_sale_details(order, sold, rank=rank)
+        info["sale_key"] = sale_key or ""
+        if sale_key and self._wf_store.has_applied(sale_key):
+            # Already recorded under this exact key: nothing was written now, so
+            # record it as a swallowed duplicate — never as a fresh «записано».
+            info["duplicate"] = True
+            info["applied"] = False
+            info["recorded"] = False
+            return info
         applied = False
-        for tref, tqty in targets:
-            if tqty <= 0:
-                continue
-            try:
-                section = ""
-                try:
-                    st = self.ledger.state()
-                    for sec in ("stack", "upgrade", "equip"):
-                        if tref in st.get(sec, {}):
-                            section = sec
-                            break
-                except Exception:  # noqa: BLE001
-                    section = ""
-                if not section:
-                    section = "stack"
-                # 0.6.11: сначала объясняем существующие недостачи этого ref (FIFO, по штукам),
-                # остаток списываем новым событием sale. Снимок, пришедший раньше продажи, больше
-                # не даёт двойного списания (агрегированная/частичная недостача — тоже).
-                explained = 0
-                try:
-                    explained = int(
-                        self.ledger.consume_deficits(tref, tqty, reason="sale", detail=detail) or 0
+        recorded = False
+        with self.ledger.db.transaction():
+            for idx, (tref, tqty) in enumerate(info["targets"]):
+                if tqty <= 0:
+                    continue
+                st = self.ledger.state()
+                section = next(
+                    (sec for sec in ("stack", "upgrade", "equip") if tref in st.get(sec, {})),
+                    "stack",
+                )
+                # Only the sold upgrade copy itself has a rank: set parts (stacks)
+                # and equipment never use the order's rank.
+                trank = info["sale_rank"] if (section == "upgrade" and not info["is_set"]) else None
+                dedupe = None
+                if sale_key:
+                    dedupe = (
+                        f"{sale_key}:ev:{idx}:{section}:{tref}:"
+                        f"{'-' if trank is None else trank}"
                     )
-                except Exception:  # noqa: BLE001
-                    explained = 0
-                remaining = int(tqty) - explained
-                if remaining > 0 and self.ledger.add_event(
-                    section, tref, -remaining, "sale", "wfmarket", detail=detail
+                if self.ledger.add_event(
+                    section,
+                    tref,
+                    -int(tqty),
+                    "sale",
+                    "wfmarket",
+                    detail=info["detail"],
+                    dedupe=dedupe,
+                    rank=trank,
                 ):
                     applied = True
-                elif explained > 0:
-                    applied = True
-            except Exception:  # noqa: BLE001
-                log.debug("wf sale ledger update failed", exc_info=True)
-        try:
-            self.ledger.add_plat(
-                delta=total,
-                category=self._wf_sale_category(item),
-                item=name,
+            plat_id = self.ledger.add_plat(
+                delta=info["total"],
+                category=self._wf_sale_category(info["item"]),
+                item=info["name"],
                 qty=int(sold),
-                unit_price=unit_price,
+                unit_price=info["unit_price"],
                 source="wfmarket",
-                note=detail,
+                note=info["detail"],
                 ts=time.time(),
+                dedupe=(f"{sale_key}:plat" if sale_key else None),
             )
-        except Exception:  # noqa: BLE001
-            log.debug("wf sale plat record failed", exc_info=True)
-        if applied and self.inventory_mode() == "ledgerx":
+            # add_plat returns 0 for a duplicate dedupe key (or a zero total).
+            recorded = bool(plat_id) or int(info["total"]) == 0
+        info["applied"] = applied
+        info["recorded"] = recorded
+        return info
+
+    def _wf_commit_own_sale(
+        self,
+        key: str,
+        order: dict[str, Any],
+        sold: int,
+        *,
+        rank: Optional[int],
+        remaining: int,
+        sale_key: str,
+        obs_id: Optional[int],
+    ) -> bool:
+        """Explicit «Продано» success: LedgerX sale + baseline/pending suppression
+        + ``wf_sale_applied`` journal in ONE transaction.
+
+        There is no window between the ledger write and ``mark_own_sold``: a DB
+        error rolls the ledger back too (notice «учёт не обновлён»), so a later
+        pending confirm can never credit the same sale a second time.
+        """
+        now = time.time()
+        info: dict[str, Any] = {}
+        committed = False
+        try:
+            with self.db.transaction():
+                info = self._write_wf_sale(
+                    order, sold, rank=rank, sale_key=(sale_key or None)
+                )
+                # Our own sale settles the order's baseline and obsoletes pending
+                # observations of this order in the same transaction.
+                self._wf_store.mark_own_sold(key, order, sold, remaining=remaining, now=now)
+                if sale_key and not info.get("duplicate"):
+                    self._wf_store.record_applied(
+                        sale_key,
+                        key,
+                        str(order.get("id") or ""),
+                        obs_id,
+                        int(sold),
+                        int(info.get("trade_price") or 0),
+                        int(info.get("total") or 0),
+                        now,
+                    )
+            committed = True
+        except Exception as exc:  # noqa: BLE001 - tx rolled back; reported, not swallowed
+            log.error("wf own-sale commit failed", exc_info=True)
+            self.error.emit(
+                f"Warframe.Market: продажа не записана в LedgerX — {exc or type(exc).__name__}"
+            )
+            info = self._wf_sale_details(order, sold, rank=rank)
+        self._after_wf_sale(info, explicit=True)
+        return committed
+
+    def _after_wf_sale(self, info: dict[str, Any], *, explicit: bool) -> None:
+        """Post-commit notifications/UI refresh for a written WFM sale."""
+        applied = bool(info.get("applied"))
+        recorded = bool(info.get("recorded"))
+        name = str(info.get("name") or "?")
+        sold = int(info.get("sold") or 0)
+        total = int(info.get("total") or 0)
+        if (applied or recorded) and self.inventory_mode() == "ledgerx":
             self._apply_inventory_view()
         if explicit:
-            self.notice.emit(
-                f"Warframe.Market: продано — {name} ×{int(sold)} за {total} пл. (записано в LedgerX)"
-            )
+            if info.get("duplicate"):
+                # A swallowed duplicate did not write anything now: never claim
+                # «записано» for it.
+                self.notice.emit(
+                    f"Warframe.Market: эта продажа уже учтена ранее — {name} ×{sold} "
+                    f"за {total} пл."
+                )
+            else:
+                self.notice.emit(
+                    f"Warframe.Market: продано — {name} ×{sold} за {total} пл."
+                    + (" (записано в LedgerX)" if recorded else " (учёт не обновлён)")
+                )
         else:
             self.notice.emit(
-                f"Warframe.Market: похоже, продано — {name} ×{int(sold)} за {total} пл."
-                + ("" if applied else " (инвентарь не изменён)")
+                f"Warframe.Market: есть возможная продажа — {name} ×{sold} за {total} пл. "
+                "Подтвердите её в «Моих ордерах»."
             )
         try:
             # 0.6.10: после notice о продаже — «цель выполнена» остаётся видимой последней.
@@ -1707,6 +3526,24 @@ class HavvFrameApp(QObject):
         except Exception:  # noqa: BLE001
             pass
         self.status_changed.emit()
+
+    def _ledger_wf_sale(
+        self,
+        order: dict[str, Any],
+        sold: int,
+        *,
+        explicit: bool = False,
+        rank: Optional[int] = None,
+        sale_key: Optional[str] = None,
+    ) -> None:
+        """Explicit WFM sale path: −sold предмета, +платина (ledger_plat), sale."""
+        try:
+            info = self._write_wf_sale(order, sold, rank=rank, sale_key=sale_key)
+        except Exception:  # noqa: BLE001
+            # The transaction rolled back: no partial inventory writes / platinum.
+            log.debug("wf sale ledger update failed", exc_info=True)
+            info = self._wf_sale_details(order, sold, rank=rank)
+        self._after_wf_sale(info, explicit=explicit)
 
     def _check_inventory_health(self) -> None:
         """0.6.0: следим за «живостью» AlecaFrame; при отказе — оповещение + баннер."""
@@ -1977,6 +3814,10 @@ class HavvFrameApp(QObject):
     def _apply_inventory(self, payload: Any, source: str) -> None:
         if self._shutdown:
             return
+        if source in ("alecaframe", "import") and self.inventory_mode() == "ledgerx":
+            # 0.6.0: in LedgerX mode an incoming (or already queued) AlecaFrame/import
+            # payload is a no-op: it must not touch inventory_*, ledger_* or snapshot.
+            return
         try:
             snapshot = self.inventory.apply_raw_payload(payload, source)
         except Exception as exc:  # noqa: BLE001
@@ -1992,6 +3833,11 @@ class HavvFrameApp(QObject):
             log.warning("ledger snapshot skipped (%s)", type(exc).__name__)
         if source == "alecaframe":
             self._aleca_last_error_ts = 0.0
+        if self.inventory_mode() == "ledgerx":
+            # A non-Aleca source may still feed the book; the visible snapshot stays
+            # the ledger read model (never a raw payload copy).
+            self._apply_inventory_view()
+            return
         self.snapshot = snapshot
         self._refresh_cards_marks()
         self.inventory_changed.emit(snapshot)
@@ -2009,6 +3855,237 @@ class HavvFrameApp(QObject):
                     pass
         if self._demo_active or self.state_machine.is_ready:
             self._sync_overlay()
+
+    @staticmethod
+    def _norm_sell_rank(rank: Any) -> Optional[int]:
+        """Validated non-negative rank for sale/reservation bookkeeping."""
+        if rank is None or isinstance(rank, bool):
+            return None
+        try:
+            value = int(rank)
+        except (TypeError, ValueError):
+            return None
+        return value if value >= 0 else None
+
+    def _catalog_item_for_sell(self, item_id: Any) -> Optional[dict[str, Any]]:
+        try:
+            item = self.catalog.get_item(str(item_id))
+        except Exception:  # noqa: BLE001
+            item = None
+        return item if isinstance(item, dict) else None
+
+    @staticmethod
+    def _is_rankable_item(item: Any) -> bool:
+        """True only for really ranked upgrade items: mods/rivens and arcanes.
+
+        Shared predicate (``inventory.rankable``): the ``/Lotus/Upgrades/`` tree
+        also contains lenses, helmets, skins and other non-ranked entries; they
+        live in the upgrades inventory section but must keep the old aggregate
+        sale limit.  Mods/rivens are classified by category, arcanes by the
+        CosmeticEnhancers path (or the ``arcane_enhancement`` catalog tag).
+        """
+        return is_rankable_item(item)
+
+    def _item_is_rankable(self, item_id: Any) -> bool:
+        return self._is_rankable_item(self._catalog_item_for_sell(item_id))
+
+    def _sell_reserve_key(self, item_id: str, rank: Any, rankable: bool) -> Any:
+        """Reservation key: item_id for stacks, (item_id, rank) for upgrades."""
+        iid = str(item_id or "")
+        if not rankable:
+            return iid
+        return (iid, self._norm_sell_rank(rank))
+
+    def _sellable_quantity(
+        self, item_id: str, rank: Optional[int] = None
+    ) -> Optional[int]:
+        """Available copies of a catalog item for a NEW sell order.
+
+        Known items are checked against the current inventory view: available stack
+        copies (raw stack minus every foundry row reserving the blueprint) plus
+        upgrade copies.  Copies already listed in ANY of our active sell orders
+        (visible or hidden) plus orders created in this session / batch and not yet
+        seen in ``_my_orders`` are reserved and subtracted.
+
+        0.9.x: in LedgerX a rankable item (mod/arcane) is sold by its EXACT rank —
+        the returned cap is that rank's bucket from ``snapshot.upgrade_levels``,
+        minus reservations for that rank (an order/reservation without a rank is
+        unknown and conservatively reserves against every rank; another rank's
+        order does not reduce this bucket).  An unknown breakdown or a
+        missing/invalid rank returns 0: never sell unknown ranks as rank 0.
+
+        AlecaFrame keeps its legacy contract: an exact bucket is used when the
+        archive has the distribution and a rank was chosen; otherwise (old
+        archive without ``inventory_upgrade_levels`` or the rank-less mods tab)
+        the old aggregate cap applies.  Non-ranked upgrade items (lenses,
+        helmets, skins) and stack items always keep the aggregate semantics.
+        ``None`` means the id is unknown to the catalog (legacy/fake callers).
+        """
+        item = self._catalog_item_for_sell(item_id)
+        if item is None:
+            return None
+        ref = str(item.get("game_ref") or "")
+        if not ref:
+            return None
+        try:
+            snap = self.inventory.load_snapshot()
+        except Exception:  # noqa: BLE001
+            return None
+        if self._is_rankable_item(item):
+            rk = self._norm_sell_rank(rank)
+            levels = getattr(snap, "upgrade_levels", None)
+            dist = levels.get(ref) if isinstance(levels, dict) else None
+            known = isinstance(dist, dict) and bool(dist)
+            ledgerx = self.inventory_mode() == "ledgerx"
+            if known and (ledgerx or rk is not None):
+                if rk is None:
+                    return 0  # ledgerx: rank not selected — never guess one
+                try:
+                    bucket = int(dist.get(rk, 0) or 0)
+                except (TypeError, ValueError):
+                    bucket = 0
+                if bucket <= 0:
+                    return 0
+                return max(0, bucket - self._reserved_sell_quantity(str(item_id), rk))
+            if ledgerx:
+                # Unknown breakdown / missing rank in LedgerX is never sold.
+                return 0
+            # AlecaFrame legacy: aggregate cap when the exact distribution/rank is
+            # not available (old archive DB, rank-less mods tab).  Falls through.
+        # available_count() is max(raw stack - foundry rows, 0); upgrades are the
+        # separate mod/arcane storage.
+        total = int(snap.available_count(ref)) + int(snap.upgrades.get(ref, 0) or 0)
+        return max(0, total - self._reserved_sell_quantity(str(item_id)))
+
+    def _reserved_sell_quantity(self, item_id: str, rank: Optional[int] = None) -> int:
+        """Copies of ``item_id`` already promised to our own sell orders.
+
+        Rankable items: when a ``rank`` is requested only that bucket counts —
+        reservations/orders with the same rank or WITHOUT a rank (unknown,
+        conservatively reserved against every rank); another explicit rank is
+        ignored.  ``rank=None`` is the aggregate/legacy query and counts every
+        reservation of the item.  Stack items: unchanged.
+        """
+        iid = str(item_id or "")
+        if not iid:
+            return 0
+        rankable = self._item_is_rankable(iid)
+        wanted = self._norm_sell_rank(rank)
+
+        def applies(entry_rank: Any) -> bool:
+            if not rankable:
+                return True
+            if wanted is None:
+                return True  # aggregate/legacy cap: every rank is reserved
+            rk = self._norm_sell_rank(entry_rank)
+            if rk is None:
+                return True  # rank-less order/reservation of a rankable item = unknown
+            return rk == wanted
+
+        reserved = 0
+        for o in self._my_orders:
+            if not isinstance(o, dict) or str(o.get("type") or "") != "sell":
+                continue
+            if str(o.get("itemId") or o.get("item_id") or "") != iid:
+                continue
+            if not applies(o.get("rank")):
+                continue
+            try:
+                reserved += max(0, int(o.get("quantity") or 0))
+            except (TypeError, ValueError):
+                pass
+        for key, qty in list(self._wf_sell_inflight.items()):
+            if isinstance(key, tuple) and len(key) == 2:
+                kitem, krank = key
+                if str(kitem) != iid:
+                    continue
+                if not applies(krank):
+                    continue
+            else:
+                if str(key) != iid:
+                    continue
+                # Legacy string key: no rank recorded → unknown for a rankable item.
+                if not applies(None):
+                    continue
+            try:
+                reserved += max(0, int(qty or 0))
+            except (TypeError, ValueError):
+                pass
+        for entries in (self._wf_sell_unreflected, self._wf_sell_uncertain):
+            for r in entries:
+                if not isinstance(r, dict) or str(r.get("item_id") or "") != iid:
+                    continue
+                if not applies(r.get("rank")):
+                    continue
+                try:
+                    reserved += max(0, int(r.get("quantity") or 0))
+                except (TypeError, ValueError):
+                    pass
+        return reserved
+
+    def _release_sell_inflight(
+        self, item_id: str, quantity: int, rank: Optional[int] = None
+    ) -> None:
+        """Return an in-flight sell reservation (failure / completed request)."""
+        iid = str(item_id or "")
+        try:
+            q = max(0, int(quantity or 0))
+        except (TypeError, ValueError):
+            q = 0
+        if not iid or q <= 0:
+            return
+        key = self._sell_reserve_key(iid, rank, self._item_is_rankable(iid))
+        left = int(self._wf_sell_inflight.get(key, 0) or 0) - q
+        if left > 0:
+            self._wf_sell_inflight[key] = left
+        else:
+            self._wf_sell_inflight.pop(key, None)
+
+    def _settle_sell_create(
+        self, context: Any, order: Any = None, *, ok: bool, uncertain: bool = True
+    ) -> None:
+        """Finish a new-sell reservation: it stays reserved until an authoritative
+        ``/orders/my`` response started after this outcome arrives.
+
+        Success -> ``_wf_sell_unreflected`` (by its WFM id when the POST returned one);
+        failure/timeout -> ``_wf_sell_uncertain`` because the server may have created
+        the order before the client lost the response.  Only a definitely-unsent
+        request (``uncertain=False``, e.g. no account) releases immediately.  Both
+        entries carry ``gen`` = the last own-orders request generation at settle
+        time; a response with ``seq > gen`` is authoritative and drops them.
+        0.9.x: both entries also carry ``rank`` so reservations are rank-aware.
+        """
+        if not isinstance(context, dict):
+            return
+        iid = str(context.get("item_id") or "")
+        try:
+            qty = int(context.get("quantity") or 0)
+        except (TypeError, ValueError):
+            qty = 0
+        if not iid or qty <= 0:
+            return
+        rank = self._norm_sell_rank(context.get("rank"))
+        self._release_sell_inflight(iid, qty, rank=rank)
+        gen = int(self._wf_sell_seq)
+        if ok:
+            info = order if isinstance(order, dict) else {}
+            self._wf_sell_unreflected.append(
+                {
+                    "id": str(info.get("id") or ""),
+                    "item_id": iid,
+                    "quantity": qty,
+                    "rank": rank,
+                    "gen": gen,
+                }
+            )
+        elif uncertain:
+            self._wf_sell_uncertain.append(
+                {"item_id": iid, "quantity": qty, "rank": rank, "gen": gen}
+            )
+
+    def _reject_order_action(self, action: str, message: str) -> None:
+        self.error.emit(f"Warframe.Market: {message}")
+        self._emit_order_action(action, False, message)
 
     # ------------------------------------------------------------------ Warframe.Market account (0.4.0)
     def market_account_status(self) -> dict[str, Any]:
@@ -2064,7 +4141,16 @@ class HavvFrameApp(QObject):
     def refresh_my_orders(self, quiet: bool = False) -> None:
         """0.4.0: GET /v2/orders/my in a worker thread (read-only)."""
         self._orders_quiet = bool(quiet)
-        self._market_account_work("orders", "orders_err", lambda acc: acc.my_orders())
+        # Tag every request with a generation: its response may release sell
+        # reservations settled BEFORE the request was started, never newer ones.
+        self._wf_sell_seq += 1
+        seq = self._wf_sell_seq
+        account_key = self._wf_account_key()
+        self._market_account_work(
+            "orders",
+            "orders_err",
+            lambda acc: {"seq": seq, "orders": acc.my_orders(), "account": account_key},
+        )
 
     def my_sell_orders(self) -> list[dict[str, Any]]:
         """My sell orders (newest first as returned by WFM), read-only copy."""
@@ -2096,26 +4182,48 @@ class HavvFrameApp(QObject):
         return out
 
     # ---- 0.4.3: sell-order write actions (POST/PATCH/DELETE /v2/order...) ----------
-    def _market_order_work(self, action: str, fn: Any, *, order_id: str = "") -> None:
+    def _market_order_work(
+        self,
+        action: str,
+        fn: Any,
+        *,
+        order_id: str = "",
+        context: Optional[dict[str, Any]] = None,
+    ) -> None:
         acc = self.account
         if acc is None:
+            if context:
+                # No request was sent at all -> the reservation can be freed now.
+                self._settle_sell_create(context, ok=False, uncertain=False)
             self.error.emit("Warframe.Market: аккаунт недоступен")
             self._emit_order_action(action, False, "аккаунт недоступен")
             return
 
         oid = str(order_id or "")
+        account_key = self._wf_account_key()
 
         def work() -> None:
             try:
                 result = fn(acc)
-                self._account_result.emit(
-                    "order_ok", {"action": action, "order": result, "id": oid}
-                )
+                payload: dict[str, Any] = {
+                    "action": action,
+                    "order": result,
+                    "id": oid,
+                    "account": account_key,
+                }
+                if context:
+                    payload["context"] = dict(context)
+                self._account_result.emit("order_ok", payload)
             except Exception as exc:  # noqa: BLE001 - message is user-facing
-                self._account_result.emit(
-                    "order_err",
-                    {"action": action, "message": str(exc) or type(exc).__name__, "id": oid},
-                )
+                payload = {
+                    "action": action,
+                    "message": str(exc) or type(exc).__name__,
+                    "id": oid,
+                    "account": account_key,
+                }
+                if context:
+                    payload["context"] = dict(context)
+                self._account_result.emit("order_err", payload)
 
         threading.Thread(target=work, name="havvframe-market-order", daemon=True).start()
 
@@ -2145,16 +4253,43 @@ class HavvFrameApp(QObject):
         per_trade: Optional[int] = None,
     ) -> None:
         """0.4.3: list one item for sale — ``POST /v2/order`` (worker thread)."""
+        try:
+            wanted = int(quantity)
+        except (TypeError, ValueError):
+            wanted = 0
+        # 0.9.x: rank-aware cap for mods/arcanes (unknown rank/distribution → 0,
+        # rejected locally before any POST).  Stack items keep the old aggregate cap.
+        cap = self._sellable_quantity(item_id, rank=rank)
+        if cap is not None:
+            # Never POST more copies than are actually free (foundry copies excluded).
+            wanted = min(wanted, cap)
+            if wanted <= 0:
+                message = "недостаточно предметов в инвентаре для продажи"
+                self._reject_order_action("create", message)
+                return
+        iid = str(item_id)
+        if wanted <= 0:
+            self._reject_order_action("create", "количество должно быть больше нуля")
+            return
+        # Reserve before the worker starts: a second create (or a parallel batch)
+        # must not reuse these copies while the POST is in flight / before a refresh.
+        rankable = self._item_is_rankable(iid)
+        rank_value = self._norm_sell_rank(rank)
+        reserve_key = self._sell_reserve_key(iid, rank_value, rankable)
+        self._wf_sell_inflight[reserve_key] = (
+            int(self._wf_sell_inflight.get(reserve_key, 0) or 0) + wanted
+        )
         self._market_order_work(
             "create",
             lambda acc: acc.create_sell_order(
                 item_id,
                 int(platinum),
-                int(quantity),
+                wanted,
                 visible=bool(visible),
                 rank=rank,
                 per_trade=per_trade,
             ),
+            context={"item_id": iid, "quantity": wanted, "rank": rank_value},
         )
 
     def market_update_order(
@@ -2208,28 +4343,72 @@ class HavvFrameApp(QObject):
             self.error.emit("Warframe.Market: ордер не найден — обнови список ордеров")
             return
         try:
-            sold = int(qty) if qty is not None else int(order.get("quantity") or 0)
+            order_qty = int(order.get("quantity") or 0)
         except (TypeError, ValueError):
-            sold = int(order.get("quantity") or 0)
-        sold = max(1, sold)
-        self._wf_sold_pending[oid] = {"order": order, "sold": sold}
+            order_qty = 0
+        if qty is None:
+            sold = order_qty
+        elif isinstance(qty, bool) or not isinstance(qty, int):
+            self._reject_order_action("sold", "количество проданных должно быть целым числом")
+            return
+        else:
+            sold = qty
+        if sold <= 0:
+            self._reject_order_action("sold", "количество проданных должно быть больше нуля")
+            return
+        if sold > order_qty:
+            self._reject_order_action(
+                "sold",
+                f"нельзя продать {sold} шт. — в ордере только {order_qty} шт.",
+            )
+            return
+        # Own idempotency key for THIS explicit action — never the pending
+        # observation's key: confirming an already disappeared delta and selling
+        # the still-listed copies are two different sales.  Double credit is
+        # excluded by the atomic _wf_commit_own_sale (ledger + journal + baseline
+        # + pending obsolescence in one transaction), not by a shared key.
+        sale_account = self._wf_account_key()
+        sale_key = (
+            f"wf-own-sale:{sale_account}:{oid}:{time.time_ns()}" if sale_account else ""
+        )
+        self._wf_sold_pending[oid] = {
+            "order": order,
+            "sold": sold,
+            # 0.9.x: the sold rank survives to the LedgerX write-off (order JSON
+            # carries it for mods/arcanes; missing = unknown, never assumed 0).
+            "rank": self._norm_sell_rank(order.get("rank")),
+            "sale_key": sale_key,
+            "obs_id": None,
+        }
 
         def work(acc: Any) -> dict[str, Any]:
             actual = sold
+            fresh_qty = 0
             try:
-                fresh = next(
-                    (
-                        o
-                        for o in acc.my_orders()
-                        if isinstance(o, dict) and str(o.get("id") or "") == oid
-                    ),
-                    None,
-                )
-                fresh_qty = int((fresh or {}).get("quantity") or 0)
-                if fresh_qty > 0:
-                    actual = fresh_qty
-            except Exception:  # noqa: BLE001 - не смогли обновить — работаем по кэшу
-                pass
+                fresh_orders = acc.my_orders()
+            except Exception as exc:  # noqa: BLE001 - message is user-facing
+                # Stage 6: an invalid/partial/error fresh list is NOT «the order is
+                # gone»: abort before DELETE/PATCH and before any ledger write.
+                raise ValueError(
+                    "не удалось получить свежий список ордеров WFM — повторите позже"
+                ) from exc
+            fresh = next(
+                (
+                    o
+                    for o in fresh_orders
+                    if isinstance(o, dict) and str(o.get("id") or "") == oid
+                ),
+                None,
+            )
+            fresh_qty = int((fresh or {}).get("quantity") or 0)
+            if fresh_qty > 0:
+                if sold > fresh_qty:
+                    # The cached order said more than WFM actually has now: never
+                    # delete/PATCH or credit more copies than the live order holds.
+                    raise ValueError(
+                        f"в ордере сейчас только {fresh_qty} шт. — обновите список ордеров"
+                    )
+                actual = fresh_qty
             if sold >= actual:
                 acc.delete_order(oid)
                 return {"id": oid, "mode": "full", "remaining": 0}
@@ -2263,28 +4442,50 @@ class HavvFrameApp(QObject):
                 rank = int(raw_rank) if raw_rank is not None else None
                 raw_pt = it.get("per_trade")
                 per_trade = int(raw_pt) if raw_pt is not None else None
-                clean.append(
-                    {
-                        "item_id": iid,
-                        # 0.8.3: key only goes to results (UI row identity), not to the API
-                        "key": str(it.get("key") or iid),
-                        "name": str(it.get("name") or iid),
-                        "platinum": int(it.get("platinum") or 0),
-                        "quantity": int(it.get("quantity") or 1),
-                        "visible": bool(it.get("visible", True)),
-                        "rank": rank,
-                        "per_trade": per_trade,
-                    }
-                )
+                try:
+                    quantity = int(it.get("quantity") or 1)
+                except (TypeError, ValueError):
+                    quantity = 1
+                rankable = self._item_is_rankable(iid)
+                cap = self._sellable_quantity(iid, rank=rank)
+                if cap is not None:
+                    # Clamp every line to the available copies; 0 means: no POST.
+                    quantity = min(quantity, cap)
+                line = {
+                    "item_id": iid,
+                    # 0.8.3: key only goes to results (UI row identity), not to the API
+                    "key": str(it.get("key") or iid),
+                    "name": str(it.get("name") or iid),
+                    "platinum": int(it.get("platinum") or 0),
+                    "quantity": quantity,
+                    "visible": bool(it.get("visible", True)),
+                    "rank": rank,
+                    "per_trade": per_trade,
+                }
+                # Lines of the same item in ONE batch must share the available
+                # copies: each positive quantity is reserved before the next
+                # _sellable_quantity call (which subtracts it).
+                if quantity > 0:
+                    reserve_key = self._sell_reserve_key(iid, rank, rankable)
+                    self._wf_sell_inflight[reserve_key] = (
+                        int(self._wf_sell_inflight.get(reserve_key, 0) or 0) + quantity
+                    )
+                clean.append(line)
             except (TypeError, ValueError):
                 continue
         if not clean:
             return
         acc = self.account
         if acc is None:
+            for it in clean:
+                self._release_sell_inflight(
+                    it["item_id"], it["quantity"], rank=it.get("rank")
+                )
             self.error.emit("Warframe.Market: аккаунт недоступен")
             self.batch_sell_done.emit([])
             return
+
+        batch_account = self._wf_account_key()
 
         def work() -> None:
             results: list[dict[str, Any]] = []
@@ -2296,6 +4497,21 @@ class HavvFrameApp(QObject):
                     pass
                 if i:
                     time.sleep(0.35)  # stay below the WFM write rate limit (~3 req/s)
+                if int(it["quantity"]) <= 0:
+                    # Pending-only / not owned: fail the line locally, never call WFM.
+                    results.append(
+                        {
+                            "item_id": it["item_id"],
+                            "key": it["key"],
+                            "rank": it["rank"],
+                            "name": it["name"],
+                            "ok": False,
+                            "quantity": it["quantity"],
+                            "message": "недостаточно предметов в инвентаре для продажи",
+                            "order": None,
+                        }
+                    )
+                    continue
                 try:
                     order = acc.create_sell_order(
                         it["item_id"],
@@ -2312,6 +4528,7 @@ class HavvFrameApp(QObject):
                             "rank": it["rank"],
                             "name": it["name"],
                             "ok": True,
+                            "quantity": it["quantity"],
                             "message": "",
                             "order": order,
                         }
@@ -2324,11 +4541,14 @@ class HavvFrameApp(QObject):
                             "rank": it["rank"],
                             "name": it["name"],
                             "ok": False,
+                            "quantity": it["quantity"],
                             "message": str(exc) or type(exc).__name__,
                             "order": None,
                         }
                     )
-            self._account_result.emit("batch_sell", {"results": results})
+            self._account_result.emit(
+                "batch_sell", {"results": results, "account": batch_account}
+            )
 
         threading.Thread(target=work, name="havvframe-batch-sell", daemon=True).start()
 
@@ -2381,6 +4601,7 @@ class HavvFrameApp(QObject):
         if action == "cancel_all":
             # 0.6.4: наше снятие — не продажа (см. _ledger_wf_orders_changed).
             self._wf_delete_pending.update(ids)
+        bulk_account = self._wf_account_key()
 
         def work() -> None:
             ok_ids: list[str] = []
@@ -2412,6 +4633,7 @@ class HavvFrameApp(QObject):
                     "gone_ids": gone_ids,
                     "failed": failed,
                     "total": total,
+                    "account": bulk_account,
                 },
             )
 
@@ -2479,12 +4701,43 @@ class HavvFrameApp(QObject):
 
         threading.Thread(target=work, name="havvframe-price-refresh", daemon=True).start()
 
+    def _wf_reset_account_memory(self) -> None:
+        """Login/logout/account switch: drop in-memory orders, reserves and generations.
+
+        Persistent WFM observations/baselines are NOT deleted — they belong to the
+        stable WFM user id and are reloaded on the next refresh of that account.
+        """
+        self._my_orders = []
+        self._orders_fetched_at = None
+        # Any own-orders request still in flight predates this account switch.
+        self._wf_orders_applied_seq = max(self._wf_orders_applied_seq, self._wf_sell_seq)
+        self._wf_sell_inflight.clear()
+        self._wf_sell_unreflected.clear()
+        self._wf_sell_uncertain.clear()
+        self._wf_order_removed.clear()
+        self._wf_delete_pending.clear()
+        self._wf_sold_pending.clear()
+        self._wf_update_expected.clear()
+        self._wf_pending_notified.clear()
+
+    def _wf_result_for_current_account(self, data: object) -> bool:
+        """True for legacy untagged results, or a result tagged with the current id."""
+        if not isinstance(data, dict) or "account" not in data:
+            return True
+        return str(data.get("account") or "") == self._wf_account_key()
+
     def _handle_account_result(self, kind: str, data: object) -> None:
         if self._shutdown:
             return
         quiet = self._orders_quiet
         self._orders_quiet = False
+        if kind in ("orders", "order_ok", "order_err", "batch_sell", "orders_bulk"):
+            if not self._wf_result_for_current_account(data):
+                # A late response from the previous account (or after logout).
+                log.debug("market account: %s result for another account ignored", kind)
+                return
         if kind == "login_ok":
+            self._wf_reset_account_memory()
             self._account_user = dict(data) if isinstance(data, dict) else {}
             user = self._account_user
             log.info("market account: signed in as %s", user.get("ingame_name") or "?")
@@ -2511,6 +4764,27 @@ class HavvFrameApp(QObject):
                         pass
                     else:
                         self._wf_order_removed.add(oid)
+                        key = self._wf_account_key()
+                        if key:
+                            try:
+                                self._wf_store.mark_own_removed(key, oid)
+                            except Exception as exc:  # noqa: BLE001 - visible DB error
+                                log.error("wf own-delete baseline update failed", exc_info=True)
+                                self.error.emit(
+                                    f"Warframe.Market: наблюдения WFM не обновлены: {exc}"
+                                )
+            if action == "update":
+                key = self._wf_account_key()
+                if key and oid and oid in self._wf_update_expected:
+                    try:
+                        exp_qty = int(self._wf_update_expected.get(oid))
+                        self._wf_store.mark_own_updated(key, oid, exp_qty, now=time.time())
+                        self._wf_update_expected.pop(oid, None)
+                    except Exception as exc:  # noqa: BLE001 - visible DB error
+                        log.error("wf own-update baseline update failed", exc_info=True)
+                        self.error.emit(
+                            f"Warframe.Market: наблюдения WFM не обновлены: {exc}"
+                        )
             if action == "sold":
                 # 0.6.10: pending/итог — по id конкретного ордера (параллельные «Продано» не путаются).
                 if not oid and self._wf_sold_pending:
@@ -2520,17 +4794,56 @@ class HavvFrameApp(QObject):
                     try:
                         order = pend.get("order") or {}
                         sold = int(pend.get("sold") or 0)
-                        if str(info.get("mode") or "full") == "partial":
-                            try:
-                                self._wf_update_expected[oid] = int(info.get("remaining") or 0)
-                            except (TypeError, ValueError):
-                                pass
-                        else:
-                            self._wf_order_removed.add(oid)
-                        if sold > 0:
-                            self._ledger_wf_sale(order, sold, explicit=True)
+                        mode = str(info.get("mode") or "full")
+                        remaining = (
+                            max(0, int(info.get("remaining") or 0)) if mode == "partial" else 0
+                        )
+                        key = self._wf_account_key()
+                        committed = True
+                        if sold > 0 and key:
+                            # One transaction: ledger sale + wf_sale_applied + baseline
+                            # (remaining/0) + pending obsolescence.  No window in which
+                            # a later confirm could credit the same sale twice.
+                            committed = self._wf_commit_own_sale(
+                                key,
+                                order,
+                                sold,
+                                rank=pend.get("rank"),
+                                remaining=remaining,
+                                sale_key=str(pend.get("sale_key") or ""),
+                                obs_id=pend.get("obs_id"),
+                            )
+                        elif sold > 0:
+                            # Legacy keyless path (no stable WFM account id): keep the
+                            # old explicit ledger-only write, no persistent baseline.
+                            if mode == "partial":
+                                try:
+                                    self._wf_update_expected[oid] = remaining
+                                except (TypeError, ValueError):
+                                    pass
+                            else:
+                                self._wf_order_removed.add(oid)
+                            self._ledger_wf_sale(
+                                order, sold, explicit=True, rank=pend.get("rank")
+                            )
+                        if committed and key:
+                            # In-memory hints only after the commit: a rolled-back
+                            # explicit sale must not tombstone the order and hide the
+                            # still-pending observation from a later poll.
+                            if mode == "partial":
+                                try:
+                                    self._wf_update_expected[oid] = remaining
+                                except (TypeError, ValueError):
+                                    pass
+                            else:
+                                self._wf_order_removed.add(oid)
                     except Exception:  # noqa: BLE001
                         log.debug("wf explicit sale handling failed", exc_info=True)
+            context = payload.get("context")
+            if action == "create" and isinstance(context, dict):
+                # The POST succeeded: keep the copies reserved until /orders/my
+                # confirms the new order (then it is counted from _my_orders).
+                self._settle_sell_create(context, info, ok=True)
             self._emit_order_action(action, True, "")
             if action != "sold":
                 # 0.6.10: у «Продано» уже есть подробный notice (и «цель выполнена») —
@@ -2559,11 +4872,43 @@ class HavvFrameApp(QObject):
                     self._wf_update_expected.pop(oid, None)
                 else:
                     self._wf_update_expected.clear()
+            after_create_failure = action == "create"
+            if after_create_failure:
+                context = payload.get("context")
+                if isinstance(context, dict):
+                    # A timeout may hide a server-side created order: keep the
+                    # copies reserved until /orders/my (requested below) answers.
+                    self._settle_sell_create(context, ok=False)
             self.error.emit(f"Warframe.Market: {message}")
             self._emit_order_action(action, False, message)
+            if after_create_failure:
+                # Never retry the POST here; only read the authoritative list.
+                self.refresh_my_orders(quiet=True)
         elif kind == "batch_sell":
             payload = data if isinstance(data, dict) else {}
             results = payload.get("results") if isinstance(payload.get("results"), list) else []
+            uncertain = False
+            for r in results:
+                if not isinstance(r, dict):
+                    continue
+                # Every line with a positive quantity was reserved before its POST;
+                # turn successes into "unreflected" orders and failures into
+                # "uncertain" ones (a timeout may hide a server-created order).
+                try:
+                    reserved_qty = int(r.get("quantity") or 0)
+                except (TypeError, ValueError):
+                    reserved_qty = 0
+                if not r.get("ok") and reserved_qty > 0:
+                    uncertain = True
+                self._settle_sell_create(
+                    {
+                        "item_id": r.get("item_id"),
+                        "quantity": r.get("quantity"),
+                        "rank": r.get("rank"),
+                    },
+                    r.get("order"),
+                    ok=bool(r.get("ok")),
+                )
             ok_n = sum(1 for r in results if isinstance(r, dict) and r.get("ok"))
             bad = [r for r in results if isinstance(r, dict) and not r.get("ok")]
             log.info("market account: batch sell — %d of %d ok", ok_n, len(results))
@@ -2580,6 +4925,8 @@ class HavvFrameApp(QObject):
                 pass
             if ok_n:
                 self.refresh_my_orders()
+            elif uncertain:
+                self.refresh_my_orders(quiet=True)
             return
         elif kind == "orders_bulk":
             payload = data if isinstance(data, dict) else {}
@@ -2594,10 +4941,19 @@ class HavvFrameApp(QObject):
             ok_n = len(ok_ids)
             if action == "cancel_all":
                 # Как market_delete_order/order_ok: снятые нами ордера не считаются продажей.
+                bulk_key = self._wf_account_key()
                 for oid in ok_ids:
                     self._wf_delete_pending.discard(oid)
                     if oid not in gone_ids:
                         self._wf_order_removed.add(oid)
+                        if bulk_key:
+                            try:
+                                self._wf_store.mark_own_removed(bulk_key, oid)
+                            except Exception as exc:  # noqa: BLE001 - visible DB error
+                                log.error("wf bulk-delete baseline update failed", exc_info=True)
+                                self.error.emit(
+                                    f"Warframe.Market: наблюдения WFM не обновлены: {exc}"
+                                )
                 for f in failed:
                     self._wf_delete_pending.discard(str(f.get("id") or ""))
             verb = "скрыто" if action == "hide_all" else "отменено"
@@ -2633,18 +4989,81 @@ class HavvFrameApp(QObject):
             return
         elif kind == "logout":
             self._account_user = None
-            self._my_orders = []
-            self._orders_fetched_at = None
+            self._wf_reset_account_memory()
             self.notice.emit("Warframe.Market: выход выполнен")
         elif kind == "orders":
-            new_orders = [o for o in data if isinstance(o, dict)] if isinstance(data, list) else []
-            # 0.6.4: сравнить с прошлым списком — исчез/уменьшился sell-ордер = продажа.
+            has_seq = isinstance(data, dict) and "seq" in data
+            if isinstance(data, dict):
+                raw_orders = data.get("orders")
+                try:
+                    resp_seq = int(data.get("seq") or 0) if has_seq else 0
+                except (TypeError, ValueError):
+                    resp_seq = 0
+            else:
+                raw_orders = data
+                resp_seq = 0
+            if not has_seq:
+                # Legacy direct-list responses (old callers / tests) carry no seq:
+                # apply them as the newest answer and keep the request counter ahead
+                # so real refreshes issued later still apply.
+                self._wf_sell_seq = max(self._wf_sell_seq, self._wf_orders_applied_seq) + 1
+                resp_seq = self._wf_sell_seq
+            if resp_seq <= self._wf_orders_applied_seq:
+                # A newer response was already applied; this slow poll is stale.
+                # Ignore it entirely: no _my_orders/_orders_fetched_at change and
+                # no sale detection (otherwise a false sale and freed copies).
+                log.debug(
+                    "stale own-orders response ignored (seq %s <= %s)",
+                    resp_seq,
+                    self._wf_orders_applied_seq,
+                )
+                return
+            # The full list is the ONLY basis for a diff: validate every record
+            # before touching _my_orders / baselines / observations.
             try:
-                self._ledger_wf_orders_changed(new_orders)
-            except Exception:  # noqa: BLE001
-                log.debug("wf orders change handling failed", exc_info=True)
+                new_orders = validate_orders_list(raw_orders)
+            except MarketAccountError as exc:
+                # Consume the generation (a late older poll must not apply later)
+                # but change nothing else: orders, baselines, reservations, ledger.
+                self._wf_orders_applied_seq = resp_seq
+                log.error("invalid own-orders payload ignored: %s", exc)
+                if not quiet:
+                    self.error.emit(f"Warframe.Market: {exc}")
+                return
+            self._wf_orders_applied_seq = resp_seq
+            key = self._wf_account_key()
+            try:
+                if key:
+                    # Stage 6: persistent baseline/pending only — NEVER auto-credit.
+                    self._ledger_wf_orders_changed(new_orders)
+                else:
+                    # No stable WFM user id: show the orders in memory, but do not
+                    # persist and do not diff (a nickname/slug is not an account key).
+                    self._wf_legacy_orders_hooks(new_orders)
+            except Exception as exc:  # noqa: BLE001
+                log.error("wf orders reconcile failed", exc_info=True)
+                if not quiet:
+                    self.error.emit(
+                        f"Warframe.Market: не удалось сохранить наблюдения WFM: {exc}"
+                    )
+                return
             self._my_orders = new_orders
             self._orders_fetched_at = int(time.time())
+            # A list requested AFTER the create outcome is authoritative: a
+            # listed order is now counted from _my_orders, an absent one was
+            # sold/removed before the first refresh, and a POST returning no
+            # id is still safe to drop.  Older responses (seq <= gen) never
+            # release reservations settled after they were requested.
+            self._wf_sell_unreflected = [
+                r
+                for r in self._wf_sell_unreflected
+                if not (isinstance(r, dict) and int(r.get("gen") or 0) < resp_seq)
+            ]
+            self._wf_sell_uncertain = [
+                r
+                for r in self._wf_sell_uncertain
+                if not (isinstance(r, dict) and int(r.get("gen") or 0) < resp_seq)
+            ]
             log.info("market account: %d own orders", len(self._my_orders))
         elif kind == "orders_err":
             log.info("market account: own orders failed")
@@ -2655,6 +5074,17 @@ class HavvFrameApp(QObject):
 
     def refresh_inventory(self) -> None:
         """Force a re-read of the AlecaFrame cache (user button)."""
+        if self.inventory_mode() == "ledgerx":
+            # Do not read the AlecaFrame cache or rewrite the archive in ledgerx: just
+            # re-project the live ledger book (snapshot + inventory_changed signal).
+            try:
+                self._apply_inventory_view()
+            except Exception:  # noqa: BLE001
+                pass
+            self.notice.emit(
+                "LedgerX: инвентарь обновлён из книги учёта (кэш AlecaFrame не используется)"
+            )
+            return
 
         def work() -> None:
             try:
@@ -2670,6 +5100,11 @@ class HavvFrameApp(QObject):
 
     def import_inventory_file(self, path: str | Path) -> None:
         """Manual JSON import (raw inventory JSON or AlecaFrame envelope)."""
+        if self.inventory_mode() == "ledgerx":
+            self.notice.emit(
+                "Режим LedgerX: импорт отключён — сырой архив AlecaFrame не изменён"
+            )
+            return
         try:
             raw = Path(path).read_bytes()
         except OSError as exc:
@@ -3073,6 +5508,42 @@ class HavvFrameApp(QObject):
             inv = self.inventory.summary()
         except Exception:  # noqa: BLE001
             inv = {"loaded": False}
+        # 0.9.x: platinum is the live ledger wallet in both inventory modes (the shadow
+        # ledger receives the same Aleca snapshots), so the profile shows the same
+        # number as the report; the raw Aleca archive is not touched.
+        try:
+            wallet = self.ledger.wallet_state()
+            inv = dict(inv)
+            conflict = wallet.get("conflict")
+            known_conflict = isinstance(conflict, dict)
+            # Stage 7: the conflict flag/reason are always present, even when the
+            # live amount is unknown (e.g. invalid_wallet) — the profile shows the
+            # amber "не сверён" badge instead of silently hiding the problem.
+            inv["platinum_as_of"] = wallet.get("as_of")
+            inv["platinum_source"] = wallet.get("source")
+            inv["platinum_confidence"] = wallet.get("confidence")
+            inv["wallet_conflict"] = known_conflict
+            inv["wallet_conflict_reason"] = (
+                str(conflict.get("reason") or "") if known_conflict else ""
+            )
+            anchor = wallet.get("anchor")
+            inv["wallet_conflict_can_ack"] = bool(
+                known_conflict
+                and isinstance(anchor, dict)
+                and anchor.get("amount") is not None
+            )
+            inv["platinum"] = wallet.get("amount")
+            inv["loaded"] = bool(inv.get("loaded") or wallet.get("amount") is not None)
+            try:
+                inv["profile_reconcile"] = self.ledger.profile_reconcile_status()
+            except Exception:  # noqa: BLE001
+                inv["profile_reconcile"] = None
+            try:
+                inv["foundry_reconcile"] = self.ledger.foundry_reconcile_status()
+            except Exception:  # noqa: BLE001
+                inv["foundry_reconcile"] = None
+        except Exception:  # noqa: BLE001
+            pass
         aleca = (
             self._aleca_watcher.status()
             if self._aleca_watcher is not None

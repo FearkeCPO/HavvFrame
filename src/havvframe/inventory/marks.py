@@ -3,10 +3,12 @@
 ``compute_marks(item, snapshot, catalog) -> ItemMarks`` implements the rules from
 docs/research/market-data.md §6.3:
 
-* **Уже есть** - stacks for parts/resources; ``Recipes`` for blueprints; crafted
-  warframe components from ``MiscItems`` via ``recipe_products``; ``Upgrades`` +
+* **Уже есть** - *available* stacks (raw stack minus every ``PendingRecipes`` row
+  reserving that blueprint) for parts/resources/blueprints; crafted warframe
+  components from ``MiscItems`` via ``recipe_products``; ``Upgrades`` +
   ``RawUpgrades`` for mods (Requiem mods); ``relic_counts`` for relic items (summed
-  over all refinement tiers).
+  over all refinement tiers).  Pending copies are not owned but still count as
+  «В кузнице».
 * **В кузнице** - ``PendingRecipes[].ItemType == item.game_ref`` (main *and*
   component blueprints); set-level pending parts are reported in ``set_label`` /
   ``summary_lines`` ("Сет почти собран; в кузнице: ..." / "В кузнице: ...").
@@ -33,6 +35,7 @@ import math
 from typing import Any, Iterable, Mapping
 
 from ..core.models import InventorySnapshot, ItemMarks
+from .rankable import is_rankable_item
 
 __all__ = [
     "compute_marks",
@@ -164,7 +167,6 @@ def compute_marks(
             marks.summary_lines = [marks.owned_label]
         return marks
 
-    stacks = snapshot.stacks
     pending = snapshot.pending
     equipment = snapshot.equipment
 
@@ -179,7 +181,10 @@ def compute_marks(
     root_ref = str(set_row.get("game_ref") or "") if set_row else ""
 
     # -- owned counts --------------------------------------------------------------
-    bp_count = int(stacks.get(game_ref, 0)) if is_blueprint else 0
+    # Available copies (raw stack minus every foundry row reserving that ref).  The
+    # snapshot's raw ``stacks`` stay untouched for LedgerX; pending copies are not
+    # owned but still make the item «В кузнице».
+    bp_count = int(snapshot.available_count(game_ref)) if is_blueprint else 0
     comp_built = 0
     if is_blueprint and game_ref:
         try:
@@ -192,12 +197,15 @@ def compute_marks(
         if product is not None and set_row is not None:
             product_ref = str(product.get("product_game_ref") or "")
             if product_ref and product_ref != game_ref and product_ref != root_ref:
-                comp_built = int(stacks.get(product_ref, 0))
-    upgrade_count = int(snapshot.upgrades.get(game_ref, 0)) if is_mod else 0
+                comp_built = int(snapshot.available_count(product_ref))
+    # Mods/rivens AND arcanes live in the upgrades section: owned copies come
+    # from the aggregate total regardless of a known/unknown rank breakdown.
+    counts_upgrades = is_mod or is_rankable_item(item_dict)
+    upgrade_count = int(snapshot.upgrades.get(game_ref, 0)) if counts_upgrades else 0
     if is_blueprint:
         owned_total = bp_count + comp_built
     else:
-        owned_total = int(stacks.get(game_ref, 0)) + upgrade_count
+        owned_total = int(snapshot.available_count(game_ref)) + upgrade_count
     pending_own = bool(game_ref) and game_ref in pending
 
     # -- item-level labels ---------------------------------------------------------
@@ -263,7 +271,7 @@ def compute_marks(
         present = 0
         for part in parts:
             part_ref = str(part.get("game_ref") or "")
-            part_have = int(stacks.get(part_ref, 0)) if part_ref else 0
+            part_have = int(snapshot.available_count(part_ref)) if part_ref else 0
             if part_ref and bool(part.get("is_blueprint")):
                 try:
                     part_product = catalog.recipe_product(part_ref)
@@ -272,7 +280,7 @@ def compute_marks(
                 if part_product is not None:
                     prod_ref = str(part_product.get("product_game_ref") or "")
                     if prod_ref and prod_ref != part_ref and prod_ref != root_ref:
-                        part_have += int(stacks.get(prod_ref, 0))
+                        part_have += int(snapshot.available_count(prod_ref))
             need = int(part.get("qty_required") or 1)
             part_pending = bool(part_ref) and part_ref in pending
             have_enough = part_have >= need

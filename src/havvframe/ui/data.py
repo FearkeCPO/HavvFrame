@@ -52,35 +52,112 @@ def _row(r: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def inventory_rows(db: Any, tab: str) -> list[dict[str, Any]]:
-    """Owned rows for one Inventory tab (prime junk / mods / arcanes / items)."""
+def _table_exists(db: Any, name: str) -> bool:
+    try:
+        return (
+            db.query_one(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+            )
+            is not None
+        )
+    except Exception:  # noqa: BLE001 - legacy / test doubles may lack query_one
+        return False
+
+
+def inventory_rows(db: Any, tab: str, *, mode: str = "alecaframe") -> list[dict[str, Any]]:
+    """Owned rows for one Inventory tab (prime junk / mods / arcanes / items).
+
+    ``mode="ledgerx"`` reads the live LedgerX book (``ledger_state``) instead of the
+    AlecaFrame/import archive in ``inventory_*``.  Upgrade ranks come only from
+    ``ledger_upgrade_ranks`` (the archive's ``inventory_upgrade_levels`` must never
+    leak into this view).  A ref with an aggregate count but no rank rows has an
+    unknown breakdown (``ranks_known=False``), never an assumed rank 0.
+    """
+    ledgerx = str(mode or "").lower() == "ledgerx"
+    if ledgerx and not _table_exists(db, "ledger_state"):
+        return []
     if tab in ("mods", "arcanes"):
         where = _MODS_WHERE if tab == "mods" else _ARCANES_WHERE
-        rows = db.query(
-            "SELECT i.id, i.ru_name, i.slug, i.ducats, i.category, i.game_ref, i.icon, i.thumb, i.sub_icon, "
-            "SUM(u.item_count) AS cnt "
-            "FROM inventory_upgrades u JOIN items i ON i.game_ref = u.game_ref "
-            f"WHERE {where} GROUP BY i.id ORDER BY cnt DESC, i.ru_name"
-        )
+        if ledgerx:
+            rows = db.query(
+                "SELECT i.id, i.ru_name, i.slug, i.ducats, i.category, i.game_ref, i.icon, i.thumb, i.sub_icon, "
+                "SUM(u.qty) AS cnt "
+                "FROM ledger_state u JOIN items i ON i.game_ref = u.ref "
+                f"WHERE u.section = 'upgrade' AND {where} "
+                "GROUP BY i.id ORDER BY cnt DESC, i.ru_name"
+            )
+        else:
+            rows = db.query(
+                "SELECT i.id, i.ru_name, i.slug, i.ducats, i.category, i.game_ref, i.icon, i.thumb, i.sub_icon, "
+                "SUM(u.item_count) AS cnt "
+                "FROM inventory_upgrades u JOIN items i ON i.game_ref = u.game_ref "
+                f"WHERE {where} GROUP BY i.id ORDER BY cnt DESC, i.ru_name"
+            )
     else:
         where = _PRIME_WHERE if tab == "prime" else _ITEMS_WHERE
+        # Available copies = raw stack minus the foundry rows reserving that ref.
+        # inventory_pending_counts is the multiplicity-aware source; an old DB (or a
+        # test double) without it falls back to counting inventory_pending rows.
+        if ledgerx:
+            stack_src = (
+                "(SELECT ref AS game_ref, qty AS item_count FROM ledger_state "
+                "WHERE section = 'stack')"
+            )
+            counts_src = (
+                "(SELECT ref AS recipe_game_ref, qty AS item_count FROM ledger_state "
+                "WHERE section = 'pending_count')"
+            )
+            pending_src = (
+                "(SELECT ref AS recipe_game_ref FROM ledger_state WHERE section = 'pending')"
+            )
+            has_counts = has_pending = True
+        else:
+            stack_src = "inventory_stacks"
+            counts_src = "inventory_pending_counts"
+            pending_src = "inventory_pending"
+            has_counts = _table_exists(db, "inventory_pending_counts")
+            has_pending = _table_exists(db, "inventory_pending")
+        joins: list[str] = []
+        reserved = "0"
+        if has_counts:
+            joins.append(f"LEFT JOIN {counts_src} p ON p.recipe_game_ref = s.game_ref")
+            reserved = "COALESCE(p.item_count, 0)"
+        if has_pending:
+            joins.append(
+                f"LEFT JOIN (SELECT recipe_game_ref, COUNT(*) AS n FROM {pending_src} "
+                "GROUP BY recipe_game_ref) lp ON lp.recipe_game_ref = s.game_ref"
+            )
+            if reserved == "0":
+                reserved = "COALESCE(lp.n, 0)"
+            else:
+                reserved = f"COALESCE(NULLIF({reserved}, 0), lp.n, 0)"
         rows = db.query(
             "SELECT i.id, i.ru_name, i.slug, i.ducats, i.category, i.game_ref, i.icon, i.thumb, i.sub_icon, "
-            "SUM(s.item_count) AS cnt "
-            "FROM inventory_stacks s JOIN items i ON i.game_ref = s.game_ref "
-            f"WHERE {where} GROUP BY i.id ORDER BY cnt DESC, i.ru_name"
+            f"SUM(MAX(s.item_count - {reserved}, 0)) AS cnt "
+            f"FROM {stack_src} s JOIN items i ON i.game_ref = s.game_ref "
+            + " ".join(joins)
+            + f" WHERE {where} GROUP BY i.id HAVING cnt > 0 ORDER BY cnt DESC, i.ru_name"
         )
     out = [_row(r) for r in rows]
     if tab == "items":
         # leftovers held in the upgrades tables (e.g. an augment blueprint that
         # AlecaFrame stores in Upgrades, category 'prime_part') — merge by id.
-        extra = db.query(
-            "SELECT i.id, i.ru_name, i.slug, i.ducats, i.category, i.game_ref, i.icon, i.thumb, i.sub_icon, "
-            "SUM(u.item_count) AS cnt "
-            "FROM inventory_upgrades u JOIN items i ON i.game_ref = u.game_ref "
-            "WHERE i.category NOT IN ('mod','riven') "
-            "AND i.game_ref NOT LIKE '%CosmeticEnhancers%' GROUP BY i.id"
-        )
+        if ledgerx:
+            extra = db.query(
+                "SELECT i.id, i.ru_name, i.slug, i.ducats, i.category, i.game_ref, i.icon, i.thumb, i.sub_icon, "
+                "SUM(u.qty) AS cnt "
+                "FROM ledger_state u JOIN items i ON i.game_ref = u.ref "
+                "WHERE u.section = 'upgrade' AND i.category NOT IN ('mod','riven') "
+                "AND i.game_ref NOT LIKE '%CosmeticEnhancers%' GROUP BY i.id"
+            )
+        else:
+            extra = db.query(
+                "SELECT i.id, i.ru_name, i.slug, i.ducats, i.category, i.game_ref, i.icon, i.thumb, i.sub_icon, "
+                "SUM(u.item_count) AS cnt "
+                "FROM inventory_upgrades u JOIN items i ON i.game_ref = u.game_ref "
+                "WHERE i.category NOT IN ('mod','riven') "
+                "AND i.game_ref NOT LIKE '%CosmeticEnhancers%' GROUP BY i.id"
+            )
         by_id = {r["id"]: r for r in out}
         for r in extra:
             row = _row(r)
@@ -91,35 +168,53 @@ def inventory_rows(db: Any, tab: str) -> list[dict[str, Any]]:
                 by_id[row["id"]] = row
                 out.append(row)
         out.sort(key=lambda r: (-int(r.get("count") or 0), r.get("ru_name") or ""))
-    if tab == "arcanes":
-        _attach_arcane_ranks(db, out)
+    if tab == "arcanes" or (ledgerx and tab == "mods"):
+        _attach_arcane_ranks(db, out, levels=not ledgerx, ledgerx=ledgerx)
     return out
 
 
-def _attach_arcane_ranks(db: Any, rows: list[dict[str, Any]]) -> None:
+def _attach_arcane_ranks(
+    db: Any, rows: list[dict[str, Any]], *, levels: bool = True, ledgerx: bool = False
+) -> None:
     """0.3.14: per-level copy counts for arcane rows (``ranks`` / ``rank`` / ``max_rank``).
 
     ``inventory_upgrade_levels`` is filled from ``Upgrades[].UpgradeFingerprint``
     (``{"lvl": N}`` = arcane rank, 0..5; ``RawUpgrades`` stacks are level 0).
-    Tolerates a DB that predates the table (no levels → no badge, rank 0).
+    Archive mode tolerates a DB that predates the table (no levels → no badge,
+    rank 0 — the historical contract).  In ``ledgerx`` mode the levels come ONLY
+    from ``ledger_upgrade_ranks``; an aggregate ref without rank rows is marked
+    ``ranks_known=False`` with ``rank=None`` (never shown/sold as rank 0).
     """
-    try:
-        level_rows = db.query(
-            "SELECT game_ref, level, SUM(item_count) AS cnt FROM inventory_upgrade_levels "
-            "GROUP BY game_ref, level"
-        )
-    except Exception:
-        level_rows = []
+    level_rows: list[dict[str, Any]] = []
+    if ledgerx:
+        try:
+            level_rows = db.query(
+                "SELECT ref, rank, qty AS cnt FROM ledger_upgrade_ranks"
+            )
+        except Exception:  # noqa: BLE001 - old ledger without the rank table = unknown
+            level_rows = []
+    elif levels:
+        try:
+            level_rows = db.query(
+                "SELECT game_ref, level, SUM(item_count) AS cnt FROM inventory_upgrade_levels "
+                "GROUP BY game_ref, level"
+            )
+        except Exception:
+            level_rows = []
     by_ref: dict[str, dict[int, int]] = {}
     for r in level_rows:
-        ref = str(r.get("game_ref") or "")
+        ref = str((r.get("ref") if ledgerx else r.get("game_ref")) or "")
         if not ref:
             continue
+        raw_lvl = r.get("rank") if ledgerx else r.get("level")
         try:
-            lvl = int(r.get("level") or 0)
+            lvl = int(raw_lvl if raw_lvl is not None else 0)
         except (TypeError, ValueError):
             lvl = 0
-        by_ref.setdefault(ref, {})[lvl] = int(r.get("cnt") or 0)
+        cnt = int(r.get("cnt") or 0)
+        if ledgerx and cnt <= 0:
+            continue
+        by_ref.setdefault(ref, {})[lvl] = by_ref.setdefault(ref, {}).get(lvl, 0) + cnt
     max_rank: dict[str, int] = {}
     try:
         for r in db.query(
@@ -133,8 +228,15 @@ def _attach_arcane_ranks(db: Any, rows: list[dict[str, Any]]) -> None:
     for row in rows:
         ref = str(row.get("game_ref") or "")
         levels = by_ref.get(ref) or {}
-        row["ranks"] = {int(k): int(v) for k, v in levels.items()}
-        row["rank"] = max(levels) if levels else 0
+        if ledgerx:
+            total = int(row.get("count") or 0)
+            known = bool(levels) and sum(levels.values()) == total
+            row["ranks"] = {int(k): int(v) for k, v in levels.items()} if known else {}
+            row["rank"] = max(levels) if known else None
+            row["ranks_known"] = known
+        else:
+            row["ranks"] = {int(k): int(v) for k, v in levels.items()}
+            row["rank"] = max(levels) if levels else 0
         mr = max_rank.get(ref)
         row["max_rank"] = int(mr) if mr is not None else None
 
@@ -155,8 +257,12 @@ def arcane_cells(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     * one cell per rank with ``count > 0``; ``count`` = copies of exactly that rank;
     * ``max_rank`` comes from ``items.max_rank``; ``None`` → 5 (same default the
       pricing layer uses); ``rank >= max_rank`` → ``is_maxed``;
-    * ``ranks`` empty (old DB without upgrade levels) → one cell: ``rank=0``,
-      ``is_maxed=False``, ``key=id``, ``count=row["count"]``;
+     * ``ranks`` empty (old DB without upgrade levels) → one cell: ``rank=0``,
+       ``is_maxed=False``, ``key=id``, ``count=row["count"]`` (archive legacy
+       contract);
+     * ``ranks_known=False`` (LedgerX aggregate without rank rows) → one cell
+       with ``rank=None``, ``ranks={}``, ``ranks_known=False``, ``key=id`` and
+       ``count=total``.  It is never priced, selected, or sold as rank 0;
     * ``total_count`` = copies of the whole item (for «По количеству» grouping);
     * ``all_ranks`` = the original ``{rank: copies}`` (for the «Копии: …» tooltip);
     * every other field of the source row (``ru_name``, ``id``, ``slug``, ``icon``,
@@ -189,6 +295,23 @@ def arcane_cells(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         total = int(row.get("count") or 0)
         if not ranks:
             cell = dict(row)
+            if row.get("ranks_known") is False or (
+                "is_maxed" in row and row.get("rank") is None
+            ):
+                cell.update(
+                    {
+                        "key": str(row.get("id") or ""),
+                        "rank": None,
+                        "is_maxed": False,
+                        "ranks_known": False,
+                        "max_rank": mr,
+                        "total_count": total,
+                        "all_ranks": {},
+                        "ranks": {},
+                    }
+                )
+                out.append(cell)
+                continue
             cell.update(
                 {
                     "key": str(row.get("id") or ""),

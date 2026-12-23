@@ -3890,3 +3890,38 @@ def test_m1_about_links_block_buttons(new_window, monkeypatch):
         rec.urls.clear()
         matches[0].click()
         assert rec.strings() == [QUrl(url).toString()], title
+
+
+def test_money_views_refresh_on_status_change_not_on_status_tick(new_window, qapp, monkeypatch):
+    """0.9.x: the 1 Hz status timer must not rescan the platinum report; status_changed does."""
+    w = new_window
+    ctrl = w._controller
+    zero = {"from": 0, "to": 0, "earned": 0, "spent": 0, "net": 0, "count": 0,
+            "categories": {}, "top": []}
+    report = {
+        "ts": 0, "today": dict(zero), "week": dict(zero), "month": dict(zero),
+        "all_time": dict(zero), "series": [], "recent": [], "has_data": False,
+        "balance_now": 125,
+    }
+    ctrl.platinum_report_data = report
+    w.show_page("report")
+    page = w._report_page
+    assert "125" in page._balance_now_label.text()
+    calls: list[int] = []
+    real = ctrl.platinum_report
+    monkeypatch.setattr(ctrl, "platinum_report", lambda: calls.append(1) or real())
+    # a 1 Hz status tick must not trigger the expensive platinum report refresh
+    w._refresh_status()
+    assert calls == []
+    # an actual controller status change still refreshes the open report
+    report["balance_now"] = 130
+    ctrl.status_changed.emit()
+    qapp.processEvents()
+    assert calls and "130" in page._balance_now_label.text()
+    # live unknown (wallet present) must not show the old snapshot end as «сейчас»
+    report["wallet"] = {"amount": None, "source": "", "confidence": "unknown"}
+    report["balance_now"] = None
+    report["all_time"] = dict(zero, balance_end=486, balance_start=400, balance_delta=86)
+    ctrl.status_changed.emit()
+    qapp.processEvents()
+    assert page._balance_now_label.text() == "—"

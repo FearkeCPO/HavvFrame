@@ -10,9 +10,10 @@ envelope, a file's text/bytes) or any other source; the source label is recorded
 
 Persistence is a full-snapshot replace inside one SQLite transaction: the
 ``inventory_stacks`` / ``inventory_equipment`` / ``inventory_mastery`` /
-``inventory_pending`` / ``inventory_upgrades`` tables and the inventory keys of
-``inventory_meta`` are rewritten atomically; ``price_cache`` and ``price_history`` are
-never touched.  Reading back (:meth:`load_snapshot`) rebuilds the same
+``inventory_pending`` / ``inventory_pending_counts`` / ``inventory_upgrades`` tables
+and the inventory keys of ``inventory_meta`` are rewritten atomically;
+``price_cache`` and ``price_history`` are never touched.  Reading back
+(:meth:`load_snapshot`) rebuilds the same
 :class:`InventorySnapshot` from the database, so the app can show marks instantly at
 startup before a fresh payload arrives.
 
@@ -25,7 +26,7 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from ..core.catalog import Catalog
 from ..core.db import INVENTORY_TABLES, Database
@@ -39,6 +40,7 @@ from .normalizer import (
     is_relic_ref,
     iter_equipment_rows,
     iter_pending_rows,
+    missing_inventory_sections,
     normalize_payload,
     stack_sections,
 )
@@ -80,7 +82,8 @@ def _to_int(value: Any) -> int | None:
         return None
 
 
-def _has_data(snapshot: InventorySnapshot) -> bool:
+def _has_inventory_data(snapshot: InventorySnapshot) -> bool:
+    """Inventory sections with at least one known row (not currencies)."""
     return bool(
         snapshot.stacks
         or snapshot.equipment
@@ -89,6 +92,11 @@ def _has_data(snapshot: InventorySnapshot) -> bool:
         or snapshot.upgrades
         or snapshot.relic_counts
     )
+
+
+def _has_data(snapshot: InventorySnapshot) -> bool:
+    """Anything worth showing: an inventory row or a known (live) platinum balance."""
+    return bool(_has_inventory_data(snapshot) or snapshot.platinum is not None)
 
 
 class InventoryService:
@@ -108,6 +116,10 @@ class InventoryService:
         self._lock = threading.RLock()
         self._snapshot: InventorySnapshot | None = None
         self._aggregate: dict[str, int] | None = None
+        #: 0.6.0: alternate live read model (LedgerX).  When set, load_snapshot /
+        #: summary / marks_for_item read through it instead of the ``inventory_*``
+        #: archive, so switching the source never rewrites the AlecaFrame archive.
+        self._live_view: Callable[[], InventorySnapshot] | None = None
 
     # ------------------------------------------------------------------ writing
     def apply_raw_payload(
@@ -116,6 +128,7 @@ class InventoryService:
         source: str = "unknown",
         *,
         allow_empty: bool = False,
+        complete: bool | None = None,
     ) -> InventorySnapshot:
         """Normalize ``payload`` and replace the stored inventory with it.
 
@@ -127,11 +140,36 @@ class InventoryService:
         snapshot.  Writes are atomic; on any error the previous state is kept and the
         cached snapshot is left unchanged.
 
+        A payload is *partial* when it lacks any canonical inventory section (see
+        :func:`missing_inventory_sections`) and is rejected instead of silently
+        wiping the sections it does not mention.  Pass ``complete=True`` to assert
+        that a small payload is a full snapshot anyway; an empty inventory must be a
+        complete payload (all canonical keys present) or an explicit ``allow_empty``.
+
         Returns the newly stored :class:`InventorySnapshot` (``source`` = ``source``).
         """
         with self._lock:
-            snapshot, raw = normalize_payload(payload, source, catalog=self.catalog)
-            if not _has_data(snapshot) and not allow_empty:
+            snapshot, raw = normalize_payload(
+                payload, source, catalog=self.catalog, complete=complete
+            )
+            if complete is None and allow_empty and not _has_inventory_data(snapshot):
+                # allow_empty is an explicit statement that the inventory really is empty.
+                snapshot.complete = True
+            if not snapshot.complete:
+                missing = missing_inventory_sections(raw)
+                shown = ", ".join(missing[:5]) + ("..." if len(missing) > 5 else "")
+                raise InventoryFormatError(
+                    "inventory payload is incomplete (missing sections: "
+                    f"{shown}); a partial snapshot cannot replace stored inventory"
+                )
+            if (
+                not _has_inventory_data(snapshot)
+                and not allow_empty
+                and missing_inventory_sections(raw)
+            ):
+                # An explicit complete=True does not turn a payload with no recognized
+                # sections into an empty replace; only the canonical full shape (all
+                # section keys present, even when empty) or allow_empty may do that.
                 raise InventoryFormatError(
                     "inventory payload has no recognized sections (Suits/MiscItems/Recipes/...)"
                 )
@@ -168,6 +206,18 @@ class InventoryService:
                     [
                         (row.recipe_game_ref, row.instance_id, row.completion_ms, now)
                         for row in iter_pending_rows(raw)
+                    ],
+                )
+                # Foundry multiplicity: the raw PendingRecipes list may contain several
+                # rows for one blueprint; inventory_pending keeps one row per recipe ref
+                # (legacy PK), so the counts live in their own table.
+                self.db.executemany(
+                    "INSERT OR REPLACE INTO inventory_pending_counts "
+                    "(recipe_game_ref, item_count, updated_at) VALUES (?, ?, ?)",
+                    [
+                        (ref, int(count), now)
+                        for ref, count in snapshot.pending_counts.items()
+                        if int(count) > 0
                     ],
                 )
                 self.db.executemany(
@@ -210,7 +260,9 @@ class InventoryService:
                     "INSERT OR REPLACE INTO inventory_meta (key, value) VALUES (?, ?)", meta_rows
                 )
 
-            self._snapshot = snapshot
+            # A live view (LedgerX) is the source of truth while it is installed: do
+            # not let a direct archive write become the next load_snapshot() answer.
+            self._snapshot = None if self._live_view is not None else snapshot
             self._aggregate = None
             return snapshot
 
@@ -224,6 +276,11 @@ class InventoryService:
         has ``source="db"``.  An empty database yields an empty snapshot.
         """
         with self._lock:
+            if self._live_view is not None:
+                if self._snapshot is None or refresh:
+                    self._snapshot = self._live_view()
+                    self._aggregate = None
+                return self._snapshot
             if self._snapshot is not None and not refresh:
                 return self._snapshot
             snapshot = self._read_snapshot()
@@ -231,10 +288,17 @@ class InventoryService:
             self._aggregate = None
             return snapshot
 
-    def replace_snapshot(self, snapshot: InventorySnapshot) -> None:
-        """0.6.0: подменить снимок в памяти (режим LedgerX), таблицы БД не трогаем."""
+    def set_live_view(self, provider: Callable[[], InventorySnapshot] | None) -> None:
+        """0.6.0: читать снимок из живого read-model (LedgerX) вместо ``inventory_*``.
+
+        ``provider`` returns a fresh :class:`InventorySnapshot`; ``None`` restores the
+        normal AlecaFrame/import archive path.  Only in-memory routing changes — the
+        archive tables are never written.  ``refresh=True`` (or
+        :meth:`replace_snapshot`) invalidates the cached view after a LedgerX mutation.
+        """
         with self._lock:
-            self._snapshot = snapshot
+            self._live_view = provider
+            self._snapshot = None
             self._aggregate = None
 
     def replace_snapshot(self, snapshot: InventorySnapshot) -> None:
@@ -267,11 +331,57 @@ class InventoryService:
             str(row["recipe_game_ref"]): int(row["completion_ms"] or 0)
             for row in self.db.query("SELECT recipe_game_ref, completion_ms FROM inventory_pending")
         }
+        try:
+            pending_counts = {
+                str(row["recipe_game_ref"]): int(row["n"] or 0)
+                for row in self.db.query(
+                    "SELECT recipe_game_ref, SUM(item_count) AS n FROM inventory_pending_counts "
+                    "GROUP BY recipe_game_ref"
+                )
+                if int(row["n"] or 0) > 0
+            }
+        except Exception:  # noqa: BLE001 - an old DB may predate the multiplicity table
+            pending_counts = {}
+        if pending and not pending_counts:
+            # DB written before the multiplicity table existed (or an old pending-only
+            # snapshot): raw pending rows still reserve one copy each.  Duplicates that
+            # the old one-row-per-ref table already collapsed cannot be recovered here;
+            # the next apply_raw_payload stores the full counts again.
+            pending_counts = {ref: 1 for ref in pending}
         upgrades = {
             str(row["game_ref"]): int(row["n"] or 0)
             for row in self.db.query(
                 "SELECT game_ref, SUM(item_count) AS n FROM inventory_upgrades GROUP BY game_ref"
             )
+        }
+        # 0.9.x: exact rank breakdown from the archive table (UpgradeFingerprint lvl).
+        # An old DB without the table, or a ref without level rows, stays unknown;
+        # never fall back to rank 0 for an aggregate-only archive.
+        levels_by_ref: dict[str, dict[int, int]] = {}
+        try:
+            for row in self.db.query(
+                "SELECT game_ref, level, SUM(item_count) AS n FROM inventory_upgrade_levels "
+                "GROUP BY game_ref, level"
+            ):
+                ref = str(row["game_ref"] or "")
+                if not ref:
+                    continue
+                try:
+                    lvl = int(row["level"])
+                    cnt = int(row["n"] or 0)
+                except (TypeError, ValueError):
+                    continue
+                if cnt <= 0:
+                    continue
+                by_level = levels_by_ref.setdefault(ref, {})
+                by_level[lvl] = by_level.get(lvl, 0) + cnt
+        except Exception:  # noqa: BLE001 - an old DB may predate the level table
+            levels_by_ref = {}
+        upgrade_levels = {
+            ref: dist
+            for ref, dist in levels_by_ref.items()
+            if int(upgrades.get(ref, 0) or 0) > 0
+            and sum(dist.values()) == int(upgrades.get(ref, 0) or 0)
         }
 
         relic_uids: set[str] = set()
@@ -291,7 +401,9 @@ class InventoryService:
             equipment=equipment,
             mastery=mastery,
             pending=pending,
+            pending_counts=pending_counts,
             upgrades=upgrades,
+            upgrade_levels=upgrade_levels,
             relic_counts=relic_counts,
             credits=_to_int(meta.get("credits")),
             platinum=_to_int(meta.get("platinum")),
@@ -334,7 +446,7 @@ class InventoryService:
         """
         with self._lock:
             snapshot = self.load_snapshot()
-            if not _has_data(snapshot):
+            if not _has_inventory_data(snapshot):
                 # No inventory has been captured/imported yet: show no hints rather than
                 # claiming that every set is missing all of its parts.
                 return ItemMarks()
@@ -360,8 +472,13 @@ class InventoryService:
         with self._lock:
             snapshot = self.load_snapshot()
             loaded = _has_data(snapshot)
+            has_inventory = _has_inventory_data(snapshot)
             if self._aggregate is None:
-                self._aggregate = aggregate_marks(snapshot, self.catalog) if loaded else dict(_EMPTY_AGGREGATE)
+                self._aggregate = (
+                    aggregate_marks(snapshot, self.catalog)
+                    if has_inventory
+                    else dict(_EMPTY_AGGREGATE)
+                )
             return {
                 "loaded": loaded,
                 "source": snapshot.source,
@@ -369,6 +486,16 @@ class InventoryService:
                 "fetched_at": snapshot.fetched_at,
                 "credits": snapshot.credits,
                 "platinum": snapshot.platinum,
+                # 0.9.x: live-wallet metadata (platinum only; the other scalars
+                # below stay the last snapshot and are stamped by scalars_as_of).
+                "platinum_as_of": snapshot.platinum_as_of,
+                "platinum_source": snapshot.platinum_source,
+                "platinum_confidence": snapshot.platinum_confidence,
+                "wallet_conflict": bool(snapshot.wallet_conflict),
+                "scalars_as_of": snapshot.scalars_as_of,
+                "scalars_v1": {
+                    str(k): dict(v) for k, v in (snapshot.scalars_v1 or {}).items()
+                },
                 "ducats": snapshot.ducats,
                 "endo": snapshot.endo,
                 "mastery_xp": snapshot.mastery_xp,

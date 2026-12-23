@@ -31,6 +31,7 @@ from havvframe.inventory.alecaframe import (
     try_read_alecaframe,
 )
 from havvframe.inventory.service import InventoryService
+from havvframe.inventory.normalizer import FULL_INVENTORY_SECTIONS
 
 from .conftest import CATALOG_PATH
 
@@ -43,7 +44,7 @@ MESO_BRONZE = "/Lotus/Types/Game/Projections/T2VoidProjectionStyanaxPrimeBBronze
 
 
 def make_payload(kuva: int = 7) -> dict:
-    return {
+    payload = {
         "LastInventorySync": {"$oid": "sync-sample"},
         "RegularCredits": 1000,
         "PremiumCredits": 20,
@@ -66,6 +67,9 @@ def make_payload(kuva: int = 7) -> dict:
         "Upgrades": [{"ItemType": IMMORTAL_ONE}],
         "RawUpgrades": [{"ItemType": IMMORTAL_ONE, "ItemCount": 2}],
     }
+    for section in FULL_INVENTORY_SECTIONS:
+        payload.setdefault(section, [])
+    return payload
 
 
 def encrypt(obj) -> bytes:
@@ -458,7 +462,8 @@ def test_alecaframe_watcher_is_the_primary_inventory_path(tmp_path: Path):
             assert wait_until(lambda: service.summary()["loaded"] is True), "inventory was not applied"
             assert service.marks_for_item("__special_kuva").owned_count == 7
             forma = service.marks_for_item("__special_forma_blueprint")
-            assert forma.owned_count == 3 and forma.in_foundry is True
+            # 3 blueprints in Recipes, one of them is being crafted.
+            assert forma.owned_count == 2 and forma.in_foundry is True
             gyre = service.marks_for_item("gyre_prime_systems_blueprint")
             assert gyre.mastered is True and gyre.set_complete is True
             assert service.marks_for_item("meso_y2_relic").owned_count == 2

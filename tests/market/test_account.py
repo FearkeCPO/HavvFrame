@@ -18,6 +18,8 @@ from havvframe.market.account import (
     order_item_id,
     order_type,
     parse_orders,
+    parse_orders_strict,
+    validate_orders_list,
 )
 
 SIGNIN_OK = FakeResponse(
@@ -381,3 +383,131 @@ def test_error_helpers_tolerate_shapes():
     assert error_codes(None) == [] and error_codes({"data": 1}) == []
     assert "Сессия истекла" in error_message({"error": {"request": ["app.errors.unauthorized"]}})
     assert error_message({"error": {"request": ["app.unknown.code"]}}) == ""
+
+
+# --------------------------------------------------------------------------- stage 6: strict own-orders
+def _valid_order(**extra):
+    order = {
+        "id": "o1",
+        "itemId": "i1",
+        "type": "sell",
+        "platinum": 8,
+        "quantity": 2,
+        "visible": True,
+    }
+    order.update(extra)
+    return order
+
+
+def test_parse_orders_strict_accepts_documented_shape_and_optional_fields():
+    payload = {
+        "data": [
+            _valid_order(),
+            # legal optional fields missing (visible, rank, perTrade, timestamps)
+            {"id": "o2", "itemId": "i2", "type": "buy", "platinum": 5, "quantity": 1},
+            _valid_order(
+                id="o3", type="sell", rank=5, perTrade=1, visible=False,
+                createdAt="2026-01-01T00:00:00Z", updatedAt="2026-01-02T00:00:00Z",
+                extra_field="ignored",
+            ),
+            _valid_order(id="o4", platinum=0, perTrade=None, rank=None, visible=None),
+            {"id": "o5", "item_id": "i5", "type": "sell", "platinum": 1, "quantity": 1},
+        ]
+    }
+    orders = parse_orders_strict(payload)
+    assert [o["id"] for o in orders] == ["o1", "o2", "o3", "o4", "o5"]
+    assert orders[1]["type"] == "buy" and "visible" not in orders[1]
+    assert orders[2]["rank"] == 5 and orders[2]["perTrade"] == 1
+    assert orders[4]["itemId"] == "i5"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        [],
+        {"data": None},
+        {"data": {}},
+        {"data": "orders"},
+        {"data": {"orders": [_valid_order()]}},
+        {"orders": [_valid_order()]},
+        {},
+        {"data": [_valid_order(), "junk"]},
+        {"data": [_valid_order(), None]},
+        {"data": [_valid_order(), _valid_order()]},  # duplicate id
+    ],
+)
+def test_parse_orders_strict_rejects_bad_envelope_or_records(payload):
+    with pytest.raises(MarketAccountError) as excinfo:
+        parse_orders_strict(payload)
+    assert excinfo.value.code == "bad_orders"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"id": ""},
+        {"id": None},
+        {"id": True},
+        {"type": "swap"},
+        {"type": None},
+        {"itemId": ""},
+        {"itemId": None},
+        {"quantity": 0},
+        {"quantity": -1},
+        {"quantity": "2"},
+        {"quantity": 2.0},
+        {"quantity": True},
+        {"platinum": "8"},
+        {"platinum": -1},
+        {"platinum": None},
+        {"platinum": False},
+        {"visible": "yes"},
+        {"visible": 1},
+        {"rank": -1},
+        {"rank": "5"},
+        {"rank": True},
+        {"perTrade": 0},
+        {"perTrade": -2},
+        {"perTrade": "6"},
+        {"createdAt": 123},
+        {"updatedAt": 1.5},
+    ],
+)
+def test_parse_orders_strict_rejects_invalid_field_types(change):
+    with pytest.raises(MarketAccountError) as excinfo:
+        parse_orders_strict({"data": [_valid_order(**change)]})
+    assert excinfo.value.code == "bad_orders"
+
+
+def test_validate_orders_list_is_strict_for_non_lists():
+    for bad in (None, {}, "x", 3, (_valid_order(),)):
+        with pytest.raises(MarketAccountError):
+            validate_orders_list(bad)
+    assert validate_orders_list([]) == []
+    assert validate_orders_list([_valid_order()])[0]["quantity"] == 2
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"data": {}},
+        {"data": None},
+        {"data": [{"id": "o1"}]},
+        {"data": [{"id": "o1", "itemId": "i1", "type": "sell", "quantity": 2}]},
+        {"data": [_valid_order(), {"id": "o2", "type": "sell"}]},
+        {"payload": []},
+        [],
+        None,
+    ],
+)
+def test_my_orders_malformed_payload_raises_instead_of_empty_success(tmp_path, body):
+    acc, _session = _logged_in(tmp_path, [FakeResponse(200, body)])
+    with pytest.raises(MarketAccountError) as excinfo:
+        acc.my_orders()
+    assert excinfo.value.code == "bad_orders"
+
+
+def test_my_orders_empty_data_list_is_a_valid_empty_success(tmp_path):
+    acc, _session = _logged_in(tmp_path, [FakeResponse(200, {"data": []})])
+    assert acc.my_orders() == []

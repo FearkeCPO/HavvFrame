@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from havvframe.app import HavvFrameApp
 from havvframe.core.config import AppConfig
+from havvframe.inventory.normalizer import FULL_INVENTORY_SECTIONS
 from havvframe.market.account import MarketAccount, TokenStore
 
 
@@ -584,5 +585,183 @@ def test_market_refresh_prices_refreshes_only_given_items(wait_until, temp_data_
         assert wait_until(lambda: len(got) >= 2, timeout=5.0)
         assert [g[0] for g in got] == ["i1", "i2"]
         assert calls == [({"id": "i1"}, True), ({"id": "i2"}, True)]
+    finally:
+        app.shutdown()
+
+
+# --------------------------------------------------------------------------- foundry availability guard
+def _apply_blueprints(app, recipes, pending) -> None:
+    """Seed the app's inventory with blueprint stacks and foundry rows."""
+    payload = {
+        "Recipes": [
+            {"ItemType": ref, "ItemCount": int(count)} for ref, count in recipes.items()
+        ],
+        "PendingRecipes": [
+            {
+                "ItemType": ref,
+                "CompletionDate": {"$date": {"$numberLong": "1000000000000"}},
+                "ItemId": {"$oid": f"bp-pending-{i}"},
+            }
+            for i, ref in enumerate(pending)
+        ],
+    }
+    for section in FULL_INVENTORY_SECTIONS:
+        payload.setdefault(section, [])
+    app.snapshot = app.inventory.apply_raw_payload(payload, "test")
+
+
+def _blueprint_pair(app):
+    mirage = app.catalog.get_item_by_slug("mirage_prime_blueprint")
+    ember = app.catalog.get_item_by_slug("ember_prime_blueprint")
+    _apply_blueprints(
+        app, {mirage["game_ref"]: 2, ember["game_ref"]: 1}, [mirage["game_ref"], ember["game_ref"]]
+    )
+    return mirage, ember
+
+
+def test_market_create_sell_order_rejects_pending_only_blueprint(wait_until, temp_data_dir, qapp):
+    session = _Session([_Resp(201, {"data": ORDER_B}), _Resp(200, {"data": [ORDER_B]})])
+    app = _account_app(temp_data_dir, session)
+    try:
+        _mirage, ember = _blueprint_pair(app)
+        errors: list[str] = []
+        actions: list[tuple] = []
+        app.error.connect(errors.append)
+        app.order_action_done.connect(lambda a, ok, m: actions.append((a, ok, m)))
+
+        app.market_create_sell_order(ember["id"], 8, 1)
+
+        assert actions and actions[0][0] == "create" and actions[0][1] is False
+        assert "недостаточно" in actions[0][2]
+        assert errors and "недостаточно" in errors[0]
+        assert session.calls == []  # rejected before any network call
+    finally:
+        app.shutdown()
+
+
+def test_market_create_sell_order_clamps_quantity_to_available(wait_until, temp_data_dir, qapp):
+    session = _Session(
+        [
+            _Resp(201, {"data": {**ORDER_B, "quantity": 1}}),
+            _Resp(200, {"data": [{**ORDER_B, "quantity": 1}]}),
+        ]
+    )
+    app = _account_app(temp_data_dir, session)
+    try:
+        mirage, _ember = _blueprint_pair(app)
+        actions: list[tuple] = []
+        app.order_action_done.connect(lambda a, ok, m: actions.append((a, ok, m)))
+
+        app.market_create_sell_order(mirage["id"], 8, 2)  # raw 2, one is in the foundry
+
+        assert wait_until(lambda: bool(actions) and app._orders_fetched_at is not None, timeout=5.0)
+        assert actions[0] == ("create", True, "")
+        posts = [c for c in session.calls if c["method"] == "POST"]
+        assert len(posts) == 1
+        assert posts[0]["json"]["itemId"] == mirage["id"]
+        assert posts[0]["json"]["quantity"] == 1  # clamped from 2 to available 1
+    finally:
+        app.shutdown()
+
+
+def test_market_batch_sell_clamps_spare_and_skips_pending_only(wait_until, temp_data_dir, qapp):
+    session = _Session(
+        [
+            _Resp(201, {"data": {**ORDER_B, "quantity": 1}}),
+            _Resp(200, {"data": [{**ORDER_B, "quantity": 1}]}),
+        ]
+    )
+    app = _account_app(temp_data_dir, session)
+    try:
+        mirage, ember = _blueprint_pair(app)
+        done: list = []
+        errors: list[str] = []
+        app.batch_sell_done.connect(done.append)
+        app.error.connect(errors.append)
+
+        app.market_batch_sell(
+            [
+                {"item_id": mirage["id"], "name": "Mirage BP", "platinum": 8,
+                 "quantity": 2, "visible": True},
+                {"item_id": ember["id"], "name": "Ember BP", "platinum": 8,
+                 "quantity": 1, "visible": True},
+            ]
+        )
+
+        assert wait_until(lambda: bool(done) and app._orders_fetched_at is not None, timeout=8.0)
+        results = done[0]
+        assert [r["ok"] for r in results] == [True, False]
+        assert "недостаточно" in results[1]["message"]
+        posts = [c for c in session.calls if c["method"] == "POST"]
+        assert len(posts) == 1  # pending-only line never reaches WFM
+        assert posts[0]["json"]["itemId"] == mirage["id"]
+        assert posts[0]["json"]["quantity"] == 1  # clamped from 2 to available 1
+        assert any("выставлено 1 из 2" in e for e in errors)
+    finally:
+        app.shutdown()
+
+
+def test_ledgerx_view_keeps_pending_multiplicity_and_clamps_sale(
+    wait_until, temp_data_dir, qapp
+):
+    session = _Session(
+        [
+            _Resp(201, {"data": {**ORDER_B, "quantity": 1}}),
+            _Resp(200, {"data": [{**ORDER_B, "quantity": 1}]}),
+        ]
+    )
+    app = _account_app(temp_data_dir, session)
+    try:
+        mirage = app.catalog.get_item_by_slug("mirage_prime_blueprint")
+        ember = app.catalog.get_item_by_slug("ember_prime_blueprint")
+        mref, eref = mirage["game_ref"], ember["game_ref"]
+        payload = {
+            "Recipes": [
+                {"ItemType": mref, "ItemCount": 3},
+                {"ItemType": eref, "ItemCount": 1},
+            ],
+            "PendingRecipes": [
+                {"ItemType": mref, "CompletionDate": {"$date": {"$numberLong": "1000000000000"}},
+                 "ItemId": {"$oid": "m1"}},
+                {"ItemType": mref, "CompletionDate": {"$date": {"$numberLong": "1000000000000"}},
+                 "ItemId": {"$oid": "m2"}},
+                {"ItemType": eref, "CompletionDate": {"$date": {"$numberLong": "1000000000000"}},
+                 "ItemId": {"$oid": "e1"}},
+            ],
+        }
+        for section in FULL_INVENTORY_SECTIONS:
+            payload.setdefault(section, [])
+        app.config.inventory_mode = "ledgerx"
+        app._apply_inventory(payload, "test")  # AlecaFrame shadow + LedgerX snapshot
+        app._apply_inventory_view()  # LedgerX view replaces inventory.snapshot
+
+        view = app.inventory.load_snapshot()
+        assert view.source == "ledgerx"
+        assert view.stacks[mref] == 3 and view.stacks[eref] == 1
+        assert view.pending_counts == {mref: 2, eref: 1}
+        assert view.available_count(mref) == 1
+        assert view.available_count(eref) == 0
+        marks = app.inventory.marks_for_item(mirage["id"])
+        assert marks.owned is True and marks.owned_count == 1 and marks.in_foundry is True
+        ember_marks = app.inventory.marks_for_item(ember["id"])
+        assert ember_marks.owned is False and ember_marks.owned_count == 0
+        assert ember_marks.in_foundry is True
+        assert app._sellable_quantity(mirage["id"]) == 1
+        assert app._sellable_quantity(ember["id"]) == 0
+
+        app.market_batch_sell(
+            [
+                {"item_id": mirage["id"], "name": "Mirage BP", "platinum": 8,
+                 "quantity": 3, "visible": True},
+                {"item_id": ember["id"], "name": "Ember BP", "platinum": 8,
+                 "quantity": 1, "visible": True},
+            ]
+        )
+        assert wait_until(lambda: app._orders_fetched_at is not None, timeout=8.0)
+        posts = [c for c in session.calls if c["method"] == "POST"]
+        assert len(posts) == 1
+        assert posts[0]["json"]["itemId"] == mirage["id"]
+        assert posts[0]["json"]["quantity"] == 1  # never 3 (or 2) raw copies
+        assert app.ledger.state()["stack"][mref] == 3  # LedgerX raw state untouched
     finally:
         app.shutdown()

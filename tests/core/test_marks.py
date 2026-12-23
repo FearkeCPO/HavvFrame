@@ -108,26 +108,30 @@ def test_crafted_warframe_components_count_as_owned(catalog: Catalog, real_snaps
         m = compute_marks(key, real_snapshot, catalog)
         assert m.owned is True and m.owned_count == 1, key
         assert m.owned_label == "Уже есть: 1 шт. (собранный компонент)", key
-        assert m.set_complete is True, key
-        assert m.set_label == "Сет собран: можно крафтить", key
+        # The System blueprint is still in the foundry: the set waits for it.
+        assert m.set_complete is False, key
+        assert m.set_label == (
+            "Сет почти собран; в кузнице: Хрома Прайм: Система (Чертеж)"
+        ), key
         assert m.set_name == "Хрома Прайм: Комплект", key
-        assert (m.set_have, m.set_total) == (4, 4), key
+        assert (m.set_have, m.set_total) == (3, 4), key
         assert m.summary_lines == [
             "Уже есть: 1 шт. (собранный компонент)",
-            "Сет собран: можно крафтить",
+            "Сет почти собран; в кузнице: Хрома Прайм: Система (Чертеж)",
         ]
 
 
-def test_pending_component_blueprint_is_in_foundry_and_set_is_ready(catalog: Catalog, real_snapshot: InventorySnapshot):
+def test_pending_component_blueprint_is_in_foundry_and_set_waits(catalog: Catalog, real_snapshot: InventorySnapshot):
     m = _marks(catalog, real_snapshot, "chroma_prime_systems_blueprint")
-    assert m.owned is True and m.owned_count == 1
-    assert m.owned_label == "Уже есть: 1 шт. (чертёж)"
+    assert m.owned is False and m.owned_count == 0
+    assert m.owned_label == ""
     assert m.in_foundry is True and m.foundry_label == "В кузнице"
-    assert m.set_complete is True and m.set_label == "Сет собран: можно крафтить"
+    assert m.set_complete is False
+    assert m.set_label == "Сет почти собран; в кузнице: Хрома Прайм: Система (Чертеж)"
+    assert (m.set_have, m.set_total) == (3, 4)
     assert m.summary_lines == [
-        "Уже есть: 1 шт. (чертёж)",
         "В кузнице",
-        "Сет собран: можно крафтить",
+        "Сет почти собран; в кузнице: Хрома Прайм: Система (Чертеж)",
     ]
 
 
@@ -135,16 +139,18 @@ def test_chroma_main_blueprint(catalog: Catalog, real_snapshot: InventorySnapsho
     m = _marks(catalog, real_snapshot, "chroma_prime_blueprint")
     assert m.owned is True and m.owned_count == 1
     assert m.owned_label == "Уже есть: 1 шт. (чертёж)"
-    assert m.set_complete is True and m.set_label == "Сет собран: можно крафтить"
+    assert m.set_complete is False
+    assert m.set_label == "Сет почти собран; в кузнице: Хрома Прайм: Система (Чертеж)"
 
 
 # --------------------------------------------------------------------------- real: specials
 def test_special_rewards(catalog: Catalog, real_snapshot: InventorySnapshot):
     forma = _marks(catalog, real_snapshot, "__special_forma_blueprint")
-    assert forma.owned is True and forma.owned_count == 9
-    assert forma.owned_label == "Уже есть: 9 шт. (чертёж)"
+    # 9 blueprints in Recipes, 1 of them is reserved by PendingRecipes.
+    assert forma.owned is True and forma.owned_count == 8
+    assert forma.owned_label == "Уже есть: 8 шт. (чертёж)"
     assert forma.in_foundry is True and forma.foundry_label == "В кузнице"
-    assert forma.summary_lines == ["Уже есть: 9 шт. (чертёж)", "В кузнице"]
+    assert forma.summary_lines == ["Уже есть: 8 шт. (чертёж)", "В кузнице"]
     assert forma.set_name is None and forma.set_total == 0 and forma.set_complete is False
     assert forma.set_label == "" and forma.mastered is False
 
@@ -238,13 +244,14 @@ def test_not_mastered_reward(catalog: Catalog, real_snapshot: InventorySnapshot)
 # --------------------------------------------------------------------------- real: aggregate
 def test_aggregate_over_all_618_rewards_matches_research(catalog: Catalog, real_snapshot: InventorySnapshot):
     agg = aggregate_marks(real_snapshot, catalog)
-    # reference audit (research/data/real_inventory_marks_output.txt):
-    assert agg["owned"] == 72
+    # reference audit (research/data/real_inventory_marks_output.txt) adjusted for
+    # foundry reservations: pending blueprints with no spare copies are not owned.
+    assert agg["owned"] == 66
     assert agg["in_foundry"] == 7
-    assert agg["set_complete"] == 73
+    assert agg["set_complete"] == 65
     assert agg["set_incomplete"] == 532
     assert agg["no_set"] == 13
-    assert agg["set_almost"] == 0
+    assert agg["set_almost"] == 8
     assert agg["mastered"] == 68
     assert agg["set_complete"] + agg["set_incomplete"] + agg["set_almost"] + agg["no_set"] == 618
 
@@ -303,7 +310,7 @@ def test_item_argument_forms_and_unknown_items(catalog: Catalog, real_snapshot: 
 
 def test_special_item_by_id_works(catalog: Catalog, real_snapshot: InventorySnapshot):
     m = compute_marks("__special_forma_blueprint", real_snapshot, catalog)
-    assert m.owned_count == 9 and m.in_foundry is True
+    assert m.owned_count == 8 and m.in_foundry is True
 
 
 # --------------------------------------------------------------------------- rank helpers

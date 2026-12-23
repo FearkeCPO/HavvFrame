@@ -249,8 +249,16 @@ class MainWindow(QWidget):
         self._shortcut.activated.connect(self.open_admin_panel)
 
         # --- controller signals ---------------------------------------------
+        self._money_sig: Any = None
         try:
             controller.status_changed.connect(self._schedule_refresh)
+        except Exception:
+            pass
+        try:
+            # 0.9.x: live money views refresh on an actual controller status change
+            # only — never from the 1 Hz _refresh_timer tick (a full platinum report
+            # rescans ledger_plat/ledger_balance and redraws the chart).
+            controller.status_changed.connect(self._on_money_changed)
         except Exception:
             pass
         try:
@@ -796,6 +804,88 @@ class MainWindow(QWidget):
     def _schedule_refresh(self) -> None:
         QTimer.singleShot(0, self._refresh_status)
 
+    def _on_money_changed(self) -> None:
+        QTimer.singleShot(0, self._refresh_money_views)
+
+    def _money_signature(self) -> Any:
+        """Cheap signature of the ledger money data shown by report/profile."""
+        ledger = getattr(self._controller, "ledger", None)
+        if ledger is None:
+            return None
+        try:
+            prof = ledger.profile_state()
+            wallet = prof.get("wallet_state")
+            if not isinstance(wallet, dict):
+                wallet = ledger.wallet_state()
+            values = prof.get("values") if isinstance(prof, dict) else {}
+            provenance = prof.get("provenance") if isinstance(prof, dict) else {}
+            unresolved = ledger.unresolved_count()
+            try:
+                confirmation = ledger.profile_reconcile_status()
+            except Exception:  # noqa: BLE001
+                confirmation = None
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(values, dict):
+            values = {}
+        if not isinstance(provenance, dict):
+            provenance = {}
+        anchor = wallet.get("anchor")
+        if not isinstance(anchor, dict):
+            anchor = {}
+        return (
+            wallet.get("amount"),
+            wallet.get("as_of"),
+            wallet.get("pending_net"),
+            len(wallet.get("pending") or []),
+            bool(wallet.get("conflict")),
+            anchor.get("ts"),
+            # Stage 11: non-platinum scalars and their per-field provenance (a manual
+            # credits/ducats/endo/MR change must refresh the open profile/report).
+            values.get("credits"),
+            values.get("ducats"),
+            values.get("endo"),
+            values.get("player_level"),
+            tuple(
+                sorted(
+                    (
+                        str(k),
+                        (v or {}).get("as_of"),
+                        str((v or {}).get("source") or ""),
+                        str((v or {}).get("confidence") or ""),
+                    )
+                    for k, v in provenance.items()
+                    if isinstance(v, dict)
+                )
+            ),
+            (
+                confirmation.get("revision"),
+                confirmation.get("confirmed_at"),
+            )
+            if isinstance(confirmation, dict)
+            else None,
+            unresolved,
+        )
+
+    def _refresh_money_views(self) -> None:
+        """Refresh the open report / visible profile popup after money changes.
+
+        Called from status_changed and inventory_changed only; the 1 Hz status timer
+        does not call it.  The cheap ledger signature skips unrelated status events.
+        """
+        try:
+            sig = self._money_signature()
+            if sig is not None and sig == self._money_sig:
+                return
+            if sig is not None:
+                self._money_sig = sig
+            if self._current == "report":
+                self._report_page.refresh()
+            if self._profile_popup is not None and self._profile_popup.isVisible():
+                self._profile_popup.refresh()
+        except Exception:  # noqa: BLE001
+            pass
+
     # ------------------------------------------------------------------ 0.6.0 LedgerX banner
     def _build_aleca_banner(self) -> Any:
         b = QFrame()
@@ -937,6 +1027,7 @@ class MainWindow(QWidget):
                 except Exception:
                     pass
             self._refresh_status()
+            self._refresh_money_views()
 
         QTimer.singleShot(0, _apply)
 

@@ -35,7 +35,7 @@ from PySide6.QtWidgets import (
 from . import theme
 from .chrome import ChamferPanel, GoldRule, kicker
 from .icons import currency_pixmap
-from .pages_misc import controller_cfg
+from .pages_misc import controller_cfg, wallet_conflict_text
 
 __all__ = ["ReportPage", "ManualOpDialog", "DayBarChart"]
 
@@ -561,6 +561,14 @@ class ReportPage(QWidget):
         scroll.setWidget(holder)
         outer.addWidget(scroll)
         self._manual_dialog: Optional[Any] = None
+        self._last_good_report: Optional[dict[str, Any]] = None
+        self._report_error = ""
+        signal = getattr(controller, "report_changed", None)
+        if signal is not None:
+            try:
+                signal.connect(self._on_report_changed)
+            except Exception:  # noqa: BLE001
+                pass
         self._build(holder)
         self.refresh()
 
@@ -588,7 +596,7 @@ class ReportPage(QWidget):
         title.setObjectName("pageTitle")
         tcol.addWidget(title)
         sub = QLabel(
-            "Доход — продажи и ручные операции; баланс — по сохранениям инвентаря."
+            "Доход — продажи и ручные операции; баланс — снимок инвентаря и операции после него."
         )
         sub.setObjectName("pageSub")
         sub.setWordWrap(True)
@@ -607,6 +615,13 @@ class ReportPage(QWidget):
         self._btn_refresh.clicked.connect(self.refresh)
         head.addWidget(self._btn_refresh, 0, Qt.AlignmentFlag.AlignBottom)
         hv.addLayout(head)
+        # Stage 7: background report error (the last good report stays on screen).
+        self._report_error_label = QLabel("")
+        self._report_error_label.setObjectName("hint")
+        self._report_error_label.setWordWrap(True)
+        self._report_error_label.setStyleSheet(f"color: {theme.AMBER};")
+        self._report_error_label.setVisible(False)
+        hv.addWidget(self._report_error_label)
         hv.addSpacing(9)
         hv.addWidget(GoldRule())
         root.addWidget(header)
@@ -829,6 +844,23 @@ class ReportPage(QWidget):
             "не удалось объяснить сохранениями инвентаря."
         )
         lb.addWidget(self._balance_label)
+        # Stage 7: amber wallet-reconciliation badge + explicit user acknowledgement.
+        self._wallet_conflict_label = QLabel("")
+        self._wallet_conflict_label.setObjectName("walletConflict")
+        self._wallet_conflict_label.setWordWrap(True)
+        self._wallet_conflict_label.setTextFormat(Qt.TextFormat.RichText)
+        self._wallet_conflict_label.setStyleSheet(
+            f"color: {theme.AMBER}; font-weight: 600;"
+        )
+        self._wallet_conflict_label.setVisible(False)
+        lb.addWidget(self._wallet_conflict_label)
+        self._btn_wallet_ack = QPushButton("Принять текущий баланс как новый якорь")
+        self._btn_wallet_ack.setObjectName("linkBtn")
+        self._btn_wallet_ack.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_wallet_ack.setStyleSheet(f"color: {theme.AMBER};")
+        self._btn_wallet_ack.setVisible(False)
+        self._btn_wallet_ack.clicked.connect(self._ack_wallet_conflict)
+        lb.addWidget(self._btn_wallet_ack, 0, Qt.AlignmentFlag.AlignLeft)
         row2.addWidget(_section("Баланс платины", bbox), 1, Qt.AlignmentFlag.AlignTop)
 
         rbox = QWidget()
@@ -902,13 +934,70 @@ class ReportPage(QWidget):
         self.refresh()
 
     def refresh(self) -> None:
-        fn = getattr(self._controller, "platinum_report", None)
-        rep: dict[str, Any] = {}
-        if callable(fn):
+        """Ask the controller for a fresh report without running the scan on the UI thread.
+
+        Real controllers compute in a worker and emit ``report_changed`` (latest-
+        wins); fake/test controllers that only expose the synchronous
+        ``platinum_report()`` keep the old immediate behaviour.
+        """
+        request = getattr(self._controller, "request_platinum_report", None)
+        if callable(request):
             try:
-                rep = dict(fn() or {})
-            except Exception:  # noqa: BLE001
-                rep = {}
+                request()
+            except Exception as exc:  # noqa: BLE001
+                self._show_report_error(str(exc) or type(exc).__name__)
+            return
+        fn = getattr(self._controller, "platinum_report", None)
+        if not callable(fn):
+            return
+        try:
+            rep = dict(fn() or {})
+        except Exception as exc:  # noqa: BLE001
+            # Keep the last good report on screen; show the error instead of zeros.
+            self._show_report_error(str(exc) or type(exc).__name__)
+            return
+        self._apply_report(rep)
+
+    def _show_report_error(self, message: str) -> None:
+        self._report_error = str(message or "неизвестная ошибка")
+        try:
+            self._report_error_label.setText(
+                f"Не удалось обновить отчёт: {self._report_error}"
+            )
+            self._report_error_label.setVisible(True)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _clear_report_error(self) -> None:
+        self._report_error = ""
+        try:
+            self._report_error_label.setText("")
+            self._report_error_label.setVisible(False)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_report_changed(self) -> None:
+        """Main-thread slot: the worker applied a fresh result or recorded an error."""
+        try:
+            fn = getattr(self._controller, "cached_platinum_report", None)
+            rep = dict(fn() or {}) if callable(fn) else {}
+            err_fn = getattr(self._controller, "platinum_report_error", None)
+            err = str(err_fn() or "") if callable(err_fn) else ""
+            if rep:
+                self._apply_report(rep)
+            elif not err:
+                # e.g. a full ledger clear: drop the old history from the screen
+                self._apply_report({})
+            if err:
+                self._show_report_error(err)
+            else:
+                self._clear_report_error()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _apply_report(self, rep: dict[str, Any]) -> None:
+        self._last_good_report = dict(rep)
+        self._clear_report_error()
         self._fill_periods(rep)
         self._fill_balance(rep)
         self._fill_goals(rep)
@@ -917,6 +1006,43 @@ class ReportPage(QWidget):
         self._fill_top(rep)
         self._fill_recent(rep)
         self._fill_reconcile()
+        self._fill_wallet_conflict(rep)
+
+    def _ack_wallet_conflict(self) -> None:
+        fn = getattr(self._controller, "acknowledge_wallet_conflict", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _fill_wallet_conflict(self, rep: dict[str, Any]) -> None:
+        """Amber «Баланс платины не сверён» badge with the conflict reason."""
+        wallet = rep.get("wallet") if isinstance(rep.get("wallet"), dict) else {}
+        conflict = wallet.get("conflict")
+        reason = ""
+        if isinstance(conflict, dict):
+            reason = str(conflict.get("reason") or "")
+        if not reason:
+            reason = str(rep.get("wallet_conflict_reason") or "")
+        visible = bool(reason or rep.get("wallet_conflict"))
+        try:
+            self._wallet_conflict_label.setVisible(visible)
+            self._btn_wallet_ack.setVisible(visible)
+            if not visible:
+                return
+            reason = reason or "unknown"
+            self._wallet_conflict_label.setText(_rich(wallet_conflict_text(reason), glue=True))
+            anchor = wallet.get("anchor")
+            can_ack = isinstance(anchor, dict) and anchor.get("amount") is not None
+            self._btn_wallet_ack.setEnabled(bool(can_ack))
+            self._btn_wallet_ack.setToolTip(
+                "Снять конфликт, оставив текущий якорь и операции — история не меняется."
+                if can_ack
+                else "Нужен новый полный снимок инвентаря: у кошелька нет валидного якоря."
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     def _fill_periods(self, rep: dict[str, Any]) -> None:
         for key, _title, days in _PERIODS:
@@ -964,7 +1090,10 @@ class ReportPage(QWidget):
     def _fill_balance(self, rep: dict[str, Any]) -> None:
         at = rep.get("all_time") or {}
         now_bal = rep.get("balance_now")
-        if now_bal is None:
+        # 0.9.x: with the wallet present, ``balance_now is None`` means the live
+        # platinum is unknown — never present the last snapshot's balance_end as
+        # «сейчас».  Legacy/fake report dicts without a wallet keep the old fallback.
+        if now_bal is None and "wallet" not in rep:
             now_bal = at.get("balance_end")
         is_empty = now_bal is None
         if is_empty:
@@ -974,6 +1103,30 @@ class ReportPage(QWidget):
         if bool(self._balance_now_label.property("empty")) != is_empty:
             self._balance_now_label.setProperty("empty", is_empty)
             _repolish(self._balance_now_label)
+        try:
+            wallet = rep.get("wallet") or {}
+            src = str(rep.get("balance_now_source") or wallet.get("source") or "")
+            as_of = rep.get("balance_now_as_of") or wallet.get("as_of")
+            when_txt = (
+                time.strftime("%d.%m.%Y %H:%M", time.localtime(float(as_of))) if as_of else ""
+            )
+            if is_empty:
+                tip = "Баланс платины пока неизвестен: нужен снимок инвентаря."
+            elif src == "snapshot+pending":
+                net = int(wallet.get("pending_net") or 0)
+                tip = (
+                    f"Платина сейчас: снимок {wallet.get('anchor_amount')} "
+                    f"и операции после него {net:+d}"
+                )
+                tip += f" · на {when_txt}" if when_txt else ""
+            elif src == "snapshot":
+                tip = "Платина по последнему снимку инвентаря"
+                tip += f" · {when_txt}" if when_txt else ""
+            else:
+                tip = "Текущий баланс платины"
+            self._balance_now_label.setToolTip(tip)
+        except Exception:  # noqa: BLE001
+            pass
 
         def _sg(v: Any) -> str:
             try:
@@ -1050,6 +1203,19 @@ class ReportPage(QWidget):
             f'{_txt("не учтено")}\u00a0{_num(_sg(un), un_color)}'
         )
         line = line1 + "<br>" + line2
+        if not is_empty and rep.get("balance_now_source") == "snapshot+pending":
+            wallet = rep.get("wallet") or {}
+            net = wallet.get("pending_net")
+            try:
+                net_num = int(net or 0)
+            except (TypeError, ValueError):
+                net_num = 0
+            line += (
+                f'<br><span style="color:{muted};">Сейчас с учётом операций: '
+                f'{_num(_fmt_plat(now_bal), theme.TEXT)} '
+                f'(снимок {_num(_fmt_plat(wallet.get("anchor_amount")))} '
+                f'и операции {_num(_sg(net_num), theme.GREEN if net_num > 0 else theme.RED if net_num < 0 else muted)})</span>'
+            )
         if at.get("balance_partial"):
             line += (
                 f'<br><span style="color:{muted};">Баланс — с последнего сохранения '

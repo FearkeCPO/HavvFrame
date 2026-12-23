@@ -25,6 +25,7 @@ import os
 import re
 import shutil
 import sqlite3
+import tempfile
 import threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -36,10 +37,18 @@ log = logging.getLogger(__name__)
 
 Params = "Mapping[str, Any] | Sequence[Any]"
 
+#: Monotonic version of the core runtime schema stored in ``PRAGMA user_version``
+#: (never in ``ledger_meta``).  ``ensure_catalog`` refuses a DB with a newer value
+#: without changing it, migrates older ones idempotently and writes this value in
+#: the same transaction as the runtime DDL.  ``InventoryLedger.clear()`` and
+#: ``backup()`` leave it untouched (a backup inherits the number with the file).
+SCHEMA_VERSION = 1
+
 # Tables owned by the runtime side (catalog tables come from the shipped asset).
 INVENTORY_TABLES: tuple[str, ...] = (
     "inventory_upgrades",
     "inventory_upgrade_levels",
+    "inventory_pending_counts",
     "inventory_pending",
     "inventory_mastery",
     "inventory_equipment",
@@ -119,6 +128,13 @@ RUNTIME_SCHEMA_STATEMENTS: tuple[str, ...] = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS inventory_pending_counts (
+      recipe_game_ref TEXT PRIMARY KEY,
+      item_count      INTEGER NOT NULL DEFAULT 0,
+      updated_at      INTEGER
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS inventory_upgrades (
       game_ref   TEXT NOT NULL,
       source     TEXT NOT NULL,
@@ -150,6 +166,17 @@ _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 class DatabaseError(RuntimeError):
     """Raised when the database file cannot be prepared or opened."""
+
+
+def _integrity_messages(conn: sqlite3.Connection) -> list[str]:
+    """Rows of a full SQLite ``PRAGMA integrity_check`` (``["ok"]`` when healthy)."""
+    rows = conn.execute("PRAGMA integrity_check").fetchall()
+    return [str(r[0]) for r in rows]
+
+
+def _sqlite_backup(src: sqlite3.Connection, dst: sqlite3.Connection) -> None:
+    """Seam around the SQLite online backup API (a test can slow it down)."""
+    src.backup(dst)
 
 
 class Database:
@@ -223,17 +250,281 @@ class Database:
           atomically renamed, so an interrupted first launch cannot leave a
           half-written database behind.
         * Opens the connection and applies PRAGMAs (WAL, busy timeout).
-        * Creates the runtime tables/indexes with ``IF NOT EXISTS``.
+        * Refuses (``DatabaseError``) a DB whose ``PRAGMA user_version`` is newer
+          than :data:`SCHEMA_VERSION` — before any DDL/DML touches it.
+        * Creates the runtime tables/indexes with ``IF NOT EXISTS`` and writes
+          ``SCHEMA_VERSION`` to ``PRAGMA user_version`` in the same transaction
+          as the idempotent runtime DDL (older/legacy DBs are migrated there).
         * Returns ``True`` when the catalog tables (``items``) are present.
         """
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
+            # Stage 7 fix: inspect an existing file BEFORE opening the database.
+            # _connect() applies PRAGMA journal_mode=WAL (rewrites the header and
+            # creates -wal/-shm), so a future-version DB must be rejected by a
+            # side-effect-free read-only probe of its own file first.
+            probed = self._read_user_version_offline()
+            if probed is not None and probed > SCHEMA_VERSION:
+                # Keep a RAW (never configured) connection: no WAL switch, no DDL.
+                # Callers that catch the error can still read/inspect via this
+                # Database object without lazy _connect() turning on WAL.
+                self._connect(configure=False)
+                raise DatabaseError(
+                    f"database schema version {probed} is newer than supported "
+                    f"{SCHEMA_VERSION}; update HavvFrame (the database was not modified)"
+                )
             self._copy_catalog_if_needed()
-            conn = self._connect()
-            for statement in RUNTIME_SCHEMA_STATEMENTS:
-                conn.execute(statement)
+            conn = self._connect(configure=False)
+            try:
+                version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            except (TypeError, ValueError, IndexError):
+                version = 0
+            if version > SCHEMA_VERSION:
+                raise DatabaseError(
+                    f"database schema version {version} is newer than supported "
+                    f"{SCHEMA_VERSION}; update HavvFrame (the database was not modified)"
+                )
+            # Only now (version is known to be supported) switch to WAL / set the
+            # other connection PRAGMAs; on a future DB the file stayed unchanged.
+            self._configure_connection(conn)
+            with self.transaction():
+                for statement in RUNTIME_SCHEMA_STATEMENTS:
+                    conn.execute(statement)
+                if version < SCHEMA_VERSION:
+                    # PRAGMA user_version participates in the transaction: a failed
+                    # DDL/migration rolls the version back together with the DDL.
+                    conn.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)}")
             self._migrate_item_sub_icons()
+            self._migrate_pending_counts()
             return self._has_table_unlocked("items")
+
+    # ------------------------------------------------------------------ backup / integrity
+    def _read_user_version_of_copy(self) -> int:
+        """Read ``PRAGMA user_version`` from a private temp copy (source untouched).
+
+        Fallback for a WAL-mode database without its ``-shm`` (e.g. a crashed
+        process): copying ``db`` + ``-wal``/``-journal`` to a temp directory and
+        opening that copy never writes to the original file or its directory.
+        """
+        tmp_dir = Path(tempfile.mkdtemp(prefix="havvframe-version-"))
+        try:
+            copy = tmp_dir / self.path.name
+            shutil.copyfile(self.path, copy)
+            for suffix in ("-wal", "-journal"):
+                side = Path(str(self.path) + suffix)
+                if side.is_file():
+                    shutil.copyfile(side, Path(str(copy) + suffix))
+            probe = sqlite3.connect(str(copy))
+            try:
+                row = probe.execute("PRAGMA user_version").fetchone()
+                return int(row[0] or 0) if row is not None else 0
+            finally:
+                probe.close()
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def _read_user_version_offline(self) -> int | None:
+        """Read ``PRAGMA user_version`` without modifying the file or its directory.
+
+        ``None`` means the target does not exist or is empty (a new DB).  With no
+        active WAL the probe opens the main file with ``immutable=1`` (it never
+        creates -wal/-shm/journal files); a cleanly closed WAL DB is checkpointed
+        into that file.  When a live WAL exists (its -shm too), ``mode=ro`` sees
+        committed-but-uncheckpointed version changes without creating files.
+        A WAL without -shm (crashed process) is read from a temp copy instead.
+        """
+        try:
+            if not self.path.is_file() or self.path.stat().st_size == 0:
+                return None
+        except OSError:
+            return None
+        uri = self.path.resolve().as_uri()
+        wal = Path(str(self.path) + "-wal")
+        try:
+            wal_active = wal.is_file() and wal.stat().st_size > 0
+        except OSError:
+            wal_active = False
+        candidates: list[str] = []
+        if wal_active and Path(str(self.path) + "-shm").exists():
+            candidates.append(uri + "?mode=ro")
+        elif not wal_active:
+            candidates.append(uri + "?mode=ro&immutable=1")
+            candidates.append(uri + "?mode=ro")
+        last_error: sqlite3.Error | None = None
+        for target in candidates:
+            try:
+                probe = sqlite3.connect(target, uri=True)
+                try:
+                    row = probe.execute("PRAGMA user_version").fetchone()
+                    return int(row[0] or 0) if row is not None else 0
+                finally:
+                    probe.close()
+            except sqlite3.Error as exc:
+                last_error = exc
+        try:
+            return self._read_user_version_of_copy()
+        except (OSError, sqlite3.Error) as exc:
+            raise DatabaseError(
+                f"could not read the schema version of {self.path.name!r} without "
+                f"modifying it: {last_error or exc}"
+            ) from exc
+
+    def _require_backup_source(self) -> None:
+        """Check that this is an open, file-backed Database (no DB access happens)."""
+        if self._closed and self._conn is None:
+            raise DatabaseError("database is closed")
+        try:
+            available = self.path.is_file() and str(self.path) != ":memory:"
+        except OSError:
+            available = False
+        if not available:
+            raise DatabaseError(
+                "database has no file on disk (in-memory or not created yet); "
+                "backup/integrity_check are unavailable"
+            )
+
+    def _online_copy_to(self, dest_path: Path) -> None:
+        """Copy the DB into ``dest_path`` via a PRIVATE read-only source connection.
+
+        The shared connection and the Database RLock are not used here: UI readers
+        on the shared connection stay responsive while a worker copies a large
+        database.  The extra read-only connection sees committed WAL content
+        (including frames not yet checkpointed); SQLite's backup API handles
+        concurrent writes (in WAL mode writers are not blocked) and produces a
+        consistent snapshot.
+        """
+        uri = self.path.resolve().as_uri() + "?mode=ro"
+        src = sqlite3.connect(uri, uri=True, timeout=5.0)
+        try:
+            dst = sqlite3.connect(str(dest_path))
+            try:
+                _sqlite_backup(src, dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+
+    def backup(self, dest: Path | str) -> Path:
+        """Safe online copy of the database to ``dest``; returns the destination path.
+
+        Runs the SQLite online backup API from a private read-only source
+        connection into a temp file next to ``dest``; the shared connection stays
+        open and the RLock is held only for path validation / temp-file creation,
+        never for the slow copy or the ``PRAGMA integrity_check`` (so UI queries
+        on the shared connection do not freeze).  WAL content not yet checkpointed
+        is included.  The copy is fully checked, closed, then atomically moved
+        over ``dest``; on any error the temp file is removed and an existing
+        previous backup at ``dest`` is kept.
+        """
+        target = Path(dest)
+        with self._lock:
+            self._require_backup_source()
+            try:
+                if target.exists() and os.path.samefile(target, self.path):
+                    raise DatabaseError("backup destination must differ from the database file")
+            except OSError:
+                pass
+            if target.exists() and target.is_dir():
+                raise DatabaseError(f"backup destination is a directory: {target.name}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+            )
+            os.close(fd)
+            tmp = Path(tmp_name)
+        # --- the RLock is NOT held below: slow copy + full integrity check ---
+        try:
+            self._online_copy_to(tmp)
+            chk = sqlite3.connect(str(tmp))
+            try:
+                messages = _integrity_messages(chk)
+            finally:
+                chk.close()
+            if messages != ["ok"]:
+                raise DatabaseError(
+                    "backup integrity check failed: " + "; ".join(messages)[:500]
+                )
+            os.replace(tmp, target)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        return target
+
+    def check_integrity(self) -> dict[str, Any]:
+        """Full ``PRAGMA integrity_check`` on a temporary online copy.
+
+        The throw-away SQLite backup is made from a PRIVATE read-only source
+        connection (no shared connection / RLock held during the slow work); the
+        actual check runs on another read-only connection to the copy, so the
+        live DB is never locked for the scan and nothing is "repaired"/reset.
+        Returns ``{"ok": bool, "messages": [...]}``; a corrupt copy or a SQLite
+        error while copying yields ``ok=False`` with the SQLite message; an
+        in-memory/missing file raises ``DatabaseError``.
+        """
+        with self._lock:
+            self._require_backup_source()
+            fd, tmp_name = tempfile.mkstemp(prefix="havvframe-integrity-", suffix=".sqlite")
+            os.close(fd)
+            tmp = Path(tmp_name)
+        try:
+            try:
+                self._online_copy_to(tmp)
+            except sqlite3.Error as exc:
+                return {"ok": False, "messages": [f"{type(exc).__name__}: {exc}"]}
+            try:
+                chk = sqlite3.connect(f"{tmp.as_uri()}?mode=ro", uri=True)
+                try:
+                    messages = _integrity_messages(chk)
+                finally:
+                    chk.close()
+            except sqlite3.Error as exc:
+                return {"ok": False, "messages": [f"{type(exc).__name__}: {exc}"]}
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return {"ok": messages == ["ok"], "messages": messages}
+
+    def _migrate_pending_counts(self) -> None:
+        """Backfill ``inventory_pending_counts`` for DBs written before it existed.
+
+        The old ``inventory_pending`` table has one row per recipe ref, so duplicates
+        that it already collapsed cannot be recovered here; the next
+        ``InventoryService.apply_raw_payload`` stores the full row multiplicity.  For
+        already-stored snapshots this at least reserves one copy per pending ref
+        instead of leaving the old bug (raw stack counted as fully available) forever.
+        Idempotent: an existing count row is never overwritten.
+        """
+        conn = self._conn
+        if conn is None:
+            return
+        try:
+            tables = {
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' "
+                    "AND name IN ('inventory_pending', 'inventory_pending_counts')"
+                )
+            }
+        except sqlite3.Error:
+            return
+        if not {"inventory_pending", "inventory_pending_counts"} <= tables:
+            return
+        try:
+            with self.transaction():
+                conn.execute(
+                    "INSERT OR IGNORE INTO inventory_pending_counts "
+                    "(recipe_game_ref, item_count, updated_at) "
+                    "SELECT recipe_game_ref, COUNT(*), MAX(updated_at) FROM inventory_pending "
+                    "WHERE recipe_game_ref IS NOT NULL AND recipe_game_ref <> '' "
+                    "GROUP BY recipe_game_ref"
+                )
+        except sqlite3.Error:
+            log.info("inventory_pending_counts backfill failed", exc_info=True)
 
     def _migrate_item_sub_icons(self) -> None:
         """0.4.5: add ``items.sub_icon`` to an older local DB and fill it from the asset.
@@ -326,7 +617,20 @@ class Database:
                 f"could not copy catalog asset {source.name!r} to {target.name!r}: {exc}"
             ) from exc
 
-    def _connect(self) -> sqlite3.Connection:
+    def _configure_connection(self, conn: sqlite3.Connection) -> None:
+        """Apply the connection PRAGMAs.  Call only after the schema version is known OK."""
+        try:
+            conn.execute("PRAGMA busy_timeout = 5000")
+            try:
+                conn.execute("PRAGMA journal_mode = WAL")
+            except sqlite3.Error:
+                # e.g. a read-only filesystem: keep the default journal mode.
+                pass
+            conn.execute("PRAGMA synchronous = NORMAL")
+        except sqlite3.Error as exc:
+            raise DatabaseError(f"could not configure database {self.path.name!r}: {exc}") from exc
+
+    def _connect(self, *, configure: bool = True) -> sqlite3.Connection:
         conn = self._conn
         if conn is not None:
             return conn
@@ -341,19 +645,24 @@ class Database:
         except sqlite3.Error as exc:
             raise DatabaseError(f"could not open database {self.path.name!r}: {exc}") from exc
         conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA busy_timeout = 5000")
-            try:
-                conn.execute("PRAGMA journal_mode = WAL")
-            except sqlite3.Error:
-                # e.g. a read-only filesystem: keep the default journal mode.
-                pass
-            conn.execute("PRAGMA synchronous = NORMAL")
-        except sqlite3.Error as exc:
-            conn.close()
-            raise DatabaseError(f"could not configure database {self.path.name!r}: {exc}") from exc
         self._conn = conn
         self._tx_depth = 0
+        try:
+            if configure:
+                self._configure_connection(conn)
+            else:
+                # configure=False is used by ensure_catalog for the version check:
+                # only a connection-local PRAGMA (no file write / no WAL switch).
+                conn.execute("PRAGMA busy_timeout = 5000")
+        except (sqlite3.Error, DatabaseError) as exc:
+            self._conn = None
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+            if isinstance(exc, DatabaseError):
+                raise
+            raise DatabaseError(f"could not configure database {self.path.name!r}: {exc}") from exc
         return conn
 
     def _require_conn(self) -> sqlite3.Connection:

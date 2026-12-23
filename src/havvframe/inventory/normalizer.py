@@ -21,7 +21,9 @@ Mapping rules (docs/research/market-data.md §6.1-6.2):
 * 25 built-item sections (``Suits``, ``LongGuns``, ``Pistols``, ``Melee``, ...) ->
   ``equipment`` (``game_ref -> instance count``);
 * ``XPInfo`` -> ``mastery`` (``game_ref -> xp``);
-* ``PendingRecipes`` -> ``pending`` (blueprint ``game_ref -> completion_ms``);
+* ``PendingRecipes`` -> ``pending`` (blueprint ``game_ref -> completion_ms``) and
+  ``pending_counts`` (blueprint ``game_ref -> number of rows``: every foundry row
+  reserves one copy, regardless of whether its completion date has passed);
 * ``Upgrades`` (instances) + ``RawUpgrades`` (stacks) -> ``upgrades``
   (``game_ref -> total count``);
 * relic refs in any stack section (``.../Projections/...``) are also mirrored into
@@ -42,11 +44,13 @@ from datetime import datetime, timezone
 from typing import Any, Iterator, Mapping, NamedTuple
 
 from ..core.models import InventorySnapshot
+from ..core.catalog import normalize_game_ref
 
 __all__ = [
     "InventoryFormatError",
     "STACK_SECTIONS",
     "EQUIPMENT_SECTIONS",
+    "FULL_INVENTORY_SECTIONS",
     "PRIME_BUCKS_REF",
     "StackRow",
     "EquipmentRow",
@@ -55,6 +59,7 @@ __all__ = [
     "unwrap_inventory",
     "is_inventory_payload",
     "is_relic_ref",
+    "is_upgrade_ref",
     "parse_completion_ms",
     "iter_stack_rows",
     "aggregate_stacks",
@@ -66,6 +71,8 @@ __all__ = [
     "upgrade_level",
     "aggregate_upgrade_levels",
     "count_unmapped",
+    "missing_inventory_sections",
+    "is_complete_inventory_payload",
 ]
 
 #: Stack-like sections (``{ItemType, ItemCount}`` rows).  Matches the research
@@ -117,6 +124,24 @@ _INVENTORY_MARKER_KEYS = frozenset(
     {"LastInventorySync", "Suits", "LongGuns", "MiscItems", "Recipes", "XPInfo",
      "PendingRecipes", "Upgrades", "RawUpgrades", "InventoryJson"}
 )
+
+#: Sections a full AlecaFrame inventory always carries (present even when empty).
+#: A payload missing any of them is treated as partial: it may seed an empty
+#: inventory but must never replace existing sections with "absent = empty".
+FULL_INVENTORY_SECTIONS: tuple[str, ...] = (
+    STACK_SECTIONS + EQUIPMENT_SECTIONS
+    + ("XPInfo", "PendingRecipes", "Upgrades", "RawUpgrades")
+)
+
+
+def missing_inventory_sections(raw: Mapping[str, Any]) -> list[str]:
+    """Names of the :data:`FULL_INVENTORY_SECTIONS` absent from ``raw``."""
+    return [section for section in FULL_INVENTORY_SECTIONS if section not in raw]
+
+
+def is_complete_inventory_payload(raw: Mapping[str, Any]) -> bool:
+    """True when ``raw`` carries every canonical inventory section."""
+    return not missing_inventory_sections(raw)
 
 
 class InventoryFormatError(ValueError):
@@ -204,6 +229,31 @@ def _extract_last_sync(raw: Mapping[str, Any]) -> str | None:
 def is_relic_ref(ref: Any) -> bool:
     """True for relic inventory refs (``/Lotus/Types/Game/Projections/...``)."""
     return isinstance(ref, str) and "/projections/" in ref.lower()
+
+
+def is_upgrade_ref(ref: Any, item: Mapping[str, Any] | None = None) -> bool:
+    """True when a ref normalizes into the ``upgrades`` snapshot section.
+
+    ``Upgrades`` (instances) and ``RawUpgrades`` (stacks) hold mods, arcanes and
+    lenses; their ``ItemType`` paths live under ``/Lotus/Upgrades/`` after
+    :func:`normalize_game_ref` (which also strips ``/StoreItems/``).  A catalog
+    item tagged/categorised as a mod or riven is also an upgrade even when its
+    historical ref uses another tree (e.g. ``...AugmentCard``).  Every other
+    inventory tree (``/Lotus/Types/...`` resources, blueprints, parts) is a stack.
+    In the shipped catalog the only ``relic_rewards`` refs under this prefix are
+    the 8 Requiem mods; the remaining reward refs are prime parts/blueprints,
+    Forma blueprints and resources (all stack), none normalize to equipment.
+    """
+    if normalize_game_ref(ref).startswith("/Lotus/Upgrades/"):
+        return True
+    if not isinstance(item, Mapping):
+        return False
+    if str(item.get("category") or "") in ("mod", "riven"):
+        return True
+    tags = item.get("tags")
+    if isinstance(tags, (list, tuple, set)):
+        return any(str(t) in ("mod", "riven") for t in tags)
+    return False
 
 
 def parse_completion_ms(value: Any) -> int | None:
@@ -559,6 +609,7 @@ def normalize_payload(
     *,
     catalog: Any = None,
     now: int | None = None,
+    complete: bool | None = None,
 ) -> tuple[InventorySnapshot, dict[str, Any]]:
     """Normalize a raw inventory payload or ``InventoryJson`` envelope.
 
@@ -577,6 +628,10 @@ def normalize_payload(
     now:
         Unix seconds for ``fetched_at`` (defaults to the current time; tests may pin
         it).
+    complete:
+        Explicit completeness flag.  When omitted the snapshot is complete only if
+        ``raw`` carries every :data:`FULL_INVENTORY_SECTIONS` key (so a fragment
+        with just ``MiscItems`` is flagged partial and cannot replace inventory).
 
     Returns
     -------
@@ -587,6 +642,9 @@ def normalize_payload(
     """
     raw = unwrap_inventory(obj)
     snapshot = InventorySnapshot()
+    snapshot.complete = (
+        is_complete_inventory_payload(raw) if complete is None else bool(complete)
+    )
     snapshot.source = str(source) if source else "unknown"
     snapshot.fetched_at = int(now) if now is not None else int(time.time())
     snapshot.last_sync = _extract_last_sync(raw)
@@ -610,14 +668,27 @@ def normalize_payload(
     snapshot.mastery = mastery
 
     pending: dict[str, int] = {}
+    pending_counts: dict[str, int] = {}
     for row in iter_pending_rows(raw):
         pending[row.recipe_game_ref] = int(row.completion_ms) if row.completion_ms is not None else 0
+        pending_counts[row.recipe_game_ref] = pending_counts.get(row.recipe_game_ref, 0) + 1
     snapshot.pending = pending
+    snapshot.pending_counts = pending_counts
 
     upgrades: dict[str, int] = {}
     for (ref, _source), count in aggregate_upgrades(raw).items():
         upgrades[ref] = upgrades.get(ref, 0) + count
     snapshot.upgrades = upgrades
+    # Exact per-rank breakdown (UpgradeFingerprint lvl; RawUpgrades are rank 0).
+    # Same rule as aggregate_upgrade_levels: missing/broken fingerprint = level 0.
+    levels: dict[str, dict[int, int]] = {}
+    for (ref, _source, level), count in aggregate_upgrade_levels(raw).items():
+        if count <= 0:
+            continue
+        by_level = levels.setdefault(ref, {})
+        by_rank = int(level)
+        by_level[by_rank] = by_level.get(by_rank, 0) + int(count)
+    snapshot.upgrade_levels = levels
 
     snapshot.relic_counts = {ref: count for ref, count in snapshot.stacks.items() if is_relic_ref(ref)}
 

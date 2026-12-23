@@ -77,11 +77,16 @@ def test_ledger_dedupe_and_clamp(tmp_path, catalog_path):
         assert led.state()["stack"][KUVA] == 6
         assert led.stats()["events"] == 1
 
-        # cannot go below zero: removed from state, delta still logged
+        # cannot go below zero: the event delta is the *actual* change (6 → 0 = −6),
+        # while the requested −100 stays in the detail for the audit trail.
         assert led.add_event("stack", KUVA, -100, "manual") is True
         assert KUVA not in led.state()["stack"]
         assert KUVA not in led.to_snapshot().stacks
-        assert led.events()[0]["delta"] == -100
+        assert led.events()[0]["delta"] == -6
+        assert "запрошено: -100" in led.events()[0]["detail"]
+        # nothing left to remove → not applied, no zero-delta/false event
+        assert led.add_event("stack", KUVA, -1, "manual") is False
+        assert led.stats()["events"] == 2
     finally:
         db.close()
 

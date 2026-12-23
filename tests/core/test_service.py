@@ -12,7 +12,11 @@ import pytest
 from havvframe.core.catalog import Catalog
 from havvframe.core.db import Database
 from havvframe.core.models import InventorySnapshot, ItemMarks
-from havvframe.inventory.normalizer import InventoryFormatError, normalize_payload
+from havvframe.inventory.normalizer import (
+    FULL_INVENTORY_SECTIONS,
+    InventoryFormatError,
+    normalize_payload,
+)
 from havvframe.inventory.service import META_KEYS, InventoryService
 
 from .conftest import CATALOG_PATH, FIXED_NOW, snapshot_fingerprint
@@ -24,9 +28,16 @@ GYRE_ROOT = "/Lotus/Powersuits/Gyre/GyrePrime"
 IMMORTAL_ONE = "/Lotus/Upgrades/Mods/Immortal/ImmortalOneMod"
 
 
+def _full(raw: dict) -> dict:
+    """Mark a synthetic payload as a complete snapshot (all canonical sections present)."""
+    for section in FULL_INVENTORY_SECTIONS:
+        raw.setdefault(section, [])
+    return raw
+
+
 def make_small(kuva: int = 5) -> dict:
     """Small synthetic inventory: Kuva, Forma BP (recipe + pending), built+mastered Gyre, a mod."""
-    return {
+    return _full({
         "LastInventorySync": {"$oid": "sync-small"},
         "RegularCredits": 1000,
         "PremiumCredits": 20,
@@ -47,7 +58,7 @@ def make_small(kuva: int = 5) -> dict:
         ],
         "Upgrades": [{"ItemType": IMMORTAL_ONE}],
         "RawUpgrades": [{"ItemType": IMMORTAL_ONE, "ItemCount": 2}],
-    }
+    })
 
 
 @pytest.fixture()
@@ -237,11 +248,11 @@ def test_summary_over_real_inventory(svc, real_payload, real_snapshot):
     assert summary["platinum"] == real_snapshot.platinum
     assert summary["ducats"] == real_snapshot.ducats
     assert summary["rewards"] == {
-        "owned": 72,
+        "owned": 66,
         "in_foundry": 7,
-        "set_complete": 73,
+        "set_complete": 65,
         "set_incomplete": 532,
-        "set_almost": 0,
+        "set_almost": 8,
         "no_set": 13,
         "mastered": 68,
     }
@@ -263,7 +274,10 @@ def test_small_payload_marks_and_summary(svc):
 
     assert service.marks_for_item("__special_kuva").owned_count == 5
     forma = service.marks_for_item("__special_forma_blueprint")
-    assert forma.owned_count == 1 and forma.in_foundry is True
+    # The only blueprint copy is crafting -> not owned, still «В кузнице».
+    assert forma.owned is False and forma.owned_count == 0
+    assert forma.owned_label == ""
+    assert forma.in_foundry is True
     gyre = service.marks_for_item("gyre_prime_systems_blueprint")
     assert gyre.mastered is True and gyre.set_complete is True
     assert gyre.set_label == "Сет собран (предмет в инвентаре)"
@@ -274,7 +288,7 @@ def test_small_payload_marks_and_summary(svc):
     assert summary["loaded"] is True and summary["stacks"] == 4
     assert summary["pending"] == 1 and summary["relic_count"] == 2 and summary["upgrades"] == 3
     assert summary["rewards"] == {
-        "owned": 3,            # Kuva, Forma BP, Lohk
+        "owned": 2,            # Kuva, Lohk (the only Forma BP is in the foundry)
         "in_foundry": 1,       # Forma BP
         "set_complete": 4,     # all four Gyre Prime parts (set root is built)
         "set_incomplete": 601,
@@ -366,7 +380,7 @@ def test_in_memory_snapshot_cache_refreshes_after_apply(svc):
     assert service.marks_for_item("__special_kuva").owned_count == 5
     service.apply_raw_payload(make_small(kuva=9), "test")
     assert service.marks_for_item("__special_kuva").owned_count == 9
-    assert service.summary()["rewards"]["owned"] == 3
+    assert service.summary()["rewards"]["owned"] == 2
     # direct DB edits are picked up by an explicit refresh
     db.execute("UPDATE inventory_stacks SET item_count = 11 WHERE game_ref = ?", (KUVA_REF,))
     assert service.marks_for_item("__special_kuva").owned_count == 9  # cached snapshot
@@ -412,7 +426,7 @@ def test_concurrent_readers_never_see_partial_state(svc):
             assert summary["stacks"] == 4
             assert summary["pending"] == 1
             assert summary["relic_count"] == 2
-            assert summary["rewards"]["owned"] == 3
+            assert summary["rewards"]["owned"] == 2
         except BaseException as exc:  # pragma: no cover - failure path
             errors.append(exc)
             break
@@ -462,7 +476,7 @@ def test_upgrade_levels_store_fingerprint_ranks(svc):
     """0.3.14: UpgradeFingerprint lvl -> inventory_upgrade_levels (arcane rank)."""
     db, _catalog, service = svc
     arc = "/Lotus/Upgrades/CosmeticEnhancers/Offensive/MeleeDamageOnCrit"
-    payload = {
+    payload = _full({
         "Suits": [],
         "Upgrades": [
             {"ItemType": arc, "UpgradeFingerprint": '{"lvl":5}'},
@@ -470,7 +484,7 @@ def test_upgrade_levels_store_fingerprint_ranks(svc):
             {"ItemType": arc},
         ],
         "RawUpgrades": [{"ItemType": arc, "ItemCount": 3}],
-    }
+    })
     service.apply_raw_payload(payload, "test")
     ranked = {
         int(r["level"]): int(r["item_count"])
@@ -483,3 +497,85 @@ def test_upgrade_levels_store_fingerprint_ranks(svc):
         "SELECT level, item_count FROM inventory_upgrade_levels WHERE source = 'RawUpgrades'"
     )
     assert [(int(r["level"]), int(r["item_count"])) for r in raw] == [(0, 3)]
+
+
+def test_full_raw_snapshot_clears_stale_upgrade_levels(svc):
+    """A new (or empty) AlecaFrame snapshot must not leave old per-rank rows behind."""
+    from havvframe.core.db import INVENTORY_TABLES
+
+    assert "inventory_upgrade_levels" in INVENTORY_TABLES
+    db, _catalog, service = svc
+    arc = "/Lotus/Upgrades/CosmeticEnhancers/Offensive/MeleeDamageOnCrit"
+    service.apply_raw_payload(
+        _full({
+            "Suits": [],
+            "Upgrades": [
+                {"ItemType": arc, "UpgradeFingerprint": '{"lvl":5}'},
+                {"ItemType": arc, "UpgradeFingerprint": '{"lvl":2}'},
+            ],
+            "RawUpgrades": [{"ItemType": arc, "ItemCount": 3}],
+        }),
+        "test",
+    )
+    assert {
+        int(r["level"]): int(r["item_count"])
+        for r in db.query(
+            "SELECT level, item_count FROM inventory_upgrade_levels WHERE game_ref = ?",
+            (arc,),
+        )
+    } == {5: 1, 2: 1, 0: 3}
+
+    # A new full snapshot with no upgraded copies: old ranks are gone, not blended.
+    service.apply_raw_payload(_full({"Suits": []}), "test")
+    assert db.query("SELECT * FROM inventory_upgrade_levels") == []
+    assert service.load_snapshot().upgrades == {}
+
+    # ... and a subsequent snapshot can bring fresh ranks back normally.
+    service.apply_raw_payload(
+        _full({
+            "Suits": [],
+            "Upgrades": [{"ItemType": arc, "UpgradeFingerprint": '{"lvl":1}'}],
+        }),
+        "test",
+    )
+    assert {
+        int(r["level"]): int(r["item_count"])
+        for r in db.query(
+            "SELECT level, item_count FROM inventory_upgrade_levels WHERE game_ref = ?",
+            (arc,),
+        )
+    } == {1: 1}
+
+
+def test_live_view_read_through_and_archive_restore(svc):
+    """LedgerX view feeds snapshot/summary/marks without rewriting the archive."""
+    _db, _catalog, service = svc
+    service.apply_raw_payload(make_small(kuva=5), "alecaframe")
+    archive = service.load_snapshot(refresh=True)
+    assert archive.source == "db" and archive.stacks[KUVA_REF] == 5
+
+    view = InventorySnapshot(source="ledgerx", stacks={KUVA_REF: 2})
+
+    def provider():
+        return view
+
+    service.set_live_view(provider)
+    assert service.load_snapshot().source == "ledgerx"
+    assert service.load_snapshot().stacks[KUVA_REF] == 2
+    assert service.summary()["source"] == "ledgerx"
+    assert service.summary()["stacks"] == 1
+    # Archive tables were not touched by installing / reading the live view.
+    assert db_stacks(service, KUVA_REF) == 5
+
+    # Switching back restores the AlecaFrame archive with refresh=True.
+    service.set_live_view(None)
+    restored = service.load_snapshot(refresh=True)
+    assert restored.source == "db" and restored.stacks[KUVA_REF] == 5
+    assert restored.upgrades.get(IMMORTAL_ONE) == 3
+
+
+def db_stacks(service: InventoryService, ref: str) -> int:
+    row = service.db.query_one(
+        "SELECT item_count FROM inventory_stacks WHERE game_ref = ?", (ref,)
+    )
+    return int(row["item_count"]) if row else 0

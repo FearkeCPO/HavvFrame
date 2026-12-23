@@ -62,12 +62,6 @@ class AppConfig:
     platinum_goal_month: int = 0
     #: 0.7.0: приветствие/быстрый старт уже показано (один раз).
     welcome_seen: bool = False
-    #: 0.6.0 LedgerX: источник инвентаря — «alecaframe» (по умолчанию) или «ledgerx».
-    inventory_mode: str = "alecaframe"
-    #: 0.6.0: вести собственный учёт LedgerX в фоне (shadow ledger).
-    ledger_enabled: bool = True
-    #: 0.6.0: снимок AlecaFrame старше N дней считается неактуальным.
-    alecaframe_max_age_days: int = 10
 
 
 def _coerce_bool(value: Any, default: bool) -> bool:

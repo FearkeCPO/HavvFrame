@@ -16,7 +16,7 @@ from __future__ import annotations
 import html
 import re
 import time
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from PySide6.QtCore import QPointF, Qt, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QPainter, QPen, QPolygonF
@@ -43,7 +43,30 @@ from ..core.links import RELEASES_URL
 from ..core.paths import app_data_dir, logs_dir
 from . import theme
 from .data import ERA_RU, prime_collection
+from .stack_reconcile_dialog import stack_reconcile_status_text
+from .upgrade_reconcile_dialog import upgrade_reconcile_status_text
+from .equip_reconcile_dialog import equip_reconcile_status_text
+from .profile_reconcile_dialog import profile_reconcile_status_text
+from .foundry_reconcile_dialog import foundry_reconcile_status_text
+from .retention_dialog import LedgerRetentionDialog, history_retention_status_text
 from .theme import fmt_compact, fmt_int
+
+#: Human descriptions of the wallet_v1 conflict reasons (shared with the report page).
+WALLET_CONFLICT_RU = {
+    "mismatch": "снимок не совпал с ожидаемым балансом",
+    "ambiguous": "невозможно однозначно подтвердить операции",
+    "no_anchor": "операции до первого снимка не подтверждены",
+    "invalid_wallet": "запись кошелька повреждена — нужен новый снимок",
+}
+
+
+def wallet_conflict_text(reason: str) -> str:
+    """Visible amber badge text for a wallet_v1 conflict (profile popup + report)."""
+    reason = str(reason or "") or "unknown"
+    return (
+        f"Баланс платины не сверён · {reason}: "
+        f"{WALLET_CONFLICT_RU.get(reason, 'нужна сверка снимка')}"
+    )
 
 
 def _card() -> QFrame:
@@ -510,6 +533,23 @@ class ProfilePopup(QFrame):
             self._vals[key] = val
             grid.addWidget(tile, i // 2, i % 2)
         lay.addLayout(grid)
+        # Stage 7: visible amber wallet-reconciliation badge + explicit acknowledgement.
+        self._wallet_warn = QLabel("")
+        self._wallet_warn.setObjectName("walletWarn")
+        self._wallet_warn.setWordWrap(True)
+        self._wallet_warn.setTextFormat(Qt.TextFormat.RichText)
+        self._wallet_warn.setStyleSheet(
+            f"color: {theme.AMBER}; font-weight: 600; background: transparent;"
+        )
+        self._wallet_warn.setVisible(False)
+        lay.addWidget(self._wallet_warn)
+        self._btn_wallet_ack = QPushButton("Принять текущий баланс как новый якорь")
+        self._btn_wallet_ack.setObjectName("linkBtn")
+        self._btn_wallet_ack.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_wallet_ack.setStyleSheet(f"color: {theme.AMBER};")
+        self._btn_wallet_ack.setVisible(False)
+        self._btn_wallet_ack.clicked.connect(self._ack_wallet_conflict)
+        lay.addWidget(self._btn_wallet_ack, 0, Qt.AlignmentFlag.AlignLeft)
         lay.addWidget(_hairline(theme.BORDER_SOFT))
 
         self._prime_line = QLabel("")
@@ -519,6 +559,22 @@ class ProfilePopup(QFrame):
         self._stamp = QLabel("")
         self._stamp.setObjectName("hint")
         lay.addWidget(self._stamp)
+        self._scalars_note = QLabel("")
+        self._scalars_note.setObjectName("hint")
+        self._scalars_note.setWordWrap(True)
+        lay.addWidget(self._scalars_note)
+
+    def _ack_wallet_conflict(self) -> None:
+        fn = getattr(self._controller, "acknowledge_wallet_conflict", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            self.refresh()
+        except Exception:  # noqa: BLE001
+            pass
 
     def refresh(self) -> None:
         try:
@@ -538,13 +594,126 @@ class ProfilePopup(QFrame):
         lvl = inv.get("player_level")
         self._mr.setText(f"MR {int(lvl)}" if lvl else "MR —")
         self._vals["platinum"].setText(fmt_int(inv.get("platinum")))
+        # 0.9.x: платина — живой кошелёк (снимок + операции), остальные валюты — снимок.
+        try:
+            p_src = str(inv.get("platinum_source") or "")
+            p_conf = str(inv.get("platinum_confidence") or "")
+            p_as_of = inv.get("platinum_as_of")
+            p_when = (
+                time.strftime("%d.%m %H:%M", time.localtime(int(p_as_of))) if p_as_of else ""
+            )
+            if p_src == "snapshot+pending":
+                p_tip = "Платина: снимок инвентаря + операции после него"
+            elif p_src == "manual_reconcile":
+                p_tip = "Платина: подтверждена вручную (новый якорь на момент сверки)"
+            elif p_src == "manual_reconcile+pending":
+                p_tip = "Платина: ручной якорь + операции после него"
+            elif p_src == "snapshot":
+                p_tip = "Платина по последнему снимку инвентаря"
+            elif p_src == "pending":
+                p_tip = "Платина: снимок ещё не получен"
+            else:
+                p_tip = "Платина"
+            if p_conf == "derived":
+                p_tip += " (расчёт по операциям)"
+            if p_when:
+                p_tip += f" · на {p_when}"
+            self._vals["platinum"].setToolTip(p_tip)
+        except Exception:  # noqa: BLE001
+            pass
         self._vals["credits"].setText(fmt_compact(inv.get("credits")))
         self._vals["ducats"].setText(fmt_int(inv.get("ducats")))
         endo = inv.get("endo")
         self._vals["endo"].setText(fmt_compact(endo))
+        # Stage 7: credits/endo/ducats/MR are snapshot-only (not live) — label/tooltip
+        # carry the snapshot time (scalars_as_of); platinum has its own live wallet
+        # metadata (platinum_as_of/confidence).
+        s_as_of = inv.get("scalars_as_of")
+        try:
+            s_ts = int(s_as_of) if s_as_of else 0
+        except (TypeError, ValueError):
+            s_ts = 0
+        if s_ts > 0:
+            s_when = time.strftime("%d.%m.%Y %H:%M", time.localtime(s_ts))
+            scalar_note = f"из снимка от {s_when}"
+        else:
+            scalar_note = "дата снимка неизвестна"
+        # Stage 11: per-field provenance may differ after a manual reconcile of one
+        # field; use scalars_v1 when present, else the legacy common watermark.
+        scalars_v1 = inv.get("scalars_v1")
+        if not isinstance(scalars_v1, Mapping):
+            scalars_v1 = {}
+
+        def _field_note(field: str) -> str:
+            entry = scalars_v1.get(field)
+            if not isinstance(entry, Mapping):
+                return scalar_note
+            src = str(entry.get("source") or "")
+            a = entry.get("as_of")
+            try:
+                a_ts = int(a) if a else 0
+            except (TypeError, ValueError):
+                a_ts = 0
+            when = time.strftime("%d.%m.%Y %H:%M", time.localtime(a_ts)) if a_ts > 0 else ""
+            if src == "manual_reconcile":
+                return f"сверено вручную от {when}" if when else "сверено вручную"
+            if when:
+                return f"из снимка от {when}"
+            return "дата снимка неизвестна"
+
+        note_credits = _field_note("credits")
+        note_ducats = _field_note("ducats")
+        note_endo = _field_note("endo")
+        note_level = _field_note("player_level")
+        self._vals["credits"].setToolTip(f"Кредиты — {note_credits} (не live)")
+        self._vals["ducats"].setToolTip(f"Дукаты — {note_ducats} (не live)")
         self._vals["endo"].setToolTip(
-            f"Эндо: {fmt_int(endo)} (FusionPoints из AlecaFrame)" if endo is not None else "Эндо: нет данных"
+            (f"Эндо: {fmt_int(endo)} — " if endo is not None else "Эндо — ")
+            + f"{note_endo} (FusionPoints, не live)"
         )
+        self._mr.setToolTip(f"Ранг мастерства (PlayerLevel) — {note_level} (не live)")
+        manual_any = any(
+            isinstance(scalars_v1.get(f), Mapping)
+            and str((scalars_v1.get(f) or {}).get("source") or "") == "manual_reconcile"
+            for f in ("credits", "ducats", "endo", "player_level")
+        )
+        if manual_any:
+            self._scalars_note.setText(
+                f"Кредиты — {note_credits}; дукаты — {note_ducats}; эндо — {note_endo}; "
+                f"MR — {note_level} (значения не live, только на момент); "
+                "платина — по кошельку LedgerX."
+            )
+        else:
+            self._scalars_note.setText(
+                f"Кредиты, эндо, дукаты и MR — {scalar_note} (не live); "
+                "платина — по кошельку LedgerX."
+            )
+        try:
+            self._wallet_warn.setVisible(False)
+            self._btn_wallet_ack.setVisible(False)
+            conflict = bool(inv.get("wallet_conflict"))
+            reason = str(inv.get("wallet_conflict_reason") or "")
+            if conflict or reason:
+                reason = reason or "unknown"
+                self._wallet_warn.setText(wallet_conflict_text(reason))
+                self._wallet_warn.setToolTip(
+                    "Платина в снимке не сходится с кошельком. Подтверди текущий баланс "
+                    "или дождись нового полного снимка инвентаря."
+                )
+                self._wallet_warn.setVisible(True)
+                if "wallet_conflict_can_ack" in inv:
+                    can_ack = bool(inv.get("wallet_conflict_can_ack"))
+                else:
+                    can_ack = reason != "invalid_wallet"
+                self._btn_wallet_ack.setVisible(True)
+                self._btn_wallet_ack.setEnabled(can_ack)
+                self._btn_wallet_ack.setToolTip(
+                    "Снять конфликт, сохранив текущий якорь, операции и историю."
+                    if can_ack
+                    else "Нужен новый полный снимок инвентаря: нет валидного якоря."
+                )
+        except Exception:  # noqa: BLE001
+            pass
         self._pc.setText(f"MR {int(lvl)}" if lvl else "MR —")
         try:
             done, total = prime_collection(getattr(self._controller, "db", None), inv)
@@ -553,7 +722,13 @@ class ProfilePopup(QFrame):
         self._prime_line.setText(f"Прайм-сетов собрано: {done} из {total}")
         ts = inv.get("fetched_at")
         stamp = time.strftime("%d.%m.%Y %H:%M", time.localtime(int(ts))) if ts else "—"
-        self._stamp.setText(f"Данные актуальны · обновлено {stamp}")
+        p_source_now = inv.get("platinum_source")
+        live_note = (
+            " · платина с операциями" if p_source_now == "snapshot+pending" else ""
+        )
+        if p_source_now == "manual_reconcile":
+            live_note = " · платина сверена вручную"
+        self._stamp.setText(f"Снимок инвентаря · обновлено {stamp}{live_note}")
 
     def showEvent(self, ev: Any) -> None:  # noqa: N802
         super().showEvent(ev)
@@ -576,6 +751,10 @@ class SettingsPage(QWidget):
         self._panels: dict[str, QWidget] = {}
         self._tess_confirm = False
         self._tess_downloading = False
+        # Stage 13: manual history retention dialog/worker state.
+        self._retention_dialog: Optional[Any] = None
+        self._retention_busy = False
+        self._retention_error = ""
         # 0.8.2: скроллится ТОЛЬКО тело вкладки (см. _build), а шапка, табы и футер —
         # фиксированная рамка страницы: табы не уезжают за скроллом и не сжимаются.
         self._build()
@@ -583,6 +762,24 @@ class SettingsPage(QWidget):
             sig = getattr(controller, "tesseract_done", None)
             if sig is not None:
                 sig.connect(self._on_tesseract_done)
+        except Exception:
+            pass
+        try:
+            sig = getattr(controller, "db_maintenance_done", None)
+            if sig is not None:
+                sig.connect(self._on_db_maintenance_done)
+        except Exception:
+            pass
+        try:
+            sig = getattr(controller, "ledger_retention_done", None)
+            if sig is not None:
+                sig.connect(self._on_ledger_retention_done)
+        except Exception:
+            pass
+        try:
+            sig = getattr(controller, "ledger_retention_preview_done", None)
+            if sig is not None:
+                sig.connect(self._on_ledger_retention_preview_done)
         except Exception:
             pass
         self.sync_from_config()
@@ -1036,6 +1233,30 @@ class SettingsPage(QWidget):
         a2.addWidget(self._btn_import)
         a2.addStretch(1)
         l3.addLayout(a2)
+        # Stage 7: online backup + full integrity check run in controller workers.
+        a3 = QHBoxLayout()
+        a3.setSpacing(8)
+        self._btn_db_backup = _caps(QPushButton("Сохранить резервную копию…"))
+        self._btn_db_backup.setObjectName("secondary")
+        self._btn_db_backup.setToolTip(
+            "Online-копия базы SQLite (включая незачекпоинченный WAL) в backups или выбранный файл"
+        )
+        self._btn_db_backup.clicked.connect(self._backup_database)
+        a3.addWidget(self._btn_db_backup)
+        self._btn_db_check = _caps(QPushButton("Проверить базу"))
+        self._btn_db_check.setObjectName("ghost")
+        self._btn_db_check.setToolTip(
+            "Полная проверка целостности SQLite на временной копии; база не изменяется"
+        )
+        self._btn_db_check.clicked.connect(self._check_database)
+        a3.addWidget(self._btn_db_check)
+        a3.addStretch(1)
+        l3.addLayout(a3)
+        self._db_ops_label = QLabel("")
+        self._db_ops_label.setObjectName("hint")
+        self._db_ops_label.setWordWrap(True)
+        self._db_ops_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        l3.addWidget(self._db_ops_label)
         pl.addWidget(c3)
 
         # dev
@@ -1061,6 +1282,8 @@ class SettingsPage(QWidget):
     def set_tab(self, key: str) -> None:
         if key not in self._panels:
             return
+        self._reset_ledger_clear_confirm()
+        self._close_retention_dialog()
         self._tab = key
         for k, panel in self._panels.items():
             panel.setVisible(k == key)
@@ -1237,6 +1460,35 @@ class SettingsPage(QWidget):
         self._ledger_status_label.setObjectName("hint")
         self._ledger_status_label.setWordWrap(True)
         l.addWidget(self._ledger_status_label)
+        # Stage 8: last manual stack confirmation — with the explicit «только стеки»
+        # coverage caveat (never presented as a full inventory check).
+        self._stack_reconcile_label = QLabel("Стеки вручную не сверялись.")
+        self._stack_reconcile_label.setObjectName("hint")
+        self._stack_reconcile_label.setWordWrap(True)
+        l.addWidget(self._stack_reconcile_label)
+        # Stage 9: last manual upgrade/ranks confirmation — only upgrade-ranks
+        # (no rivens); never presented as a full inventory check.
+        self._upgrade_reconcile_label = QLabel("Моды и ранги вручную не сверялись.")
+        self._upgrade_reconcile_label.setObjectName("hint")
+        self._upgrade_reconcile_label.setWordWrap(True)
+        l.addWidget(self._upgrade_reconcile_label)
+        # Stage 10: last manual equipment confirmation — only aggregate built-instance
+        # counts (no XP/instances/mods/foundry); never a full inventory check.
+        self._equip_reconcile_label = QLabel("Оборудование вручную не сверялось.")
+        self._equip_reconcile_label.setObjectName("hint")
+        self._equip_reconcile_label.setWordWrap(True)
+        l.addWidget(self._equip_reconcile_label)
+        # Stage 11: last manual currency/profile confirmation — numeric fields only.
+        self._profile_reconcile_label = QLabel("Валюты и профиль вручную не сверялись.")
+        self._profile_reconcile_label.setObjectName("hint")
+        self._profile_reconcile_label.setWordWrap(True)
+        l.addWidget(self._profile_reconcile_label)
+        # Stage 12: last manual foundry/pending confirmation — aggregated blueprint
+        # orders only (no job ids/ItemIds, no ingredients/results); never a full check.
+        self._foundry_reconcile_label = QLabel("Кузница вручную не сверялась.")
+        self._foundry_reconcile_label.setObjectName("hint")
+        self._foundry_reconcile_label.setWordWrap(True)
+        l.addWidget(self._foundry_reconcile_label)
         pl.addWidget(c)
 
         # 0.8.0 round 2 (W1/B5): 2–3 строки по-человечески + «Подробнее (LedgerX)» с деталями.
@@ -1317,12 +1569,14 @@ class SettingsPage(QWidget):
         l4.addLayout(self._reconcile_box)
         pl.addWidget(c4)
 
-        # 0.7.0: ручная правка количества
+        # 0.7.0: ручная правка количества (stage 8: это НЕ сверка и не подтверждает покрытие)
         c5, l5 = _card_layout(spacing=8)
-        l5.addWidget(_section_title("РУЧНАЯ ПРАВКА"))
+        l5.addWidget(_section_title("РУЧНАЯ ПРАВКА (НЕ СВЕРКА)"))
         l5.addWidget(
             self._hint(
-                "Найди предмет и задай фактическое количество — учёт запишет это как ручную правку."
+                "Найди предмет и задай фактическое количество — учёт запишет это как ручную "
+                "правку. Это быстрая правка одной позиции, а не сверка стеков: подтверждение "
+                "«Стеки сверены вручную» она не создаёт."
             )
         )
         mrow = QHBoxLayout()
@@ -1350,8 +1604,248 @@ class SettingsPage(QWidget):
         l5.addWidget(self._manual_results)
         pl.addWidget(c5)
 
+        # Stage 7: full LedgerX reset (two-step confirmation + explicit warning).
+        c6r, l6r = _card_layout(spacing=8)
+        l6r.addWidget(_section_title("ОЧИСТКА СТАРОЙ ИСТОРИИ"))
+        l6r.addWidget(
+            self._hint(
+                "Ручная очистка старой истории LedgerX — автоматически по расписанию ничего "
+                "не удаляется. Удаляются только старые resolved-события, старые платиновые "
+                "операции вне активных/неподтверждённых и старые снимки баланса (кроме "
+                "последнего якоря до отсечки). Unresolved-расхождения, ожидающие и "
+                "неподтверждённые операции, инвентарь, кузница, ранги, настройки и wf_* "
+                "сохраняются. Перед удалением автоматически создаётся полный backup базы в "
+                "папке backups; путь показывается в результате."
+            )
+        )
+        self._btn_ledger_retention = _caps(QPushButton("Очистить старую историю…"))
+        self._btn_ledger_retention.setObjectName("ghost")
+        self._btn_ledger_retention.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_ledger_retention.setToolTip(
+            "Выбрать срок и удалить старую безопасную историю после полного backup базы"
+        )
+        self._btn_ledger_retention.clicked.connect(self._open_ledger_retention)
+        l6r.addWidget(self._btn_ledger_retention, 0, Qt.AlignmentFlag.AlignLeft)
+        self._retention_label = QLabel("Старая история LedgerX вручную не очищалась.")
+        self._retention_label.setObjectName("hint")
+        self._retention_label.setWordWrap(True)
+        self._retention_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        l6r.addWidget(self._retention_label)
+        pl.addWidget(c6r)
+
+        # Stage 7: full LedgerX reset (two-step confirmation + explicit warning).
+        c6, l6 = _card_layout(spacing=8)
+        l6.addWidget(_section_title("СБРОС УЧЁТА LEDGERX"))
+        l6.addWidget(
+            self._hint(
+                "Полный сброс удалит инвентарь LedgerX, журнал изменений, платиновые операции, "
+                "историю баланса и кошелёк (якорь и ожидающие операции). Сырой архив AlecaFrame "
+                "(inventory_*) и наблюдения Warframe.Market (wf_*) сохранятся. Вернуть данные "
+                "нельзя; в режиме AlecaFrame книга может снова заполниться из архива при "
+                "следующем запуске."
+            )
+        )
+        self._ledger_clear_confirm = False
+        self._btn_ledger_clear = _caps(QPushButton("Сбросить учёт LedgerX…"))
+        self._btn_ledger_clear.setObjectName("danger")
+        self._btn_ledger_clear.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_ledger_clear.setToolTip(
+            "Удалить все таблицы ledger_* без возможности восстановления"
+        )
+        self._btn_ledger_clear.clicked.connect(self._on_ledger_clear_clicked)
+        l6.addWidget(self._btn_ledger_clear, 0, Qt.AlignmentFlag.AlignLeft)
+        pl.addWidget(c6)
+
         pl.addStretch(1)
         self._refresh_ledger_status()
+
+    def _on_ledger_clear_clicked(self) -> None:
+        if not getattr(self, "_ledger_clear_confirm", False):
+            self._ledger_clear_confirm = True
+            self._btn_ledger_clear.setText("Точно сбросить всё? Нажми ещё раз для подтверждения")
+            return
+        self._ledger_clear_confirm = False
+        self._btn_ledger_clear.setText("Сбросить учёт LedgerX…")
+        fn = getattr(self._controller, "clear_ledger", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001
+                pass
+        self._reconcile_sig = None
+        self._refresh_ledger_status()
+
+    def _reset_ledger_clear_confirm(self) -> None:
+        """Drop a pending two-step clear confirmation (tab switch / page hidden)."""
+        if not getattr(self, "_ledger_clear_confirm", False):
+            return
+        self._ledger_clear_confirm = False
+        try:
+            self._btn_ledger_clear.setText("Сбросить учёт LedgerX…")
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ---- Stage 13: manual history retention (dialog → controller worker) ----
+    def _open_ledger_retention(self) -> None:
+        """Open the retention dialog; it only collects period + two-step confirm."""
+        if getattr(self, "_retention_busy", False):
+            return
+        existing = getattr(self, "_retention_dialog", None)
+        if existing is not None:
+            try:
+                existing.show()
+                existing.raise_()
+                existing.activateWindow()
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        self._cancel_retention_preview()
+        dialog = LedgerRetentionDialog(self)
+        dialog.preview_requested.connect(self._on_retention_preview_requested)
+        dialog.accepted.connect(lambda d=dialog: self._start_ledger_retention(d.days()))
+        dialog.finished.connect(lambda _r, d=dialog: self._on_retention_dialog_finished(d))
+        self._retention_dialog = dialog
+        dialog.open()
+
+    def _cancel_retention_preview(self) -> None:
+        try:
+            fn = getattr(self._controller, "cancel_ledger_history_retention_preview", None)
+            if callable(fn):
+                fn()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_retention_preview_requested(self, days: int) -> None:
+        """Enqueue the async preview worker (never scan the ledger on the UI thread)."""
+        dialog = getattr(self, "_retention_dialog", None)
+        if dialog is None:
+            return
+        fn = getattr(self._controller, "request_ledger_history_retention_preview", None)
+        if callable(fn):
+            try:
+                fn(int(days))
+                return
+            except Exception as exc:  # noqa: BLE001
+                dialog.set_preview(
+                    {"ok": False, "error": str(exc) or type(exc).__name__, "days": int(days)}
+                )
+                return
+        # Fake/test controllers without the async API: no worker exists there.
+        sync_fn = getattr(self._controller, "ledger_history_retention_preview", None)
+        if callable(sync_fn):
+            try:
+                result = dict(sync_fn(int(days)) or {})
+            except Exception as exc:  # noqa: BLE001
+                result = {"ok": False, "error": str(exc) or type(exc).__name__}
+            result["days"] = int(days)
+            dialog.set_preview(result)
+            return
+        dialog.set_preview(
+            {
+                "ok": False,
+                "error": "оценка объёма недоступна в этом режиме",
+                "days": int(days),
+            }
+        )
+
+    def _on_ledger_retention_preview_done(self, _token: Any, payload: Any) -> None:
+        dialog = getattr(self, "_retention_dialog", None)
+        if dialog is None:
+            return
+        try:
+            dialog.set_preview(payload)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_retention_dialog_finished(self, dialog: Any) -> None:
+        if getattr(self, "_retention_dialog", None) is dialog:
+            self._retention_dialog = None
+        self._cancel_retention_preview()
+        try:
+            dialog.deleteLater()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _close_retention_dialog(self) -> None:
+        dialog = getattr(self, "_retention_dialog", None)
+        if dialog is None:
+            return
+        self._retention_dialog = None
+        try:
+            dialog.reject()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _set_retention_status(self, text: str, ok: Optional[bool] = None) -> None:
+        try:
+            self._retention_label.setText(str(text))
+            _tone(
+                self._retention_label,
+                theme.GREEN if ok is True else theme.RED if ok is False else theme.TEXT_DIM,
+                400,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _start_ledger_retention(self, days: int) -> None:
+        if getattr(self, "_retention_busy", False):
+            return
+        fn = getattr(self._controller, "start_ledger_history_prune", None)
+        if not callable(fn):
+            message = "Очистка старой истории недоступна в этом режиме."
+            self._retention_error = message
+            self._set_retention_status(message, False)
+            return
+        try:
+            started = bool(fn(int(days)))
+        except Exception as exc:  # noqa: BLE001
+            message = f"Не удалось запустить очистку: {exc}"
+            self._retention_error = message
+            self._set_retention_status(message, False)
+            return
+        if not started:
+            message = "Очистка или другое обслуживание базы уже выполняется."
+            self._retention_error = message
+            self._set_retention_status(message, False)
+            return
+        self._retention_error = ""
+        self._retention_busy = True
+        try:
+            self._btn_ledger_retention.setEnabled(False)
+        except Exception:  # noqa: BLE001
+            pass
+        self._set_retention_status(
+            "Создаю резервную копию и очищаю старую историю…", None
+        )
+
+    def _on_ledger_retention_done(self, ok: Any, payload: Any) -> None:
+        self._retention_busy = False
+        try:
+            self._btn_ledger_retention.setEnabled(True)
+        except Exception:  # noqa: BLE001
+            pass
+        data = payload if isinstance(payload, Mapping) else {}
+        if bool(ok):
+            self._retention_error = ""
+            try:
+                self._refresh_ledger_status()
+            except Exception:  # noqa: BLE001
+                pass
+            self._set_retention_status(history_retention_status_text(data), True)
+        else:
+            message = (
+                "Не удалось очистить старую историю: "
+                + str(data.get("error") or "неизвестная ошибка")
+            )
+            self._retention_error = message
+            self._set_retention_status(message, False)
+
+    def hideEvent(self, event: Any) -> None:  # noqa: N802
+        self._reset_ledger_clear_confirm()
+        self._close_retention_dialog()
+        super().hideEvent(event)
 
     @staticmethod
     def _fmt_age(seconds: Any) -> str:
@@ -1417,6 +1911,18 @@ class SettingsPage(QWidget):
             self._aleca_status_label.setText("AlecaFrame: состояние неизвестно")
             _tone(self._aleca_status_label, theme.TEXT_DIM)
 
+        # журнал/статусы сверок читаем ДО строки «Учёт: …», чтобы подтверждённая
+        # ручная сверка кузницы не пряталась за «данных пока нет» (pending не
+        # входит в COUNT_SECTIONS и не считается предметами).
+        st_data: dict[str, Any] = {}
+        try:
+            lst = getattr(self._controller, "ledger_status", None)
+            st_data = dict(lst() or {}) if callable(lst) else {}
+            recent = list(st_data.get("recent") or [])
+        except Exception:  # noqa: BLE001
+            st_data = {}
+            recent = []
+
         ledger = health.get("ledger") or {}
         items = int(ledger.get("items") or 0)
         events = int(ledger.get("events") or 0)
@@ -1433,6 +1939,14 @@ class SettingsPage(QWidget):
                 f"{events} {_plural(events, 'запись', 'записи', 'записей')}{snap_txt}{active}"
             )
             _tone(self._ledger_status_label, theme.GREEN if mode == "ledgerx" else theme.TEXT)
+        elif isinstance(st_data.get("foundry_reconcile"), Mapping):
+            # Pending foundry rows are not COUNT_SECTIONS and do not count as items;
+            # a confirmed manual foundry baseline must not be hidden behind «нет данных».
+            self._ledger_status_label.setText(
+                "Учёт: подтверждена ручная сверка кузницы; заказы по чертежам не входят "
+                "в счётчик предметов"
+            )
+            _tone(self._ledger_status_label, theme.GOLD if mode == "ledgerx" else theme.TEXT_DIM)
         else:
             self._ledger_status_label.setText(
                 "Учёт: данных пока нет — появятся после первого обновления AlecaFrame или импорта"
@@ -1441,11 +1955,44 @@ class SettingsPage(QWidget):
 
         # журнал
         try:
-            lst = getattr(self._controller, "ledger_status", None)
-            st_data = dict(lst() or {}) if callable(lst) else {}
-            recent = list(st_data.get("recent") or [])
+            self._stack_reconcile_label.setText(
+                stack_reconcile_status_text(st_data.get("stack_reconcile"))
+            )
         except Exception:  # noqa: BLE001
-            recent = []
+            pass
+        try:
+            self._upgrade_reconcile_label.setText(
+                upgrade_reconcile_status_text(st_data.get("upgrade_reconcile"))
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._equip_reconcile_label.setText(
+                equip_reconcile_status_text(st_data.get("equip_reconcile"))
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._profile_reconcile_label.setText(
+                profile_reconcile_status_text(st_data.get("profile_reconcile"))
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._foundry_reconcile_label.setText(
+                foundry_reconcile_status_text(st_data.get("foundry_reconcile"))
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        if not getattr(self, "_retention_busy", False) and not getattr(
+            self, "_retention_error", ""
+        ):
+            try:
+                self._retention_label.setText(
+                    history_retention_status_text(st_data.get("last_retention"))
+                )
+            except Exception:  # noqa: BLE001
+                pass
         if not recent:
             self._ledger_events_label.setText(_JOURNAL_EMPTY_HTML)
             self._ledger_events_label.setToolTip("")
@@ -1838,6 +2385,82 @@ class SettingsPage(QWidget):
         except Exception:  # noqa: BLE001
             pass
         self.refresh_system_status()
+
+    # ---- Stage 7: database backup / integrity (workers in the controller) -----
+    def _set_db_ops(self, text: str, ok: Optional[bool] = None) -> None:
+        try:
+            self._db_ops_label.setText(str(text))
+            _tone(
+                self._db_ops_label,
+                theme.GREEN if ok is True else theme.RED if ok is False else theme.TEXT_DIM,
+                400,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _set_db_buttons_enabled(self, enabled: bool) -> None:
+        for name in ("_btn_db_backup", "_btn_db_check", "_btn_ledger_retention"):
+            try:
+                getattr(self, name).setEnabled(bool(enabled))
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _backup_database(self) -> None:
+        fn = getattr(self._controller, "start_database_backup", None)
+        if not callable(fn):
+            self._set_db_ops("Резервное копирование недоступно в этом режиме.", False)
+            return
+        try:
+            default_dir = app_data_dir() / "backups"
+            default_dir.mkdir(parents=True, exist_ok=True)
+            default = default_dir / f"havvframe-backup-{time.strftime('%Y%m%d-%H%M%S')}.sqlite"
+            path, _ = QFileDialog.getSaveFileName(
+                self,
+                "Сохранить резервную копию базы",
+                str(default),
+                "База SQLite (*.sqlite *.db);;Все файлы (*)",
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._set_db_ops(f"Не удалось выбрать файл: {exc}", False)
+            return
+        if not path:
+            return
+        self._set_db_ops("", None)
+        try:
+            started = bool(fn(str(path)))
+        except Exception as exc:  # noqa: BLE001
+            self._set_db_ops(f"Не удалось запустить резервное копирование: {exc}", False)
+            return
+        if not started:
+            if not self._db_ops_label.text():
+                self._set_db_ops(
+                    "Резервное копирование уже выполняется или база недоступна.", False
+                )
+            return
+        self._set_db_buttons_enabled(False)
+        self._set_db_ops("Сохраняю резервную копию…", None)
+
+    def _check_database(self) -> None:
+        fn = getattr(self._controller, "start_database_check", None)
+        if not callable(fn):
+            self._set_db_ops("Проверка базы недоступна в этом режиме.", False)
+            return
+        self._set_db_ops("", None)
+        try:
+            started = bool(fn())
+        except Exception as exc:  # noqa: BLE001
+            self._set_db_ops(f"Не удалось запустить проверку: {exc}", False)
+            return
+        if not started:
+            if not self._db_ops_label.text():
+                self._set_db_ops("Проверка уже выполняется или база недоступна.", False)
+            return
+        self._set_db_buttons_enabled(False)
+        self._set_db_ops("Проверяю целостность базы…", None)
+
+    def _on_db_maintenance_done(self, action: Any, ok: bool, message: Any) -> None:
+        self._set_db_buttons_enabled(True)
+        self._set_db_ops(str(message), bool(ok))
 
     def _tess_download_clicked(self) -> None:
         if getattr(self, "_tess_downloading", False):

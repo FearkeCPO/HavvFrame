@@ -104,6 +104,7 @@ chrome.py недоступен) + минимальный override #tableHead (pa
 from __future__ import annotations
 
 import html
+import time
 from datetime import datetime, timezone
 from string import Template
 from typing import Any, Callable, Optional, Sequence
@@ -490,6 +491,12 @@ class MarketPage(QWidget):
         self._last_state: dict[str, Any] = {}
         self._sell_dialog: Optional[Any] = None
         self._sold_dialog: Optional[Any] = None
+        # Stage 6: persisted WFM pending sale observations («Требуют подтверждения»).
+        self._pending_box: Optional[QFrame] = None
+        self._pending_title: Optional[QLabel] = None
+        self._pending_rows_layout: Optional[QVBoxLayout] = None
+        self._pending_rows: list[Any] = []
+        self._pending_dialog: Optional[Any] = None
         self._delete_armed: Optional[str] = None
         self._sold_armed: Optional[str] = None
         self._delete_btn: Optional[QPushButton] = None
@@ -791,6 +798,27 @@ class MarketPage(QWidget):
         sb.addWidget(self._btn_cancel_all, 0, Qt.AlignmentFlag.AlignVCenter)
         self._summary_bar.setVisible(False)
         op.addWidget(self._summary_bar)
+        # --- stage 6: «Требуют подтверждения (N)» — only when pending exist -------
+        self._pending_box = QFrame()
+        self._pending_box.setObjectName("pendingSales")
+        self._pending_box.setStyleSheet(
+            "QFrame#pendingSales { background: transparent; border: 1px solid "
+            f"{theme.BORDER_GOLD}; }}"
+        )
+        pv = QVBoxLayout(self._pending_box)
+        pv.setContentsMargins(12, 10, 12, 10)
+        pv.setSpacing(6)
+        self._pending_title = QLabel("")
+        self._pending_title.setObjectName("pendingSalesTitle")
+        _caps(self._pending_title)
+        pv.addWidget(self._pending_title)
+        self._pending_rows_layout = QVBoxLayout()
+        self._pending_rows_layout.setContentsMargins(0, 0, 0, 0)
+        self._pending_rows_layout.setSpacing(6)
+        pv.addLayout(self._pending_rows_layout)
+        self._pending_box.setVisible(False)
+        # The pending block sits ABOVE the summary/bulk bar (never below the list).
+        op.insertWidget(op.indexOf(self._summary_bar), self._pending_box)
         self._orders_scroll = QScrollArea()
         self._orders_scroll.setWidgetResizable(True)
         self._orders_scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -939,6 +967,7 @@ class MarketPage(QWidget):
             # 0.8.2 fix: передаём available=False явно, иначе {} трактовался как «просто не вошёл»
             # и вместо «МОДУЛЬ АККАУНТА НЕДОСТУПЕН» показывалась подсказка входа.
             self._render_orders({"available": False, "logged_in": False})
+            self._render_pending_sales(False)
             return
         if logged:
             name = html.escape(str(state.get("name") or "аккаунт"))
@@ -971,6 +1000,141 @@ class MarketPage(QWidget):
             self._login_row.setVisible(True)
             self._token_row.setVisible(True)
         self._render_orders(state)
+        self._render_pending_sales(logged)
+
+    # ---------------------------------------------------------- stage 6: pending WFM sales
+    def _clear_pending_sales(self) -> None:
+        for w in self._pending_rows:
+            try:
+                w.setParent(None)
+                w.deleteLater()
+            except Exception:  # noqa: BLE001
+                pass
+        self._pending_rows = []
+        if self._pending_title is not None:
+            self._pending_title.setText("")
+
+    def _render_pending_sales(self, visible: bool = True) -> None:
+        """Compact «Требуют подтверждения (N)» block — only while pending exist."""
+        self._clear_pending_sales()
+        box = self._pending_box
+        layout = self._pending_rows_layout
+        if box is None or layout is None:
+            return
+        pending: list[dict[str, Any]] = []
+        fn = getattr(self._controller, "market_pending_sales", None)
+        if visible and callable(fn):
+            try:
+                pending = [dict(o) for o in (fn() or []) if isinstance(o, dict)]
+            except Exception:  # noqa: BLE001 - never break the page
+                pending = []
+        if not pending:
+            box.setVisible(False)
+            return
+        if self._pending_title is not None:
+            self._pending_title.setText(f"Требуют подтверждения ({len(pending)})")
+        for obs in pending:
+            row = self._make_pending_row(obs)
+            layout.addWidget(row)
+            self._pending_rows.append(row)
+        box.setVisible(True)
+
+    def _make_pending_row(self, obs: dict[str, Any]) -> QWidget:
+        row = QFrame()
+        row.setObjectName("pendingSaleRow")
+        try:
+            obs_id = int(obs.get("id") or 0)
+        except (TypeError, ValueError):
+            obs_id = 0
+        row.setProperty("obsId", obs_id)
+        lay = QHBoxLayout(row)
+        lay.setContentsMargins(0, 2, 0, 2)
+        lay.setSpacing(10)
+        left = QVBoxLayout()
+        left.setSpacing(2)
+        name = QLabel(str(obs.get("name") or obs.get("item_id") or "предмет"))
+        name.setObjectName("pendingSaleName")
+        name.setStyleSheet(f"color: {theme.TEXT}; font-weight: 600; background: transparent;")
+        left.addWidget(name)
+        try:
+            delta = max(0, int(obs.get("delta_qty") or 0))
+        except (TypeError, ValueError):
+            delta = 0
+        try:
+            total = int(obs.get("total") or 0)
+        except (TypeError, ValueError):
+            total = 0
+        try:
+            ts = float(obs.get("first_detected") or 0.0)
+        except (TypeError, ValueError):
+            ts = 0.0
+        when = time.strftime("%d.%m %H:%M", time.localtime(ts)) if ts > 0 else ""
+        reason = str(
+            obs.get("reason_text")
+            or obs.get("reason")
+            or ("ордер исчез" if int(obs.get("observed_qty") or 0) == 0 else "количество уменьшилось")
+        )
+        meta = QLabel(f"×{delta} (Δ)  ·  ≈ {total} пл.  ·  {reason}" + (f"  ·  {when}" if when else ""))
+        meta.setObjectName("pendingSaleMeta")
+        meta.setStyleSheet(f"color: {theme.TEXT_DIM}; background: transparent;")
+        meta.setWordWrap(True)
+        left.addWidget(meta)
+        lay.addLayout(left, 1)
+        btn_sold = QPushButton("Продано")
+        btn_sold.setObjectName("orderBtn")
+        btn_sold.setProperty("pendingAction", "confirm")
+        btn_sold.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_sold.setToolTip("Подтвердить продажу и записать её в LedgerX (без запросов к WFM)")
+        _caps(btn_sold)
+        btn_sold.clicked.connect(
+            lambda _=False, oid=obs_id: self._pending_confirm_clicked(oid)
+        )
+        lay.addWidget(btn_sold, 0, Qt.AlignmentFlag.AlignVCenter)
+        btn_reject = QPushButton("Не продажа")
+        btn_reject.setObjectName("orderBtn")
+        btn_reject.setProperty("pendingAction", "reject")
+        btn_reject.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_reject.setToolTip("Ордер исчез или уменьшился не из-за продажи — ничего не записывать")
+        _caps(btn_reject)
+        btn_reject.clicked.connect(
+            lambda _=False, oid=obs_id: self._pending_reject_clicked(oid)
+        )
+        lay.addWidget(btn_reject, 0, Qt.AlignmentFlag.AlignVCenter)
+        return row
+
+    def _pending_confirm_clicked(self, obs_id: int) -> None:
+        fn = getattr(self._controller, "market_pending_sales", None)
+        obs: Optional[dict[str, Any]] = None
+        if callable(fn):
+            try:
+                for o in fn() or []:
+                    if isinstance(o, dict) and int(o.get("id") or 0) == int(obs_id):
+                        obs = dict(o)
+                        break
+            except Exception:  # noqa: BLE001
+                obs = None
+        if obs is None:
+            self.refresh_account_ui()
+            return
+        try:
+            from .sold_dialog import PendingSaleDialog
+
+            dlg = PendingSaleDialog(self._controller, obs, parent=self.window())
+            self._pending_dialog = dlg
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+        except Exception:  # noqa: BLE001
+            self._pending_dialog = None
+
+    def _pending_reject_clicked(self, obs_id: int) -> None:
+        fn = getattr(self._controller, "market_reject_wf_sale", None)
+        if callable(fn):
+            try:
+                fn(int(obs_id))
+            except Exception:  # noqa: BLE001
+                pass
+        self.refresh_account_ui()
 
     def _set_summary(self, text: str) -> None:
         self._orders_summary.setText(text)

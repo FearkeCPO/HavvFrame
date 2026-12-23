@@ -25,6 +25,7 @@ def _prime_item(app):
 
 
 def test_wf_sale_decrements_ledger_and_records_platinum(temp_data_dir):
+    """Stage 6: исчезновение ордера → pending (без списания); confirm применяет продажу."""
     app = _app()
     try:
         item = _prime_item(app)
@@ -33,23 +34,39 @@ def test_wf_sale_decrements_ledger_and_records_platinum(temp_data_dir):
         snap.stacks = {ref: 5}
         app.ledger.clear()
         app.ledger.apply_snapshot(snap, "seed")
+        app._account_user = {"id": "acc-1", "ingame_name": "Tenno"}
         order = {"id": "o1", "itemId": item["id"], "type": "sell", "platinum": 7,
                  "quantity": 2, "visible": True}
-        app._orders_fetched_at = int(time.time()) - 300
-        app._my_orders = [order]
-        app._handle_account_result("orders", [])  # ордер исчез → продажа
+        app._handle_account_result("orders", [order])  # первый валидный список — только seed
+        assert app.market_pending_sales() == []
+        assert app.ledger.state()["stack"].get(ref) == 5
+        app._handle_account_result("orders", [])  # ордер исчез → pending, не продажа
+        pending = app.market_pending_sales()
+        assert len(pending) == 1 and pending[0]["delta_qty"] == 2
+        assert pending[0]["reason"] == "disappeared" and pending[0]["name"]
+        assert pending[0]["total"] == 14
+        assert app.ledger.state()["stack"].get(ref) == 5
+        assert app.ledger.plat_tx() == []
+        assert app.market_confirm_wf_sale(pending[0]["id"]) is True
+        assert app.market_pending_sales() == []
         assert app.ledger.state()["stack"].get(ref) == 3
         ev = app.ledger.events(limit=3)
         assert ev[0]["reason"] == "sale" and ev[0]["delta"] == -2
         tx = app.ledger.plat_tx()
         assert tx and tx[0]["delta"] == 14 and tx[0]["qty"] == 2 and tx[0]["unit_price"] == 7
         assert tx[0]["category"] == "prime_junk"
+        # Повторный confirm / следующий poll не применяют продажу второй раз.
+        assert app.market_confirm_wf_sale(pending[0]["id"]) is False
+        app._handle_account_result("orders", [])
+        assert app.market_pending_sales() == []
+        assert len(app.ledger.plat_tx()) == 1
+        assert app.ledger.state()["stack"].get(ref) == 3
     finally:
         app.shutdown()
 
 
-def test_wf_sale_after_snapshot_resolves_deficit(temp_data_dir):
-    """Снимок уже списал предмет → продажа не списывает второй раз, а закрывает недостачу."""
+def test_wf_sale_after_snapshot_decrements_live_state_and_keeps_deficit(temp_data_dir):
+    """0.9.x/6: pending не меняет state; confirm уменьшает state и оставляет старую недостачу."""
     app = _app()
     try:
         item = _prime_item(app)
@@ -57,21 +74,49 @@ def test_wf_sale_after_snapshot_resolves_deficit(temp_data_dir):
         app.ledger.clear()
         snap = InventorySnapshot()
         snap.stacks = {ref: 5}
+        snap.platinum = 100
         app.ledger.apply_snapshot(snap, "seed")
         snap2 = InventorySnapshot()
         snap2.stacks = {ref: 3}
+        snap2.platinum = 100
         app.ledger.apply_snapshot(snap2, "alecaframe", recipes=app.recipes)
         un = app.ledger.unresolved()
         assert len(un) == 1 and un[0]["delta"] == -2
+        app._account_user = {"id": "acc-2", "ingame_name": "Tenno"}
         order = {"id": "o2", "itemId": item["id"], "type": "sell", "platinum": 7,
                  "quantity": 2, "visible": True}
-        app._orders_fetched_at = int(time.time()) - 300
-        app._my_orders = [order]
+        app._handle_account_result("orders", [order])  # seed baseline
         app._handle_account_result("orders", [])
-        assert app.ledger.unresolved() == []
-        assert app.ledger.state()["stack"].get(ref) == 3  # не 1
+        pending = app.market_pending_sales()
+        assert len(pending) == 1
+        assert app.ledger.state()["stack"].get(ref) == 3  # pending ничего не списал
+        assert app.ledger.plat_tx() == []
+        assert app.market_confirm_wf_sale(pending[0]["id"]) is True
+        # The sale decrements the current state at once (3 → 1); the old snapshot
+        # deficit stays available for a separate explanation and is not consumed.
+        assert app.ledger.state()["stack"].get(ref) == 1
+        un = app.ledger.unresolved()
+        assert len(un) == 1 and un[0]["delta"] == -2
         ev = [e for e in app.ledger.events(limit=10) if e["reason"] == "sale"]
         assert ev and ev[0]["delta"] == -2
+        # Known sale amount is credited in full once: live wallet = 100 + 14.
+        assert app.ledger.platinum_report()["balance_now"] == 114
+        assert len(app.ledger.plat_tx()) == 1 and app.ledger.plat_tx()[0]["delta"] == 14
+        # The next snapshot reflects the actual post-sale count → no new deficit and
+        # no negative state; the old deficit remains only as history.
+        snap3 = InventorySnapshot()
+        snap3.stacks = {ref: 1}
+        snap3.platinum = 100  # this snapshot does not include the sale yet
+        app.ledger.apply_snapshot(snap3, "alecaframe")
+        assert app.ledger.state()["stack"].get(ref) == 1
+        assert [e for e in app.ledger.events(limit=20) if e["reason"] == "snapshot"] == un
+        assert app.ledger.platinum_report()["balance_now"] == 114
+        snap4 = InventorySnapshot()
+        snap4.stacks = {ref: 1}
+        snap4.platinum = 114  # the snapshot now includes the sale
+        app.ledger.apply_snapshot(snap4, "alecaframe")
+        assert app.ledger.platinum_report()["balance_now"] == 114
+        assert app.ledger.wallet_state()["pending"] == []
     finally:
         app.shutdown()
 
@@ -98,6 +143,7 @@ def test_wf_order_removed_by_us_is_not_a_sale(temp_data_dir):
 
 
 def test_wf_partial_quantity_sale(temp_data_dir):
+    """Stage 6: уменьшение количества → pending, confirm списывает только Δ."""
     app = _app()
     try:
         item = _prime_item(app)
@@ -106,14 +152,25 @@ def test_wf_partial_quantity_sale(temp_data_dir):
         snap = InventorySnapshot()
         snap.stacks = {ref: 5}
         app.ledger.apply_snapshot(snap, "seed")
-        app._orders_fetched_at = int(time.time()) - 300
-        app._my_orders = [{"id": "o4", "itemId": item["id"], "type": "sell",
-                           "platinum": 3, "quantity": 4, "visible": True}]
+        app._account_user = {"id": "acc-4", "ingame_name": "Tenno"}
+        app._handle_account_result(
+            "orders",
+            [{"id": "o4", "itemId": item["id"], "type": "sell", "platinum": 3,
+              "quantity": 4, "visible": True}],
+        )
         app._handle_account_result(
             "orders",
             [{"id": "o4", "itemId": item["id"], "type": "sell", "platinum": 3,
               "quantity": 1, "visible": True}],
         )
+        pending = app.market_pending_sales()
+        assert [(p["delta_qty"], p["baseline_qty"], p["observed_qty"]) for p in pending] == [
+            (3, 4, 1)
+        ]
+        assert pending[0]["reason_text"] == "количество 4→1"
+        assert app.ledger.state()["stack"].get(ref) == 5
+        assert app.ledger.plat_tx() == []
+        assert app.market_confirm_wf_sale(pending[0]["id"]) is True
         assert app.ledger.state()["stack"].get(ref) == 2  # продано 3
         assert app.ledger.plat_tx()[0]["delta"] == 9
     finally:
@@ -495,7 +552,7 @@ def test_bulk_order_per_trade_price(temp_data_dir):
 
 
 def test_cancel_404_already_gone_still_records_sale(temp_data_dir):
-    """DELETE 404 (ордер уже исчез) не помечается «нашим снятием» → продажа не теряется."""
+    """DELETE 404 (ордер уже исчез) не помечается «нашим снятием» → pending, не автосписание."""
     app = _app()
     try:
         item = _prime_item(app)
@@ -504,10 +561,10 @@ def test_cancel_404_already_gone_still_records_sale(temp_data_dir):
         snap = InventorySnapshot()
         snap.stacks = {ref: 5}
         app.ledger.apply_snapshot(snap, "seed")
+        app._account_user = {"id": "acc-404", "ingame_name": "Tenno"}
         order = {"id": "del404", "itemId": item["id"], "type": "sell", "platinum": 7,
                  "quantity": 2, "visible": True}
-        app._my_orders = [order]
-        app._orders_fetched_at = int(time.time()) - 10
+        app._handle_account_result("orders", [order])  # seed baseline
         app.refresh_my_orders = lambda quiet=False: None
         app._market_order_work = lambda action, fn, **kw: None
         app.market_delete_order("del404")
@@ -517,6 +574,11 @@ def test_cancel_404_already_gone_still_records_sale(temp_data_dir):
         )
         assert "del404" not in app._wf_order_removed and not app._wf_delete_pending
         app._handle_account_result("orders", [])
+        pending = app.market_pending_sales()
+        assert len(pending) == 1 and pending[0]["order_id"] == "del404"
+        assert app.ledger.state()["stack"].get(ref) == 5
+        assert app.ledger.plat_tx() == []
+        assert app.market_confirm_wf_sale(pending[0]["id"]) is True
         assert app.ledger.state()["stack"].get(ref) == 3
         tx = app.ledger.plat_tx()
         assert tx and tx[0]["delta"] == 14 and tx[0]["qty"] == 2
@@ -629,8 +691,8 @@ def test_set_sale_with_qty_required(temp_data_dir):
         app.shutdown()
 
 
-def test_set_sale_resolves_snapshot_part_deficits(temp_data_dir):
-    """Снимок уже списал части сета (4 недостачи) → продажа сета закрывает их, не списывая дважды."""
+def test_set_sale_after_snapshot_keeps_deficits_and_credits_platinum_once(temp_data_dir):
+    """0.9.x: снимок уже списал части сета → продажа сета не уходит ниже 0, недостачи остаются."""
     app = _app()
     try:
         row = app.db.query_one("SELECT id FROM items WHERE slug = 'frost_prime_set' LIMIT 1")
@@ -647,16 +709,19 @@ def test_set_sale_resolves_snapshot_part_deficits(temp_data_dir):
         assert len(app.ledger.unresolved()) == len(refs)
         order = {"id": "set3", "itemId": set_id, "type": "sell", "platinum": 120, "quantity": 1}
         app._ledger_wf_sale(order, 1, explicit=True)
-        assert app.ledger.unresolved() == []  # недостачи объяснены продажей сета
-        assert app.ledger.state().get("stack", {}) == {}  # и ничего не списано повторно
-        evs = [e for e in app.ledger.events(limit=20) if e["reason"] == "sale"]
-        assert {e["ref"] for e in evs} == set(refs) and all(e["delta"] == -1 for e in evs)
+        # Snapshot already took the parts to zero: the clamp applies nothing, no
+        # sale event is invented, and the old deficits stay in «Сверка».
+        assert len(app.ledger.unresolved()) == len(refs)
+        assert app.ledger.state().get("stack", {}) == {}
+        assert [e for e in app.ledger.events(limit=20) if e["reason"] == "sale"] == []
+        # The full known set price is still credited exactly once.
+        assert [t["delta"] for t in app.ledger.plat_tx()] == [120]
     finally:
         app.shutdown()
 
 
-def test_sale_after_aggregated_deficit_no_double_deduction(temp_data_dir):
-    """0.6.11: снимок записал общую недостачу −2, затем 2 продажи по 1 → state не уходит ниже."""
+def test_sale_after_aggregated_deficit_decrements_state_and_keeps_deficit(temp_data_dir):
+    """0.9.x: снимок записал общую недостачу −2; продажи сразу уменьшают state, недостача остаётся."""
     app = _app()
     try:
         item = _prime_item(app)
@@ -671,20 +736,27 @@ def test_sale_after_aggregated_deficit_no_double_deduction(temp_data_dir):
         assert [e["delta"] for e in app.ledger.unresolved()] == [-2]
         order = {"id": "ag1", "itemId": item["id"], "type": "sell", "platinum": 7, "quantity": 1}
         app._ledger_wf_sale(order, 1, explicit=True)
-        assert app.ledger.state()["stack"].get(ref) == 3  # НЕ 2: снимок уже списал
+        assert app.ledger.state()["stack"].get(ref) == 2  # 3 − 1: списание сразу
         un = app.ledger.unresolved()
-        assert len(un) == 1 and un[0]["delta"] == -1  # недостача уменьшилась на 1
+        assert len(un) == 1 and un[0]["delta"] == -2  # старая недостача не тронута
         app._ledger_wf_sale(order, 1, explicit=True)
-        assert app.ledger.state()["stack"].get(ref) == 3
-        assert app.ledger.unresolved() == []
+        assert app.ledger.state()["stack"].get(ref) == 1
+        assert [e["delta"] for e in app.ledger.unresolved()] == [-2]
         evs = [e for e in app.ledger.events(limit=20) if e["reason"] == "sale"]
         assert len(evs) == 2 and sum(e["delta"] for e in evs) == -2
+        assert [t["delta"] for t in app.ledger.plat_tx()] == [7, 7]
+        # A snapshot of the actual post-sale count (1) adds no new deficit.
+        snap3 = InventorySnapshot()
+        snap3.stacks = {ref: 1}
+        app.ledger.apply_snapshot(snap3, "alecaframe")
+        assert app.ledger.state()["stack"].get(ref) == 1
+        assert [e["delta"] for e in app.ledger.unresolved()] == [-2]
     finally:
         app.shutdown()
 
 
 def test_sale_after_partial_deficit(temp_data_dir):
-    """0.6.11: снимок записал −1 (часть продажи), затем продажа 3 → всего −3, не −4."""
+    """0.9.x: снимок записал −1, затем продажа 3 сразу уменьшает state 4 → 1; недостача остаётся."""
     app = _app()
     try:
         item = _prime_item(app)
@@ -699,8 +771,8 @@ def test_sale_after_partial_deficit(temp_data_dir):
         assert [e["delta"] for e in app.ledger.unresolved()] == [-1]
         order = {"id": "pd1", "itemId": item["id"], "type": "sell", "platinum": 5, "quantity": 3}
         app._ledger_wf_sale(order, 3, explicit=True)
-        assert app.ledger.state()["stack"].get(ref) == 2  # 4 − (3 − 1) = 2
-        assert app.ledger.unresolved() == []
+        assert app.ledger.state()["stack"].get(ref) == 1  # 4 − 3
+        assert [e["delta"] for e in app.ledger.unresolved()] == [-1]
         evs = [e for e in app.ledger.events(limit=20) if e["reason"] == "sale"]
         assert sum(e["delta"] for e in evs) == -3
     finally:
