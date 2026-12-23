@@ -138,6 +138,35 @@ class RewardCard:
     candidates: list[dict[str, Any]] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class PendingOrder:
+    """One per-order foundry row (blueprint ref, job/ItemId, informational completion).
+
+    ``job_id`` is the real foundry job/ItemId when the payload carries one; rows
+    without an ItemId get a deterministic synthetic id (``row:{blueprint_ref}:N``).
+    Duplicate ids are disambiguated with a ``#n`` suffix by the normalizer, so a
+    snapshot's per-order rows never collide.  ``item_id_known`` is ``False`` for
+    synthetic ids.  ``completion_ms`` is UTC epoch milliseconds (0 = unknown) and is
+    informational: readiness is never required to claim a job in LedgerX.
+    """
+
+    blueprint_ref: str
+    job_id: str
+    completion_ms: int = 0
+    item_id: str = ""
+    item_id_known: bool = True
+
+
+@dataclass(frozen=True)
+class EquipmentInstance:
+    """One built equipment instance: game ref, per-ref instance id, section and XP."""
+
+    game_ref: str
+    instance_id: str
+    section: str = ""
+    xp: int = 0
+
+
 @dataclass
 class InventorySnapshot:
     """Normalized inventory state (what the marks computation needs)."""
@@ -187,6 +216,14 @@ class InventorySnapshot:
     #: ``mastery_xp``/``player_level``).  Present only for known values; the legacy
     #: ``scalars_as_of`` common watermark stays for backward compatibility.
     scalars_v1: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: Per-order foundry rows (blueprint ref, job id/ItemId, completion).  ``None``
+    #: means a legacy snapshot that carries only the aggregates; an actual tuple
+    #: (possibly empty) is authoritative for the per-order job table.
+    pending_orders: tuple[PendingOrder, ...] | None = None
+    #: Per-instance equipment rows (game ref, instance id, section, XP).  ``None``
+    #: means a legacy snapshot that carries only the aggregates; an actual tuple
+    #: (possibly empty) is authoritative for the per-instance table.
+    equipment_instances: tuple[EquipmentInstance, ...] | None = None
 
     def is_empty(self) -> bool:
         return not (self.stacks or self.equipment or self.upgrades or self.mastery)

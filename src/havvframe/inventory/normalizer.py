@@ -23,7 +23,11 @@ Mapping rules (docs/research/market-data.md §6.1-6.2):
 * ``XPInfo`` -> ``mastery`` (``game_ref -> xp``);
 * ``PendingRecipes`` -> ``pending`` (blueprint ``game_ref -> completion_ms``) and
   ``pending_counts`` (blueprint ``game_ref -> number of rows``: every foundry row
-  reserves one copy, regardless of whether its completion date has passed);
+  reserves one copy, regardless of whether its completion date has passed); the
+  same rows also fill ``pending_orders`` (per-order job id/ItemId + completion;
+  a missing ItemId gets a deterministic ``row:{blueprint_ref}:N`` job id);
+* built-item sections also fill ``equipment_instances`` (per-instance game ref,
+  instance id, section and XP; missing ItemIds use the ``__row`` fallback);
 * ``Upgrades`` (instances) + ``RawUpgrades`` (stacks) -> ``upgrades``
   (``game_ref -> total count``);
 * relic refs in any stack section (``.../Projections/...``) are also mirrored into
@@ -39,11 +43,12 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Iterator, Mapping, NamedTuple
 
-from ..core.models import InventorySnapshot
+from ..core.models import EquipmentInstance, InventorySnapshot, PendingOrder
 from ..core.catalog import normalize_game_ref
 
 __all__ = [
@@ -59,14 +64,18 @@ __all__ = [
     "unwrap_inventory",
     "is_inventory_payload",
     "is_relic_ref",
+    "is_equipment_ref",
     "is_upgrade_ref",
+    "recipe_product_section",
     "parse_completion_ms",
     "iter_stack_rows",
     "aggregate_stacks",
     "stack_sections",
     "iter_equipment_rows",
     "aggregate_equipment",
+    "iter_equipment_instances",
     "iter_pending_rows",
+    "iter_pending_orders",
     "aggregate_upgrades",
     "upgrade_level",
     "aggregate_upgrade_levels",
@@ -256,6 +265,121 @@ def is_upgrade_ref(ref: Any, item: Mapping[str, Any] | None = None) -> bool:
     return False
 
 
+#: Path segments that mark modular weapon/amp PARTS (stack components), not built weapons.
+_WEAPON_PART_SEGMENTS = frozenset({
+    "balance", "barrel", "barrels", "chassis", "clip", "clips", "grip",
+    "handle", "handles", "tip", "tips",
+})
+_WEAPON_PART_NAME_RE = re.compile(r"Part[A-Z]?\d*$")
+
+
+def _is_weapon_part_ref(ref: str) -> bool:
+    """True for weapon-tree refs that are modular parts/ammo/blueprints, not built weapons."""
+    base = ref.rsplit("/", 1)[-1]
+    if base.endswith("Blueprint") or base.endswith("Ammo"):
+        return True
+    if _WEAPON_PART_NAME_RE.search(base):
+        return True
+    segments = ref.lower().split("/")[:-1]
+    return any(segment in _WEAPON_PART_SEGMENTS for segment in segments)
+
+
+def _item_tag_set(item: Mapping[str, Any] | None) -> set[str]:
+    """Catalog ``tags`` list as a string set (tolerates missing/invalid metadata)."""
+    if not isinstance(item, Mapping):
+        return set()
+    tags = item.get("tags")
+    if not isinstance(tags, (list, tuple, set)):
+        return set()
+    return {str(tag) for tag in tags}
+
+
+def is_equipment_ref(ref: Any, item: Mapping[str, Any] | None = None) -> bool:
+    """True when a game ref is an inventory *built equipment* section ref.
+
+    Recipes only name their result, while the raw inventory keeps built items in the
+    25 equipment sections (Suits/LongGuns/Pistols/Melee/...).  This mirrors that
+    classification: warframes/archwings/mechs/operator suits and their special items
+    (``/Lotus/Powersuits/...``, abilities excluded), built weapons
+    (``/Lotus/Weapons/...`` excluding modular parts, ammo and blueprints), sentinels
+    and their weapons, pets/horses/vehicles ending in ``PowerSuit``, landing ships
+    (``/Lotus/Types/Items/Ships/...``) and catalog items tagged as a built ``set``.
+    Upgrade refs (``/Lotus/Upgrades/...``) are never equipment.  The optional
+    catalog ``item`` (with ``category``/``tags``) only adds the ``set`` signal.
+    """
+    if not isinstance(ref, str) or not ref.strip():
+        return False
+    try:
+        norm = normalize_game_ref(ref)
+    except Exception:  # noqa: BLE001
+        norm = ref.strip()
+    low = norm.lower()
+    if not low or is_upgrade_ref(norm, item):
+        return False
+    if isinstance(item, Mapping):
+        tags = _item_tag_set(item)
+        if "skin" in tags:
+            return False
+        if str(item.get("category") or "") == "set" or "set" in tags:
+            return True
+    if low.startswith("/lotus/powersuits/"):
+        return "/powersuitabilities/" not in low and "/abilities/" not in low
+    if low.startswith("/lotus/weapons/"):
+        return not _is_weapon_part_ref(norm)
+    if low.startswith("/lotus/types/sentinels/"):
+        return "sentinelpowersuits" in low or "sentinelweapons" in low
+    if low.startswith("/lotus/types/items/ships/"):
+        return True
+    if low.startswith("/lotus/types/friendly/"):
+        return low.endswith("powersuit") or ("/weapons/" in low and low.endswith("weapon"))
+    if low.startswith(
+        ("/lotus/types/game/", "/lotus/types/vehicles/", "/lotus/types/neutralcreatures/")
+    ):
+        return low.endswith("powersuit")
+    return False
+
+
+def recipe_product_section(ref: Any, item: Mapping[str, Any] | None = None) -> str:
+    """Inventory section of a recipe product ref: ``upgrade`` / ``equip`` / ``stack``.
+
+    The optional catalog ``item`` metadata (``category``/``tags``) is authoritative
+    where given: mods/rivens and ``arcane_enhancement`` arcanes are ``upgrade``;
+    skins/lenses (``skin``/``focus``/``lens``/``arcane_helmet`` tags) and built
+    equipment are not.  Crucially, ``/Lotus/Upgrades/...`` is NOT one section in
+    the raw inventory: Focus lenses live in ``MiscItems`` and Skins in
+    ``FlavourItems`` (both stack), while mods/arcanes/stickers are in
+    ``Upgrades``/``RawUpgrades``.  Without metadata the same distinction falls back
+    to the result-ref trees (Focus/Skins => stack, other Upgrades trees => upgrade)
+    plus :func:`is_equipment_ref` for warframes/weapons/sentinels/pets.  Everything
+    else (blueprints, parts, resources, restoratives, fish bait, ...) is a stack
+    item.
+    """
+    norm = normalize_game_ref(ref)
+    if not norm:
+        return "stack"
+    low = norm.lower()
+    category = str(item.get("category") or "") if isinstance(item, Mapping) else ""
+    tags = _item_tag_set(item)
+    # Catalog mod metadata also marks mods whose historical ref is outside
+    # /Lotus/Upgrades/ as upgrade — same rule as is_upgrade_ref.
+    if category in ("mod", "riven") or tags & {"mod", "riven"}:
+        return "upgrade"
+    if low.startswith("/lotus/upgrades/"):
+        if "arcane_enhancement" in tags:
+            return "upgrade"
+        if tags & {"skin", "focus", "lens", "arcane_helmet"}:
+            return "stack"
+        parts = low.split("/")
+        if len(parts) > 3 and parts[3] in ("focus", "skins"):
+            return "stack"
+        # Mods/CosmeticEnhancers/Stickers/EmpoweredHeavyMelee/Grimoire and any other
+        # upgrade-tree item that is not a known cosmetic/lens stack item.
+        return "upgrade"
+    if is_equipment_ref(norm, item):
+        return "equip"
+    return "stack"
+
+
 def parse_completion_ms(value: Any) -> int | None:
     """Parse ``PendingRecipes[].CompletionDate`` into epoch milliseconds.
 
@@ -434,6 +558,84 @@ def iter_pending_rows(raw: Mapping[str, Any]) -> Iterator[PendingRow]:
         if not ref:
             continue
         yield PendingRow(ref, _extract_oid(row.get("ItemId")), parse_completion_ms(row.get("CompletionDate")))
+
+
+#: SQLite signed 64-bit ceiling for XP/completion values accepted by the ledger.
+_MAX_INT64 = 2**63 - 1
+
+
+def _ledger_safe_completion(value: Any) -> int:
+    """Completion for the per-order snapshot: ``0`` for unknown/invalid/negative."""
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return parsed if 0 <= parsed <= _MAX_INT64 else 0
+
+
+def _ledger_safe_xp(value: Any) -> int:
+    """XP for the per-instance snapshot: ``0`` for unknown/invalid/negative."""
+    if isinstance(value, bool):
+        return 1 if value else 0
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return parsed if 0 <= parsed <= _MAX_INT64 else 0
+
+
+def iter_pending_orders(raw: Mapping[str, Any]) -> Iterator[PendingOrder]:
+    """Yield one :class:`PendingOrder` per valid ``PendingRecipes`` row.
+
+    The real ``ItemId`` is preserved as both ``job_id`` (unless it collides) and
+    ``item_id``.  Rows without an ItemId get a deterministic synthetic job id
+    ``row:{blueprint_ref}:{N}`` (``N`` counts the missing-id rows of that blueprint
+    in payload order).  Colliding ids get the smallest free ``#n`` suffix, so every
+    raw row keeps its own identity.  A missing/unreadable/negative completion
+    becomes 0 (unknown).  The result is sorted by ``(blueprint_ref, job_id)``.
+    """
+    used: set[str] = set()
+    missing_ordinal: dict[str, int] = {}
+    out: list[PendingOrder] = []
+    for row in iter_pending_rows(raw):
+        ref = row.recipe_game_ref
+        completion = _ledger_safe_completion(row.completion_ms)
+        iid = row.instance_id.strip() if isinstance(row.instance_id, str) else ""
+        if iid:
+            known, item_id, base = True, iid, iid
+        else:
+            known, item_id = False, ""
+            ordinal = missing_ordinal.get(ref, 0)
+            missing_ordinal[ref] = ordinal + 1
+            base = f"row:{ref}:{ordinal}"
+        job_id = base
+        if job_id in used:
+            n = 1
+            while f"{base}#{n}" in used:
+                n += 1
+            job_id = f"{base}#{n}"
+        used.add(job_id)
+        out.append(PendingOrder(ref, job_id, completion, item_id, known))
+    out.sort(key=lambda order: (order.blueprint_ref, order.job_id))
+    return iter(out)
+
+
+def iter_equipment_instances(raw: Mapping[str, Any]) -> Iterator[EquipmentInstance]:
+    """Yield one :class:`EquipmentInstance` per built-equipment row (all sections).
+
+    Uses :func:`iter_equipment_rows`: a missing ItemId falls back to ``__row`` and
+    duplicate ids get ``#n`` suffixes, so ``(game_ref, instance_id)`` is unique.
+    Negative/out-of-range XP is reported as 0 (unknown).  Sorted by
+    ``(game_ref, instance_id)`` for a stable roundtrip.
+    """
+    out = [
+        EquipmentInstance(row.game_ref, row.instance_id, row.section, _ledger_safe_xp(row.xp))
+        for row in iter_equipment_rows(raw)
+    ]
+    out.sort(key=lambda instance: (instance.game_ref, instance.instance_id))
+    return iter(out)
 
 
 def aggregate_upgrades(raw: Mapping[str, Any]) -> dict[tuple[str, str], int]:
@@ -674,6 +876,12 @@ def normalize_payload(
         pending_counts[row.recipe_game_ref] = pending_counts.get(row.recipe_game_ref, 0) + 1
     snapshot.pending = pending
     snapshot.pending_counts = pending_counts
+    # Per-order foundry rows from the same PendingRecipes rows: the real ItemId is
+    # preserved, missing ids get deterministic synthetic job ids.
+    snapshot.pending_orders = tuple(iter_pending_orders(raw))
+    # Per-instance equipment rows from the same Suits/LongGuns/... rows (all 25
+    # sections): real instance ids and XP, with the legacy "__row" fallback.
+    snapshot.equipment_instances = tuple(iter_equipment_instances(raw))
 
     upgrades: dict[str, int] = {}
     for (ref, _source), count in aggregate_upgrades(raw).items():

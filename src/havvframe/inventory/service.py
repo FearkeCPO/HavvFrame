@@ -24,13 +24,14 @@ treat them as read-only.
 """
 from __future__ import annotations
 
+import sqlite3
 import threading
 import time
 from typing import Any, Callable, Mapping
 
 from ..core.catalog import Catalog
 from ..core.db import INVENTORY_TABLES, Database
-from ..core.models import InventorySnapshot, ItemMarks
+from ..core.models import EquipmentInstance, InventorySnapshot, ItemMarks, PendingOrder
 from .marks import aggregate_marks, compute_marks
 from .normalizer import (
     InventoryFormatError,
@@ -80,6 +81,15 @@ def _to_int(value: Any) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _instance_xp(value: Any) -> int:
+    """Archived per-instance XP: a non-negative int64, otherwise 0."""
+    try:
+        xp = int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+    return xp if 0 <= xp <= 2**63 - 1 else 0
 
 
 def _has_inventory_data(snapshot: InventorySnapshot) -> bool:
@@ -218,6 +228,25 @@ class InventoryService:
                         (ref, int(count), now)
                         for ref, count in snapshot.pending_counts.items()
                         if int(count) > 0
+                    ],
+                )
+                # Per-order foundry rows (job id/ItemId/completion): the legacy
+                # inventory_pending table keeps one row per blueprint and loses the
+                # multiplicity, so the full per-order list lives here.
+                self.db.executemany(
+                    "INSERT OR REPLACE INTO inventory_pending_orders "
+                    "(job_id, recipe_game_ref, item_id, item_id_known, completion_ms, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    [
+                        (
+                            row.job_id,
+                            row.blueprint_ref,
+                            row.item_id or "",
+                            1 if row.item_id_known else 0,
+                            int(row.completion_ms),
+                            now,
+                        )
+                        for row in (snapshot.pending_orders or ())
                     ],
                 )
                 self.db.executemany(
@@ -393,6 +422,43 @@ class InventoryService:
             ref: count for ref, count in stacks.items() if ref in relic_uids or is_relic_ref(ref)
         }
 
+        # Per-order foundry rows from the archive table (the legacy inventory_pending
+        # table loses multiplicity and cannot reproduce per-order completion times).
+        try:
+            pending_orders = tuple(
+                PendingOrder(
+                    blueprint_ref=str(row["recipe_game_ref"]),
+                    job_id=str(row["job_id"]),
+                    completion_ms=_to_int(row["completion_ms"]) or 0,
+                    item_id=str(row["item_id"] or ""),
+                    item_id_known=bool(row["item_id_known"]),
+                )
+                for row in self.db.query(
+                    "SELECT recipe_game_ref, job_id, item_id, item_id_known, completion_ms "
+                    "FROM inventory_pending_orders ORDER BY recipe_game_ref, job_id"
+                )
+            )
+        except sqlite3.OperationalError as exc:
+            # Only an old DB without the per-order table is tolerated; real DB
+            # failures (locked/corrupt/I/O) must propagate instead of becoming [].
+            if "no such table" not in str(exc).lower():
+                raise
+            pending_orders = ()
+        # Per-instance equipment rows: the archive already stores one row per
+        # (game_ref, instance_id) with its section and XP.
+        equipment_instances = tuple(
+            EquipmentInstance(
+                game_ref=str(row["game_ref"]),
+                instance_id=str(row["instance_id"]),
+                section=str(row["section"] or ""),
+                xp=_instance_xp(row["xp"]),
+            )
+            for row in self.db.query(
+                "SELECT game_ref, instance_id, section, xp FROM inventory_equipment "
+                "ORDER BY game_ref, instance_id"
+            )
+        )
+
         snapshot = InventorySnapshot(
             last_sync=meta.get("last_sync") or None,
             source="db",
@@ -413,6 +479,8 @@ class InventoryService:
             avatar_id=meta.get("avatar_id") or None,
             player_level=_to_int(meta.get("player_level")),
             unmapped=0,
+            pending_orders=pending_orders,
+            equipment_instances=equipment_instances,
         )
         try:
             snapshot.unmapped = count_unmapped(snapshot, self.catalog)

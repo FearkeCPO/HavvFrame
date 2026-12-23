@@ -23,9 +23,9 @@ import sqlite3
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
-from ..core.models import InventorySnapshot
+from ..core.models import EquipmentInstance, InventorySnapshot, PendingOrder
 
 __all__ = [
     "InventoryLedger",
@@ -35,6 +35,9 @@ __all__ = [
     "LedgerError",
     "StaleSnapshotError",
     "IncompleteSnapshotError",
+    "TypedOperationError",
+    "TypedOperationValidationError",
+    "TYPED_OPERATION_KINDS",
     "StackReconcileError",
     "StackReconcileConflict",
     "StackReconcileValidationError",
@@ -67,6 +70,11 @@ __all__ = [
     "FOUNDRY_RECONCILE_SCOPE",
     "FOUNDRY_RECONCILE_MAX_COUNT",
     "FOUNDRY_RECONCILE_MAX_COMPLETION_MS",
+    "FoundryJobError",
+    "FoundryJobValidationError",
+    "FOUNDRY_JOB_SOURCE",
+    "EquipmentInstanceError",
+    "EquipmentInstanceValidationError",
     "LedgerRetentionError",
     "RETENTION_META_KEY",
     "RETENTION_MIN_AGE_SECONDS",
@@ -150,6 +158,18 @@ FOUNDRY_RECONCILE_SOURCE = "manual_reconcile"
 FOUNDRY_RECONCILE_SCOPE = "foundry_pending"
 FOUNDRY_RECONCILE_MAX_COUNT = 2_147_483_647
 FOUNDRY_RECONCILE_MAX_COMPLETION_MS = 2**63 - 1
+
+#: Source recorded on the craft_claim event produced by a manual per-order claim.
+FOUNDRY_JOB_SOURCE = "foundry_job"
+#: SQLite signed 64-bit maximum accepted for XP and completion timestamps.
+LEDGER_MAX_INT = 2**63 - 1
+
+#: Kind of every row in ``ledger_operations`` (see :meth:`InventoryLedger.record_operation`).
+TYPED_OPERATION_KINDS: tuple[str, ...] = (
+    "purchase", "trade", "npc", "ducats", "fusion", "dissolve"
+)
+_TYPED_ITEM_SECTIONS = frozenset({"stack", "equip", "upgrade"})
+_TYPED_SCALARS = ("credits", "ducats", "endo")
 
 #: Stage 13: manual history retention.  It is strictly explicit (no timer, no
 #: background job): the user chooses a period, a full DB backup is written first
@@ -298,6 +318,14 @@ class IncompleteSnapshotError(LedgerError):
     """A partial snapshot cannot replace a non-empty book; the book was left unchanged."""
 
 
+class TypedOperationError(LedgerError):
+    """A typed ledger operation was refused; the book was left unchanged."""
+
+
+class TypedOperationValidationError(TypedOperationError):
+    """Typed operation kind, lines, currencies or balances are invalid; nothing was written."""
+
+
 class StackReconcileError(LedgerError):
     """A manual stack reconciliation was refused; the book was left unchanged."""
 
@@ -356,6 +384,22 @@ class FoundryReconcileConflict(FoundryReconcileError):
 
 class FoundryReconcileValidationError(FoundryReconcileError):
     """A token row or a target count/completion is not a valid value."""
+
+
+class FoundryJobError(LedgerError):
+    """A per-order foundry job operation was refused; the book is unchanged."""
+
+
+class FoundryJobValidationError(FoundryJobError):
+    """A job id/completion, recipe/product or foundry aggregate is invalid."""
+
+
+class EquipmentInstanceError(LedgerError):
+    """A per-instance equipment XP change was refused; the book is unchanged."""
+
+
+class EquipmentInstanceValidationError(EquipmentInstanceError):
+    """An instance key or XP value is invalid."""
 
 
 class LedgerRetentionError(LedgerError):
@@ -498,6 +542,320 @@ def _plan_upgrade_ranks(
     return final, events
 
 
+def _typed_int(value: Any, label: str) -> int:
+    """Typed-operation currency: a plain (non-bool) signed int, never a float/str."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypedOperationValidationError(f"{label}: ожидается целое число")
+    return int(value)
+
+
+def _normalize_typed_lines(lines: Any, label: str) -> list[dict[str, Any]]:
+    """Validate item lines of a typed operation and return normalized mappings.
+
+    ``section`` is one of stack/equip/upgrade (mastery is read-only), ``ref`` is a
+    non-empty string, ``qty`` a non-bool int > 0 and ``rank`` only exists for
+    upgrade lines (non-bool int >= 0 or None).  Any other shape is a domain error.
+    """
+    if lines is None:
+        return []
+    if isinstance(lines, (str, bytes, Mapping)):
+        raise TypedOperationValidationError(f"{label}: ожидается список строк операции")
+    try:
+        raw_items = list(lines)
+    except TypeError as exc:
+        raise TypedOperationValidationError(
+            f"{label}: ожидается список строк операции"
+        ) from exc
+    out: list[dict[str, Any]] = []
+    for index, raw in enumerate(raw_items):
+        where = f"{label}[{index}]"
+        if not isinstance(raw, Mapping):
+            raise TypedOperationValidationError(f"{where}: ожидается отображение")
+        section = raw.get("section")
+        if not isinstance(section, str) or section not in _TYPED_ITEM_SECTIONS:
+            raise TypedOperationValidationError(
+                f"{where}: section должен быть stack/equip/upgrade"
+            )
+        ref = raw.get("ref")
+        if not isinstance(ref, str) or not ref:
+            raise TypedOperationValidationError(f"{where}: ref должен быть непустой строкой")
+        qty = raw.get("qty")
+        if isinstance(qty, bool) or not isinstance(qty, int) or qty <= 0:
+            raise TypedOperationValidationError(f"{where}: qty должен быть целым > 0")
+        rank = raw.get("rank")
+        if section == "upgrade":
+            if rank is not None and (
+                isinstance(rank, bool) or not isinstance(rank, int) or rank < 0
+            ):
+                raise TypedOperationValidationError(f"{where}: rank должен быть целым >= 0")
+        elif rank is not None:
+            raise TypedOperationValidationError(
+                f"{where}: rank допустим только для upgrade"
+            )
+        out.append({"section": section, "ref": ref, "qty": int(qty), "rank": rank})
+    return out
+
+
+def _validate_typed_operation(
+    kind: str,
+    inputs: list[dict[str, Any]],
+    outputs: list[dict[str, Any]],
+    platinum: int,
+    credits: int,
+    ducats: int,
+    endo: int,
+) -> None:
+    """Domain rules for one typed operation (independent of the current book)."""
+    if kind == "purchase":
+        if not outputs or inputs or platinum >= 0 or credits or ducats or endo:
+            raise TypedOperationValidationError(
+                "purchase: нужны outputs, пустые inputs, platinum < 0 "
+                "и нулевые credits/ducats/endo"
+            )
+    elif kind == "trade":
+        if not (inputs or outputs or platinum) or credits or ducats or endo:
+            raise TypedOperationValidationError(
+                "trade: нужен хотя бы один компонент (inputs/outputs/platinum) "
+                "и нулевые credits/ducats/endo"
+            )
+    elif kind == "npc":
+        if not (inputs or outputs or platinum or credits or ducats or endo):
+            raise TypedOperationValidationError("npc: нужен хотя бы один ненулевой компонент")
+    elif kind == "ducats":
+        if not ducats or not (inputs or outputs) or platinum or credits or endo:
+            raise TypedOperationValidationError(
+                "ducats: нужны ducats != 0, inputs или outputs; "
+                "platinum/credits/endo должны быть нулевыми"
+            )
+    elif kind == "fusion":
+        if (
+            not (inputs or outputs)
+            or endo > 0
+            or credits > 0
+            or platinum
+            or ducats
+        ):
+            raise TypedOperationValidationError(
+                "fusion: нужны inputs или outputs; endo/credits <= 0; "
+                "platinum/ducats должны быть нулевыми"
+            )
+    elif kind == "dissolve":
+        if (
+            not inputs
+            or outputs
+            or endo < 0
+            or credits < 0
+            or platinum
+            or ducats
+        ):
+            raise TypedOperationValidationError(
+                "dissolve: нужны inputs, пустые outputs; endo/credits >= 0; "
+                "platinum/ducats должны быть нулевыми"
+            )
+
+
+def _decode_typed_payload(raw: Any) -> dict[str, Any]:
+    """Decoded payload mapping; unreadable legacy junk is treated as empty."""
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    if not isinstance(raw, str):
+        return {}
+    try:
+        decoded = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return dict(decoded) if isinstance(decoded, Mapping) else {}
+
+
+# --------------------------------------------------------------------------- per-order / per-instance helpers
+def _record_field(raw: Any, name: str, default: Any = None) -> Any:
+    """Read a field from a snapshot dataclass OR a mapping (same validation either way)."""
+    if isinstance(raw, Mapping):
+        return raw.get(name, default)
+    return getattr(raw, name, default)
+
+
+def _stored_float_or_none(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _stored_int_or_none(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _pending_job_order_key(row: Mapping[str, Any]) -> tuple[float, str]:
+    """Oldest-first deterministic pending-job order: ``(started_at, job_id)``."""
+    started = _stored_float_or_none(row.get("started_at"))
+    return (0.0 if started is None else started, str(row.get("job_id") or ""))
+
+
+def _validate_foundry_job_int(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise FoundryJobValidationError(f"{label}: нужно целое число")
+    if value < 0:
+        raise FoundryJobValidationError(f"{label}: отрицательное значение недопустимо")
+    if value > LEDGER_MAX_INT:
+        raise FoundryJobValidationError(f"{label}: больше допустимого максимума {LEDGER_MAX_INT}")
+    return int(value)
+
+
+def _validate_pending_order_rows(rows: Any) -> list[dict[str, Any]]:
+    """Strictly validate ``snapshot.pending_orders``; raise before any ledger write.
+
+    Each row may be a :class:`PendingOrder` or a mapping with the same fields.  A
+    non-empty blueprint/job id, an int64 completion >= 0, a bool ``item_id_known``
+    and a string ``item_id`` are required.  Duplicate job ids inside one snapshot
+    are rejected (the normalizer already guarantees uniqueness).  A known item id
+    that was left empty defaults to the job id.
+    """
+    if isinstance(rows, (str, bytes, Mapping)):
+        raise FoundryJobValidationError("pending_orders: ожидается последовательность заказов")
+    try:
+        raw_rows = list(rows)
+    except TypeError as exc:
+        raise FoundryJobValidationError(
+            "pending_orders: ожидается последовательность заказов"
+        ) from exc
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for index, raw in enumerate(raw_rows):
+        where = f"pending_orders[{index}]"
+        blueprint = _record_field(raw, "blueprint_ref")
+        if not isinstance(blueprint, str) or not blueprint.strip():
+            raise FoundryJobValidationError(f"{where}.blueprint_ref: нужна непустая строка")
+        job_id = _record_field(raw, "job_id")
+        if not isinstance(job_id, str) or not job_id.strip():
+            raise FoundryJobValidationError(f"{where}.job_id: нужна непустая строка")
+        completion = _validate_foundry_job_int(
+            _record_field(raw, "completion_ms", 0), f"{where}.completion_ms"
+        )
+        known = _record_field(raw, "item_id_known", True)
+        if not isinstance(known, bool):
+            raise FoundryJobValidationError(f"{where}.item_id_known: нужен bool")
+        item_id = _record_field(raw, "item_id", "")
+        if item_id is None:
+            item_id = ""
+        if not isinstance(item_id, str):
+            raise FoundryJobValidationError(f"{where}.item_id: нужна строка")
+        cleaned_bp = blueprint.strip()
+        cleaned_job = job_id.strip()
+        cleaned_item = item_id.strip()
+        if cleaned_job in seen:
+            raise FoundryJobValidationError(f"{where}.job_id: повторяется в снимке")
+        seen.add(cleaned_job)
+        if known and not cleaned_item:
+            cleaned_item = cleaned_job
+        out.append(
+            {
+                "blueprint_ref": cleaned_bp,
+                "job_id": cleaned_job,
+                "completion_ms": completion,
+                "item_id": cleaned_item,
+                "item_id_known": known,
+            }
+        )
+    return out
+
+
+def _validate_instance_int(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise EquipmentInstanceValidationError(f"{label}: нужно целое число")
+    if value < 0:
+        raise EquipmentInstanceValidationError(f"{label}: отрицательное значение недопустимо")
+    if value > LEDGER_MAX_INT:
+        raise EquipmentInstanceValidationError(
+            f"{label}: больше допустимого максимума {LEDGER_MAX_INT}"
+        )
+    return int(value)
+
+
+def _validate_equipment_instance_rows(rows: Any) -> list[dict[str, Any]]:
+    """Validate ``snapshot.equipment_instances``; duplicate composite keys keep the last row.
+
+    Each row may be an :class:`EquipmentInstance` or a mapping with the same
+    fields.  ``game_ref``/``instance_id`` must be non-empty strings, ``section`` a
+    string (possibly empty) and ``xp`` an int64 >= 0.  The returned list is in a
+    deterministic order (first occurrence of each composite key) so SQL writes are
+    stable; the last duplicate's values win.
+    """
+    if isinstance(rows, (str, bytes, Mapping)):
+        raise EquipmentInstanceValidationError(
+            "equipment_instances: ожидается последовательность экземпляров"
+        )
+    try:
+        raw_rows = list(rows)
+    except TypeError as exc:
+        raise EquipmentInstanceValidationError(
+            "equipment_instances: ожидается последовательность экземпляров"
+        ) from exc
+    order: list[tuple[str, str]] = []
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for index, raw in enumerate(raw_rows):
+        where = f"equipment_instances[{index}]"
+        game_ref = _record_field(raw, "game_ref")
+        if not isinstance(game_ref, str) or not game_ref.strip():
+            raise EquipmentInstanceValidationError(f"{where}.game_ref: нужна непустая строка")
+        instance_id = _record_field(raw, "instance_id")
+        if not isinstance(instance_id, str) or not instance_id.strip():
+            raise EquipmentInstanceValidationError(
+                f"{where}.instance_id: нужна непустая строка"
+            )
+        section = _record_field(raw, "section", "")
+        if not isinstance(section, str):
+            raise EquipmentInstanceValidationError(f"{where}.section: нужна строка")
+        xp = _validate_instance_int(_record_field(raw, "xp", 0), f"{where}.xp")
+        key = (game_ref.strip(), instance_id.strip())
+        if key not in by_key:
+            order.append(key)
+        by_key[key] = {
+            "game_ref": key[0],
+            "instance_id": key[1],
+            "section": section,
+            "xp": xp,
+        }
+    return [by_key[key] for key in order]
+
+
+def _recipe_for(recipes: Any, blueprint_ref: str) -> Optional[Mapping[str, Any]]:
+    """Recipe entry for a blueprint ref (raw or normalized lookup key)."""
+    if not isinstance(recipes, Mapping):
+        return None
+    info = recipes.get(blueprint_ref)
+    if info is None:
+        try:
+            from ..core.catalog import normalize_game_ref
+
+            normalized = normalize_game_ref(blueprint_ref)
+        except Exception:  # noqa: BLE001
+            normalized = blueprint_ref
+        if normalized != blueprint_ref:
+            info = recipes.get(normalized)
+    return info if isinstance(info, Mapping) else None
+
+
+def _ledger_event_ts(
+    value: Any, clock: Callable[[], float], error: type[LedgerError], label: str = "ts"
+) -> float:
+    raw = clock() if value is None else value
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise error(f"{label}: нужен epoch в секундах")
+    when = float(raw)
+    if not math.isfinite(when):
+        raise error(f"{label}: недопустимое время")
+    return when
+
+
 class InventoryLedger:
     """LedgerX — книга учёта инвентаря (SQLite-таблицы ``ledger_*`` в общей БД)."""
 
@@ -520,7 +878,7 @@ class InventoryLedger:
                 "CREATE TABLE IF NOT EXISTS ledger_events ("
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, section TEXT, ref TEXT, "
                 "delta INTEGER, reason TEXT, source TEXT, detail TEXT, dedupe TEXT, "
-                "resolved INTEGER NOT NULL DEFAULT 0, rank INTEGER)"
+                "resolved INTEGER NOT NULL DEFAULT 0, rank INTEGER, op_id INTEGER)"
             )
             # 0.7.0 миграция: колонка resolved (сверка/ручные правки) для уже созданных таблиц.
             # Явная проверка + ALTER без «глушилки»: ошибка БД не должна выглядеть успехом.
@@ -532,6 +890,9 @@ class InventoryLedger:
             # 0.9.x: ранг события (NULL = агрегатное/неприменимо).  Та же явная миграция.
             if "rank" not in cols:
                 self.db.execute("ALTER TABLE ledger_events ADD COLUMN rank INTEGER")
+            # Typed ledger operations: the event/platinum row belongs to one operation.
+            if "op_id" not in cols:
+                self.db.execute("ALTER TABLE ledger_events ADD COLUMN op_id INTEGER")
             # 0.9.x: точные количества по рангам upgrade-предметов.  Агрегат остаётся
             # в ledger_state(section='upgrade'); строки есть только у известных
             # распределений (legacy state без строк = unknown, не rank 0).
@@ -558,16 +919,77 @@ class InventoryLedger:
             self.db.execute(
                 "CREATE TABLE IF NOT EXISTS ledger_plat ("
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, delta INTEGER, category TEXT, "
-                "item TEXT, qty INTEGER, unit_price INTEGER, source TEXT, note TEXT, dedupe TEXT)"
+                "item TEXT, qty INTEGER, unit_price INTEGER, source TEXT, note TEXT, dedupe TEXT, "
+                "op_id INTEGER)"
             )
             # Stage 6: idempotency key for platinum credits (a repeated WFM sale with
             # the same dedupe key must never add a second ledger_plat row).
             plat_cols = [str(r["name"]) for r in self.db.query("PRAGMA table_info(ledger_plat)")]
             if "dedupe" not in plat_cols:
                 self.db.execute("ALTER TABLE ledger_plat ADD COLUMN dedupe TEXT")
+            if "op_id" not in plat_cols:
+                self.db.execute("ALTER TABLE ledger_plat ADD COLUMN op_id INTEGER")
             self.db.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS ledger_plat_dedupe "
                 "ON ledger_plat(dedupe) WHERE dedupe IS NOT NULL"
+            )
+            # Typed ledger operations: one audit row per operation.  ``payload`` is
+            # canonical JSON (sorted keys, compact separators); ``dedupe`` is a
+            # partial unique idempotency key (NULL = no key).
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS ledger_operations ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, kind TEXT NOT NULL, "
+                "dedupe TEXT, payload TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', "
+                "revision INTEGER NOT NULL DEFAULT 0)"
+            )
+            self.db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ledger_operations_dedupe "
+                "ON ledger_operations(dedupe) WHERE dedupe IS NOT NULL"
+            )
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS ledger_operations_ts "
+                "ON ledger_operations(ts DESC, id DESC)"
+            )
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS ledger_events_op_id "
+                "ON ledger_events(op_id) WHERE op_id IS NOT NULL"
+            )
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS ledger_plat_op_id "
+                "ON ledger_plat(op_id) WHERE op_id IS NOT NULL"
+            )
+            # Per-order foundry jobs: job id/ItemId + informational completion +
+            # claimed/closed bookkeeping.  status: pending | claimed (a real claim or
+            # snapshot-completion evidence) | closed (removed by an aggregate-only
+            # reconcile/legacy snapshot without claim evidence).  Idempotent CREATE: a
+            # legacy DB gets the table on its next LedgerX init and keeps every
+            # existing ledger_* row.
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS ledger_foundry_jobs ("
+                "job_id TEXT PRIMARY KEY, blueprint_ref TEXT NOT NULL, item_id TEXT, "
+                "item_id_known INTEGER NOT NULL DEFAULT 1, "
+                "completion_ms INTEGER NOT NULL DEFAULT 0, "
+                "status TEXT NOT NULL DEFAULT 'pending', started_at REAL, claimed_at REAL, "
+                "claimed_event_id INTEGER, claim_dedupe TEXT, closed_at REAL, "
+                "source TEXT NOT NULL DEFAULT '', updated_at REAL, "
+                "CHECK (status IN ('pending', 'claimed', 'closed')))"
+            )
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS ledger_foundry_jobs_blueprint "
+                "ON ledger_foundry_jobs(blueprint_ref, status)"
+            )
+            # Per-instance equipment: (game ref, instance id) identity, section, XP and
+            # first/last observation timestamps (the aggregate equip state is unchanged).
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS ledger_equipment_instances ("
+                "game_ref TEXT NOT NULL, instance_id TEXT NOT NULL, "
+                "section TEXT NOT NULL DEFAULT '', xp INTEGER NOT NULL DEFAULT 0, "
+                "first_seen REAL, last_seen REAL, source TEXT NOT NULL DEFAULT '', "
+                "updated_at REAL, PRIMARY KEY (game_ref, instance_id))"
+            )
+            self.db.execute(
+                "CREATE INDEX IF NOT EXISTS ledger_equipment_instances_game_ref "
+                "ON ledger_equipment_instances(game_ref)"
             )
             # 0.6.7: история баланса платины (из снимков AlecaFrame) — для сверки «было → стало».
             self.db.execute(
@@ -1072,6 +1494,7 @@ class InventoryLedger:
         dedupe: Optional[str] = None,
         resolved: int = 1,
         rank: Optional[int] = None,
+        op_id: Optional[int] = None,
     ) -> bool:
         """Append one journal row.  False means only «this dedupe key already exists»;
         every real database error propagates to the caller (which must roll back
@@ -1082,11 +1505,13 @@ class InventoryLedger:
             return False
         try:
             written = self.db.execute(
-                "INSERT INTO ledger_events (ts, section, ref, delta, reason, source, detail, dedupe, resolved, rank) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO ledger_events (ts, section, ref, delta, reason, source, detail, "
+                "dedupe, resolved, rank, op_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     float(ts), section, ref, int(delta), reason, source, detail, dedupe,
                     int(resolved), None if rank is None else int(rank),
+                    None if op_id is None else int(op_id),
                 ),
             )
         except sqlite3.IntegrityError:
@@ -1146,10 +1571,42 @@ class InventoryLedger:
         ``drop``/``snapshot`` events.  Unknown→known with the same total only learns
         the breakdown; known→unknown keeps it; an unknown side with a changed total
         invalidates the rank rows (the aggregate event stays rank-less).
+
+        Per-order/per-instance details: ``snapshot.pending_orders`` (when not
+        ``None``) syncs ``ledger_foundry_jobs`` — new jobs start ``pending`` at this
+        snapshot's ts, still-pending jobs update their completion/blueprint/item,
+        a previously pending job absent from the snapshot becomes ``claimed`` (its
+        ``claimed_event_id`` links the craft_claim event emitted by the existing
+        aggregate inference for the same product, when there is one), and a claimed
+        or closed job id that reappears in a live snapshot is reactivated as pending.
+        When ``pending_orders`` is ``None`` (legacy snapshot without per-order
+        detail) each blueprint whose canonical pending row changed follows the
+        aggregate: at most ``pending_count`` oldest by ``(started_at, job_id)`` jobs
+        stay pending, the excess becomes ``closed`` (never ``claimed``, no events)
+        and a single order learns the aggregate completion.  After either mode
+        pending jobs per blueprint never exceed the aggregate count (a detailed
+        snapshot listing more orders than its own aggregate count closes the
+        excess).  ``snapshot.equipment_instances`` (when not ``None``) replaces
+        ``ledger_equipment_instances`` exactly, preserving ``first_seen`` for
+        surviving (game_ref, instance_id) keys; ``None`` leaves that table untouched.
+        Aggregate state/events/ranks keep their existing behaviour; no extra craft
+        events are invented here.
         """
+        # Per-order/per-instance rows are validated BEFORE any write (a malformed row
+        # raises FoundryJobValidationError / EquipmentInstanceValidationError and the
+        # whole snapshot, including its aggregate state, stays untouched).
+        pending_rows: Optional[list[dict[str, Any]]] = None
+        if getattr(snapshot, "pending_orders", None) is not None:
+            pending_rows = _validate_pending_order_rows(snapshot.pending_orders)
+        equipment_rows: Optional[list[dict[str, Any]]] = None
+        if getattr(snapshot, "equipment_instances", None) is not None:
+            equipment_rows = _validate_equipment_instance_rows(snapshot.equipment_instances)
         when = float(self._clock() if ts is None else ts)
         new = flatten_snapshot(snapshot)
         with self.db.transaction():
+            # High-water mark BEFORE this snapshot emits its craft/claim events: job
+            # claimed_event_id linking only looks at claim events created right here.
+            event_hi_before = self._journal_event_hi() if pending_rows is not None else 0
             # Read the ordering keys and the current state under the write lock, so two
             # concurrent snapshots are serialized and cannot lose each other's update.
             stored_meta = self._meta()
@@ -1352,6 +1809,49 @@ class InventoryLedger:
                     "VALUES (?, ?, ?, ?)",
                     rank_rows,
                 )
+            # Per-order jobs / per-instance equipment: synced in the SAME transaction.
+            # A ``None`` equipment_instances field is a legacy snapshot and leaves the
+            # instance table alone.  A ``None`` pending_orders field has no per-order
+            # detail, so pending jobs follow the (possibly changed) aggregate instead.
+            if pending_rows is not None:
+                self._sync_foundry_jobs(
+                    pending_rows,
+                    when=when,
+                    source=str(source),
+                    recipes=recipes,
+                    event_hi=event_hi_before,
+                )
+            if equipment_rows is not None:
+                self._sync_equipment_instances(equipment_rows, when=when, source=str(source))
+            # Invariant: pending jobs per blueprint never exceed the new pending count.
+            # Detailed snapshots already synced their membership above — trim any
+            # excess.  A legacy snapshot (no per-order rows) follows the aggregate for
+            # every blueprint whose canonical pending row changed: oldest jobs up to
+            # the new count stay pending, the excess is closed (never claimed), and a
+            # single-order row teaches its one pending job the aggregate completion.
+            if pending_rows is None:
+                old_pending = self._foundry_rows_from_raw(
+                    old.get("pending", {}), old.get("pending_count", {})
+                )
+                new_pending = self._foundry_rows_from_raw(
+                    new.get("pending", {}), new.get("pending_count", {})
+                )
+                changed_pending = {
+                    ref
+                    for ref in set(old_pending) | set(new_pending)
+                    if old_pending.get(ref) != new_pending.get(ref)
+                }
+                legacy_completion = {
+                    ref: int(new_pending[ref]["completion_ms"])
+                    for ref in changed_pending
+                    if int(new_pending.get(ref, {}).get("count", 0)) == 1
+                }
+                self._sync_jobs_to_aggregate(
+                    when=when,
+                    completion_overrides=legacy_completion,
+                )
+            else:
+                self._sync_jobs_to_aggregate(when=when)
             meta: dict[str, Any] = {
                 "ts": when,
                 "source": str(source),
@@ -1443,6 +1943,25 @@ class InventoryLedger:
         ref's rank rows) — an honest «unknown ranks» after a manual/legacy edit.
         A rank on a non-upgrade section is ignored (rank stays NULL).
         """
+        return self._add_event(
+            section, ref, delta, reason, source, detail, dedupe, ts, resolved, rank
+        )
+
+    def _add_event(
+        self,
+        section: str,
+        ref: str,
+        delta: int,
+        reason: str,
+        source: str = "ee_log",
+        detail: str = "",
+        dedupe: Optional[str] = None,
+        ts: Optional[float] = None,
+        resolved: int = 1,
+        rank: Optional[int] = None,
+        op_id: Optional[int] = None,
+    ) -> bool:
+        """Internal add_event with an optional typed-operation link."""
         if not ref or not delta:
             return False
         when = float(self._clock() if ts is None else ts)
@@ -1493,7 +2012,7 @@ class InventoryLedger:
                     event_detail = f"{detail} · {note}".strip(" ·") if detail else note
                 if not self._emit(
                     when, section, ref, applied, reason, source, event_detail,
-                    dedupe, resolved, rank_value,
+                    dedupe, resolved, rank_value, op_id,
                 ):
                     return False
                 if new_bucket <= 0:
@@ -1532,7 +2051,7 @@ class InventoryLedger:
             # return before touching ledger_state so the transaction commits nothing.
             if not self._emit(
                 when, section, ref, applied, reason, source, event_detail,
-                dedupe, resolved,
+                dedupe, resolved, op_id=op_id,
             ):
                 return False
             if section == "upgrade":
@@ -1552,6 +2071,653 @@ class InventoryLedger:
             if int(written or 0) <= 0:
                 raise LedgerError("ledger state was not updated")
         return True
+
+    # ------------------------------------------------------------------ foundry jobs (per-order)
+    @staticmethod
+    def _job_dict(row: Mapping[str, Any], now: float) -> dict[str, Any]:
+        completion_ms, broken = _ledger_stored_int(row.get("completion_ms"))
+        if broken:
+            completion_ms = 0
+        status = str(row.get("status") or "")
+        ready = (
+            status == "pending"
+            and completion_ms > 0
+            and now * 1000.0 >= float(completion_ms)
+        )
+        claim_dedupe = row.get("claim_dedupe")
+        return {
+            "job_id": str(row.get("job_id") or ""),
+            "blueprint_ref": str(row.get("blueprint_ref") or ""),
+            "item_id": str(row.get("item_id") or ""),
+            "item_id_known": bool(row.get("item_id_known")),
+            "completion_ms": int(completion_ms),
+            "status": status,
+            "started_at": _stored_float_or_none(row.get("started_at")),
+            "claimed_at": _stored_float_or_none(row.get("claimed_at")),
+            "claimed_event_id": _stored_int_or_none(row.get("claimed_event_id")),
+            "claim_dedupe": str(claim_dedupe) if claim_dedupe is not None else None,
+            "closed_at": _stored_float_or_none(row.get("closed_at")),
+            "source": str(row.get("source") or ""),
+            "updated_at": _stored_float_or_none(row.get("updated_at")),
+            # Informational only: completion never gates a claim.  0 = unknown.
+            "ready": bool(ready),
+        }
+
+    def foundry_jobs(
+        self, *, status: Optional[str] = None, blueprint_ref: Optional[str] = None
+    ) -> list[dict[str, Any]]:
+        """Per-order foundry jobs, sorted by ``job_id``.
+
+        ``status`` is ``pending``, ``claimed`` (a real claim or an authoritative
+        detailed-snapshot completion) or ``closed`` (removed by an aggregate-only
+        reconcile/legacy snapshot without claim evidence; ``closed_at`` is set and
+        the claimed_* fields stay NULL).  ``ready`` is computed from the ledger
+        clock: True for a pending job with a known completion at or before now
+        (epoch ms).  It is informational — a job may be claimed before or after
+        its completion time.
+        """
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(str(status))
+        if blueprint_ref is not None:
+            clauses.append("blueprint_ref = ?")
+            params.append(str(blueprint_ref))
+        sql = "SELECT * FROM ledger_foundry_jobs"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY job_id"
+        now = float(self._clock())
+        return [self._job_dict(row, now) for row in self.db.query(sql, tuple(params))]
+
+    def foundry_job(self, job_id: Any) -> Optional[dict[str, Any]]:
+        """One per-order foundry job by id, or ``None`` when it does not exist."""
+        if not isinstance(job_id, str) or not job_id.strip():
+            return None
+        row = self.db.query_one(
+            "SELECT * FROM ledger_foundry_jobs WHERE job_id = ?", (job_id.strip(),)
+        )
+        return self._job_dict(row, float(self._clock())) if row is not None else None
+
+    def set_foundry_job_completion(
+        self, job_id: Any, completion_ms: Any, *, ts: Any = None
+    ) -> bool:
+        """Change the informational completion of ONE pending job.
+
+        ``completion_ms`` must be a non-bool int in ``0..2**63-1`` (0 = unknown).
+        Only ``completion_ms``/``updated_at`` change and the book epoch is bumped in
+        the same transaction.  Returns ``False`` for the same value (no bump); an
+        unknown or already claimed job raises a :class:`FoundryJobError` subclass.
+        """
+        if not isinstance(job_id, str) or not job_id.strip():
+            raise FoundryJobValidationError("job_id: нужна непустая строка")
+        key = job_id.strip()
+        value = _validate_foundry_job_int(completion_ms, "completion_ms")
+        when = _ledger_event_ts(ts, self._clock, FoundryJobValidationError)
+        with self.db.transaction():
+            row = self.db.query_one(
+                "SELECT status, completion_ms FROM ledger_foundry_jobs WHERE job_id = ?",
+                (key,),
+            )
+            if row is None:
+                raise FoundryJobValidationError("foundry job не найден")
+            if str(row.get("status") or "") != "pending":
+                raise FoundryJobError("менять время можно только у pending-заказа")
+            current, _broken = _ledger_stored_int(row.get("completion_ms"))
+            if current == value:
+                return False
+            written = self.db.execute(
+                "UPDATE ledger_foundry_jobs SET completion_ms = ?, updated_at = ? "
+                "WHERE job_id = ? AND status = 'pending'",
+                (value, when, key),
+            )
+            if int(written or 0) <= 0:
+                raise FoundryJobError("foundry job не обновлён")
+            self._bump_revision()
+        return True
+
+    def _catalog_item_for_ref(self, ref: str) -> Optional[dict[str, Any]]:
+        """Catalog ``items`` metadata (category/tags) for one product ref, if present.
+
+        The ledger database normally carries the catalog tables.  A DB without an
+        ``items`` table is fine (ref classification still applies); any other DB
+        error propagates instead of being silently treated as "no metadata".
+        """
+        try:
+            row = self.db.query_one(
+                "SELECT category, tags_json FROM items WHERE game_ref = ? LIMIT 1",
+                (ref,),
+            )
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
+            return None
+        if row is None:
+            return None
+        try:
+            tags = json.loads(str(row.get("tags_json") or "[]"))
+        except (TypeError, ValueError):
+            tags = []
+        return {
+            "category": str(row.get("category") or ""),
+            "tags": tags if isinstance(tags, list) else [],
+        }
+
+    def _claim_product(self, recipes: Any, blueprint_ref: str) -> tuple[str, int, str]:
+        """Validated ``(result_ref, num, section)`` for a claim, or a validation error.
+
+        ``section`` follows the actual inventory sections: built equipment
+        (warframes, weapons, sentinels, pets, ...) is ``equip``; mods/arcanes in the
+        Upgrades/RawUpgrades sections are ``upgrade``; Focus lenses, Skins and
+        everything else are ``stack`` (the normalizer stores lenses in MiscItems and
+        skins in FlavourItems).  A recipe's optional ``section`` metadata
+        (``core.recipes.load_recipes`` adds it) wins when valid; otherwise the
+        result-ref classifier runs with the catalog ``items`` metadata from this
+        ledger's DB when available, then its ref-tree fallback.
+        """
+        if not isinstance(recipes, Mapping):
+            raise FoundryJobValidationError("recipes: нужна карта рецептов")
+        info = _recipe_for(recipes, blueprint_ref)
+        if info is None:
+            raise FoundryJobValidationError("recipes: рецепт для чертежа не найден")
+        result = info.get("result")
+        if not isinstance(result, str) or not result.strip():
+            raise FoundryJobValidationError("recipes: result должен быть непустой строкой")
+        num = info.get("num", 1)
+        if isinstance(num, bool) or not isinstance(num, int) or num <= 0 or num > LEDGER_MAX_INT:
+            raise FoundryJobValidationError("recipes: num должен быть целым числом > 0")
+        try:
+            from ..core.catalog import normalize_game_ref
+
+            result_ref = normalize_game_ref(result)
+        except Exception:  # noqa: BLE001
+            result_ref = result.strip()
+        if not result_ref:
+            raise FoundryJobValidationError("recipes: result должен быть непустой строкой")
+        section = info.get("section")
+        if section not in ("stack", "equip", "upgrade"):
+            from .normalizer import recipe_product_section
+
+            section = recipe_product_section(
+                result_ref, self._catalog_item_for_ref(result_ref)
+            )
+        return result_ref, int(num), str(section)
+
+    def _claim_count(self, blueprint_ref: str) -> int:
+        """Validate the aggregate pending pair for a claim BEFORE any write."""
+        pending_raw, counts_raw, broken = self._foundry_raw()
+        if blueprint_ref in broken:
+            raise FoundryJobError("foundry aggregate повреждён; книга не изменена")
+        if blueprint_ref not in counts_raw and blueprint_ref not in pending_raw:
+            raise FoundryJobError("foundry aggregate для чертежа отсутствует; книга не изменена")
+        if blueprint_ref in counts_raw:
+            count = int(counts_raw[blueprint_ref])
+        else:
+            count = 1  # legacy pending-only pair means exactly one order
+        if count < 1 or count > LEDGER_MAX_INT:
+            raise FoundryJobError("foundry aggregate count недопустим; книга не изменена")
+        completion = int(pending_raw.get(blueprint_ref, 0))
+        if completion < 0 or completion > LEDGER_MAX_INT:
+            raise FoundryJobError("foundry aggregate completion недопустим; книга не изменена")
+        return count
+
+    def claim_foundry_job(
+        self,
+        job_id: Any,
+        *,
+        recipes: Any = None,
+        ts: Any = None,
+        dedupe: Any = None,
+    ) -> dict[str, Any]:
+        """Claim ONE pending foundry job atomically (per-order completion).
+
+        The job's blueprint aggregate is decremented by one (count 1 → both pending
+        rows removed; count > 1 → ``pending_count`` - 1 and unknown completion 0),
+        the product from ``recipes[blueprint_ref] = {result, num}`` is added through
+        the normal add_event path (``reason="craft_claim"``, ``source="foundry_job"``,
+        ``resolved=1``) and the job is marked ``claimed`` with the event id.  The
+        product section follows the recipe metadata or the catalog/result-ref
+        classifier: built equipment (warframes, weapons, sentinels, pets, ...) goes
+        to ``equip`` like the normalizer stores it, mods/arcanes of the
+        Upgrades/RawUpgrades sections go to ``upgrade`` (rank 0), and Focus lenses,
+        Skins and everything else go to ``stack``.  The aggregate validation, state
+        change, event and job update share one transaction; any fault rolls all of
+        it back.
+        A missing/invalid aggregate, missing recipe/product, unknown job or already
+        claimed job raises a :class:`FoundryJobError` subclass and changes nothing.
+
+        Completion time is informational: a claim is NOT gated on the clock.
+        Replaying the call with the same ``dedupe`` after a successful claim returns
+        ``{"created": False, "claimed": False, ...}`` without touching the book;
+        any other call on the claimed job is a domain error.  With dedupe given the
+        event gets the derived key ``foundry_job:{job_id}:{dedupe}``.
+        """
+        if not isinstance(job_id, str) or not job_id.strip():
+            raise FoundryJobValidationError("job_id: нужна непустая строка")
+        key = job_id.strip()
+        dedupe_value: Optional[str] = None
+        if dedupe is not None:
+            if not isinstance(dedupe, str) or not dedupe.strip():
+                raise FoundryJobValidationError("dedupe: нужна непустая строка или None")
+            dedupe_value = dedupe.strip()
+        when = _ledger_event_ts(ts, self._clock, FoundryJobValidationError)
+        with self.db.transaction():
+            row = self.db.query_one(
+                "SELECT * FROM ledger_foundry_jobs WHERE job_id = ?", (key,)
+            )
+            if row is None:
+                raise FoundryJobValidationError("foundry job не найден")
+            status = str(row.get("status") or "")
+            if status == "claimed":
+                if dedupe_value is not None and row.get("claim_dedupe") == dedupe_value:
+                    return {
+                        "created": False,
+                        "claimed": False,
+                        "job_id": key,
+                        "blueprint_ref": str(row.get("blueprint_ref") or ""),
+                        "item_id": str(row.get("item_id") or ""),
+                        "event_id": _stored_int_or_none(row.get("claimed_event_id")),
+                        "job": self._job_dict(row, when),
+                        "revision": self._revision(),
+                        "ts": when,
+                    }
+                raise FoundryJobError("foundry job уже забран; книга не изменена")
+            if status != "pending":
+                raise FoundryJobError("foundry job в недопустимом статусе; книга не изменена")
+            blueprint_ref = str(row.get("blueprint_ref") or "")
+            if not blueprint_ref:
+                raise FoundryJobError("foundry job без чертежа; книга не изменена")
+            result_ref, num, section = self._claim_product(recipes, blueprint_ref)
+            count = self._claim_count(blueprint_ref)
+            # --- writes from here on: any failure must roll the whole claim back ---
+            if count == 1:
+                self.db.execute(
+                    "DELETE FROM ledger_state WHERE section = 'pending' AND ref = ?",
+                    (blueprint_ref,),
+                )
+                self.db.execute(
+                    "DELETE FROM ledger_state WHERE section = 'pending_count' AND ref = ?",
+                    (blueprint_ref,),
+                )
+            else:
+                self.db.execute(
+                    "INSERT OR REPLACE INTO ledger_state (section, ref, qty, updated_at) "
+                    "VALUES ('pending_count', ?, ?, ?)",
+                    (blueprint_ref, count - 1, when),
+                )
+                # One timestamp cannot describe several independent orders.
+                self.db.execute(
+                    "INSERT OR REPLACE INTO ledger_state (section, ref, qty, updated_at) "
+                    "VALUES ('pending', ?, ?, ?)",
+                    (blueprint_ref, 0, when),
+                )
+            label = result_ref.rsplit("/", 1)[-1]
+            detail = f"крафт готов: {label} ×{num} · job {key}"
+            event_dedupe = (
+                f"{FOUNDRY_JOB_SOURCE}:{key}:{dedupe_value}" if dedupe_value else None
+            )
+            event_hi = self._journal_event_hi()
+            applied = self._add_event(
+                section,
+                result_ref,
+                num,
+                "craft_claim",
+                FOUNDRY_JOB_SOURCE,
+                detail,
+                event_dedupe,
+                when,
+                1,
+                0 if section == "upgrade" else None,
+            )
+            if not applied:
+                raise FoundryJobError("foundry product не записан; книга не изменена")
+            event = self.db.query_one(
+                "SELECT id FROM ledger_events WHERE id > ? AND reason = 'craft_claim' "
+                "AND ref = ? ORDER BY id DESC LIMIT 1",
+                (event_hi, result_ref),
+            )
+            event_id = _stored_int_or_none(event.get("id")) if event is not None else None
+            if event_id is None:
+                raise FoundryJobError("foundry claim event не записан; книга не изменена")
+            written = self.db.execute(
+                "UPDATE ledger_foundry_jobs SET status = 'claimed', claimed_at = ?, "
+                "claimed_event_id = ?, claim_dedupe = ?, closed_at = NULL, updated_at = ? "
+                "WHERE job_id = ? AND status = 'pending'",
+                (when, event_id, dedupe_value, when, key),
+            )
+            if int(written or 0) <= 0:
+                raise FoundryJobError("foundry job не забран; книга не изменена")
+            claimed = self.db.query_one(
+                "SELECT * FROM ledger_foundry_jobs WHERE job_id = ?", (key,)
+            )
+            if claimed is None:
+                raise FoundryJobError("foundry job не забран; книга не изменена")
+            job = self._job_dict(claimed, when)
+            revision = self._revision()
+            return {
+                "created": True,
+                "claimed": True,
+                "job_id": key,
+                "blueprint_ref": blueprint_ref,
+                "item_id": job["item_id"],
+                "section": section,
+                "ref": result_ref,
+                "qty": num,
+                "event_id": event_id,
+                "job": job,
+                "revision": revision,
+                "ts": when,
+                "dedupe": dedupe_value,
+            }
+
+    @staticmethod
+    def _normalized_ref(value: Any) -> str:
+        text = str(value or "").strip()
+        if not text:
+            return ""
+        try:
+            from ..core.catalog import normalize_game_ref
+
+            return normalize_game_ref(text)
+        except Exception:  # noqa: BLE001
+            return text
+
+    def _claim_event_ids_by_blueprint(
+        self, event_hi: int, recipes: Any, blueprint_refs: list[str]
+    ) -> dict[str, int]:
+        """Best-effort map blueprint → craft_claim event emitted by THIS snapshot.
+
+        Only events with ``id > event_hi`` (created by the aggregate inference of
+        this very apply_snapshot) whose normalized product ref matches the recipe
+        result are linked.  Several absent orders of one blueprint may point at the
+        single claim event the existing inference emits per blueprint ref.
+        """
+        wanted: dict[str, list[str]] = {}
+        for blueprint in sorted(set(blueprint_refs)):
+            info = _recipe_for(recipes, blueprint)
+            if info is None:
+                continue
+            result = self._normalized_ref(info.get("result"))
+            if not result:
+                continue
+            wanted.setdefault(result, []).append(blueprint)
+        if not wanted:
+            return {}
+        found: dict[str, int] = {}
+        for event in self.db.query(
+            "SELECT id, ref FROM ledger_events "
+            "WHERE id > ? AND reason = 'craft_claim' ORDER BY id",
+            (int(event_hi),),
+        ):
+            ref = self._normalized_ref(event.get("ref"))
+            if ref in wanted and ref not in found:
+                event_id = _stored_int_or_none(event.get("id"))
+                if event_id is not None:
+                    found[ref] = event_id
+        linked: dict[str, int] = {}
+        for ref, event_id in found.items():
+            for blueprint in wanted[ref]:
+                linked[blueprint] = event_id
+        return linked
+
+    def _sync_foundry_jobs(
+        self,
+        rows: list[dict[str, Any]],
+        *,
+        when: float,
+        source: str,
+        recipes: Any,
+        event_hi: int,
+    ) -> None:
+        """Sync ``ledger_foundry_jobs`` to the snapshot's authoritative order list."""
+        incoming = {row["job_id"]: row for row in rows}
+        existing = {
+            str(row["job_id"]): row
+            for row in self.db.query(
+                "SELECT job_id, status, blueprint_ref FROM ledger_foundry_jobs"
+            )
+        }
+        for job_id, row in incoming.items():
+            previous = existing.get(job_id)
+            if previous is None:
+                self.db.execute(
+                    "INSERT INTO ledger_foundry_jobs (job_id, blueprint_ref, item_id, "
+                    "item_id_known, completion_ms, status, started_at, source, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)",
+                    (
+                        job_id,
+                        row["blueprint_ref"],
+                        row["item_id"],
+                        1 if row["item_id_known"] else 0,
+                        row["completion_ms"],
+                        when,
+                        source,
+                        when,
+                    ),
+                )
+            elif str(previous["status"]) == "pending":
+                self.db.execute(
+                    "UPDATE ledger_foundry_jobs SET blueprint_ref = ?, item_id = ?, "
+                    "item_id_known = ?, completion_ms = ?, source = ?, updated_at = ? "
+                    "WHERE job_id = ? AND status = 'pending'",
+                    (
+                        row["blueprint_ref"],
+                        row["item_id"],
+                        1 if row["item_id_known"] else 0,
+                        row["completion_ms"],
+                        source,
+                        when,
+                        job_id,
+                    ),
+                )
+            else:
+                # A previously claimed job id reappears in the authoritative live
+                # snapshot: reopen it as a fresh pending order.  The old claim stays
+                # in the journal; claimed_* bookkeeping and its claim key are cleared.
+                self.db.execute(
+                    "UPDATE ledger_foundry_jobs SET blueprint_ref = ?, item_id = ?, "
+                    "item_id_known = ?, completion_ms = ?, status = 'pending', "
+                    "started_at = ?, claimed_at = NULL, claimed_event_id = NULL, "
+                    "claim_dedupe = NULL, closed_at = NULL, source = ?, updated_at = ? "
+                    "WHERE job_id = ?",
+                    (
+                        row["blueprint_ref"],
+                        row["item_id"],
+                        1 if row["item_id_known"] else 0,
+                        row["completion_ms"],
+                        when,
+                        source,
+                        when,
+                        job_id,
+                    ),
+                )
+        gone = [
+            job_id
+            for job_id, previous in existing.items()
+            if job_id not in incoming and str(previous["status"]) == "pending"
+        ]
+        if not gone:
+            return
+        targets = [str(existing[job_id]["blueprint_ref"] or "") for job_id in gone]
+        linked = self._claim_event_ids_by_blueprint(event_hi, recipes, targets)
+        for job_id in sorted(gone):
+            blueprint_ref = str(existing[job_id]["blueprint_ref"] or "")
+            self.db.execute(
+                "UPDATE ledger_foundry_jobs SET status = 'claimed', claimed_at = ?, "
+                "claimed_event_id = ?, claim_dedupe = NULL, closed_at = NULL, "
+                "updated_at = ? WHERE job_id = ? AND status = 'pending'",
+                (when, linked.get(blueprint_ref), when, job_id),
+            )
+
+    def _sync_jobs_to_aggregate(
+        self,
+        *,
+        when: float,
+        refs: Optional[Iterable[str]] = None,
+        completion_overrides: Optional[Mapping[str, int]] = None,
+    ) -> None:
+        """Close pending jobs not backed by the aggregate pending count (same TX).
+
+        Invariant: pending jobs per blueprint never exceed ``pending_count``.  Must
+        be called AFTER the aggregate pending rows reached their final values and
+        inside the caller's transaction.  A blueprint's canonical count is
+        ``pending_count`` (legacy pending-only = 1); a count <= 0 closes every
+        pending job for it.  Pending jobs are ordered oldest first by
+        ``(started_at, job_id)``; at most ``count`` stay pending and the excess
+        become ``closed`` — never ``claimed``, no ``ledger_events``, claim_* stays
+        NULL, closed_at/updated_at = when.  With exactly one kept job, count == 1
+        and a blueprint in ``completion_overrides``, that job's completion_ms and
+        updated_at are set to the override (reconcile target completion / legacy
+        snapshot aggregate).  Does not bump the book epoch — the caller's single
+        bump covers the change.
+        """
+        wanted: Optional[set[str]] = None if refs is None else {str(ref) for ref in refs}
+        pending_raw, counts_raw, _broken = self._foundry_raw()
+        canonical = self._foundry_rows_from_raw(pending_raw, counts_raw)
+        rows = self.db.query(
+            "SELECT job_id, blueprint_ref, started_at FROM ledger_foundry_jobs "
+            "WHERE status = 'pending'"
+        )
+        by_blueprint: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            blueprint_ref = str(row.get("blueprint_ref") or "")
+            if wanted is not None and blueprint_ref not in wanted:
+                continue
+            by_blueprint.setdefault(blueprint_ref, []).append(row)
+        overrides = completion_overrides or {}
+        for blueprint_ref, jobs in by_blueprint.items():
+            jobs.sort(key=_pending_job_order_key)
+            count = int(canonical.get(blueprint_ref, {}).get("count", 0) or 0)
+            keep = max(0, min(len(jobs), count))
+            for row in jobs[keep:]:
+                self.db.execute(
+                    "UPDATE ledger_foundry_jobs SET status = 'closed', closed_at = ?, "
+                    "claimed_at = NULL, claimed_event_id = NULL, claim_dedupe = NULL, "
+                    "updated_at = ? WHERE job_id = ? AND status = 'pending'",
+                    (when, when, row["job_id"]),
+                )
+            kept = jobs[:keep]
+            if len(kept) == 1 and count == 1 and blueprint_ref in overrides:
+                self.db.execute(
+                    "UPDATE ledger_foundry_jobs SET completion_ms = ?, updated_at = ? "
+                    "WHERE job_id = ? AND status = 'pending'",
+                    (int(overrides[blueprint_ref]), when, kept[0]["job_id"]),
+                )
+
+    # ------------------------------------------------------------------ equipment instances (per-instance)
+    @staticmethod
+    def _instance_dict(row: Mapping[str, Any]) -> dict[str, Any]:
+        xp, broken = _ledger_stored_int(row.get("xp"))
+        if broken:
+            xp = 0
+        return {
+            "game_ref": str(row.get("game_ref") or ""),
+            "instance_id": str(row.get("instance_id") or ""),
+            "section": str(row.get("section") or ""),
+            "xp": int(xp),
+            "first_seen": _stored_float_or_none(row.get("first_seen")),
+            "last_seen": _stored_float_or_none(row.get("last_seen")),
+            "source": str(row.get("source") or ""),
+            "updated_at": _stored_float_or_none(row.get("updated_at")),
+        }
+
+    def equipment_instances(self, *, game_ref: Optional[str] = None) -> list[dict[str, Any]]:
+        """Per-instance equipment rows, sorted by ``(game_ref, instance_id)``."""
+        if game_ref is None:
+            rows = self.db.query(
+                "SELECT * FROM ledger_equipment_instances ORDER BY game_ref, instance_id"
+            )
+        else:
+            rows = self.db.query(
+                "SELECT * FROM ledger_equipment_instances WHERE game_ref = ? "
+                "ORDER BY game_ref, instance_id",
+                (str(game_ref),),
+            )
+        return [self._instance_dict(row) for row in rows]
+
+    def set_equipment_xp(
+        self, game_ref: Any, instance_id: Any, xp: Any, *, ts: Any = None
+    ) -> bool:
+        """Change XP of exactly ONE instance ``(game_ref, instance_id)``.
+
+        ``xp`` must be a non-bool int in ``0..2**63-1``.  Unknown instances raise
+        :class:`EquipmentInstanceError`; the same XP returns ``False`` with no
+        revision bump.  A real change updates ``xp``/``updated_at`` and bumps the
+        book epoch in the same transaction (a fault rolls both back).
+        """
+        if not isinstance(game_ref, str) or not game_ref.strip():
+            raise EquipmentInstanceValidationError("game_ref: нужна непустая строка")
+        if not isinstance(instance_id, str) or not instance_id.strip():
+            raise EquipmentInstanceValidationError("instance_id: нужна непустая строка")
+        key_game = game_ref.strip()
+        key_instance = instance_id.strip()
+        value = _validate_instance_int(xp, "xp")
+        when = _ledger_event_ts(ts, self._clock, EquipmentInstanceValidationError)
+        with self.db.transaction():
+            row = self.db.query_one(
+                "SELECT xp FROM ledger_equipment_instances "
+                "WHERE game_ref = ? AND instance_id = ?",
+                (key_game, key_instance),
+            )
+            if row is None:
+                raise EquipmentInstanceError("equipment instance не найден; книга не изменена")
+            current, _broken = _ledger_stored_int(row.get("xp"))
+            if current == value:
+                return False
+            written = self.db.execute(
+                "UPDATE ledger_equipment_instances SET xp = ?, updated_at = ? "
+                "WHERE game_ref = ? AND instance_id = ?",
+                (value, when, key_game, key_instance),
+            )
+            if int(written or 0) <= 0:
+                raise EquipmentInstanceError("equipment instance не обновлён")
+            self._bump_revision()
+        return True
+
+    def _sync_equipment_instances(
+        self, rows: list[dict[str, Any]], *, when: float, source: str
+    ) -> None:
+        """Make ``ledger_equipment_instances`` exactly the snapshot's instance list."""
+        incoming = {(row["game_ref"], row["instance_id"]): row for row in rows}
+        existing = {
+            (str(row["game_ref"]), str(row["instance_id"])): row.get("first_seen")
+            for row in self.db.query(
+                "SELECT game_ref, instance_id, first_seen FROM ledger_equipment_instances"
+            )
+        }
+        for key, row in incoming.items():
+            if key in existing:
+                # first_seen stays frozen for a surviving (game_ref, instance_id) key.
+                self.db.execute(
+                    "UPDATE ledger_equipment_instances SET section = ?, xp = ?, "
+                    "last_seen = ?, source = ?, updated_at = ? "
+                    "WHERE game_ref = ? AND instance_id = ?",
+                    (row["section"], row["xp"], when, source, when, key[0], key[1]),
+                )
+            else:
+                self.db.execute(
+                    "INSERT INTO ledger_equipment_instances (game_ref, instance_id, "
+                    "section, xp, first_seen, last_seen, source, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        key[0],
+                        key[1],
+                        row["section"],
+                        row["xp"],
+                        when,
+                        when,
+                        source,
+                        when,
+                    ),
+                )
+        for key in existing:
+            if key not in incoming:
+                self.db.execute(
+                    "DELETE FROM ledger_equipment_instances "
+                    "WHERE game_ref = ? AND instance_id = ?",
+                    key,
+                )
 
     # ------------------------------------------------------------------ reading
     def to_snapshot(self) -> InventorySnapshot:
@@ -1621,6 +2787,46 @@ class InventoryLedger:
             snap.unmapped = int(meta.get("unmapped") or 0)
         except (TypeError, ValueError):
             snap.unmapped = 0
+        # Per-order foundry jobs (pending only) and per-instance equipment.  An actual
+        # tuple (possibly empty) is returned.  Pending orders are filtered to those
+        # BACKED by the aggregate pending/pending_count rows: at most pending_count
+        # oldest jobs per blueprint (same order as the aggregate sync).  This keeps
+        # to_snapshot and a re-applied snapshot coherent even if the job table was
+        # edited outside LedgerX.  Pending arrays use the normalizer's stable order.
+        pending_backing = self._foundry_rows_from_raw(
+            st.get("pending", {}), st.get("pending_count", {})
+        )
+        jobs_by_blueprint: dict[str, list[dict[str, Any]]] = {}
+        for job in self.foundry_jobs(status="pending"):
+            jobs_by_blueprint.setdefault(job["blueprint_ref"], []).append(job)
+        backed_jobs: list[dict[str, Any]] = []
+        for blueprint_ref, jobs in jobs_by_blueprint.items():
+            count = int(pending_backing.get(blueprint_ref, {}).get("count", 0) or 0)
+            if count <= 0:
+                continue
+            jobs.sort(key=_pending_job_order_key)
+            backed_jobs.extend(jobs[:count])
+        snap.pending_orders = tuple(
+            PendingOrder(
+                blueprint_ref=job["blueprint_ref"],
+                job_id=job["job_id"],
+                completion_ms=job["completion_ms"],
+                item_id=job["item_id"],
+                item_id_known=job["item_id_known"],
+            )
+            for job in sorted(
+                backed_jobs, key=lambda item: (item["blueprint_ref"], item["job_id"])
+            )
+        )
+        snap.equipment_instances = tuple(
+            EquipmentInstance(
+                game_ref=instance["game_ref"],
+                instance_id=instance["instance_id"],
+                section=instance["section"],
+                xp=instance["xp"],
+            )
+            for instance in self.equipment_instances()
+        )
         return snap
 
     def stats(self) -> dict[str, Any]:
@@ -1655,12 +2861,15 @@ class InventoryLedger:
         }
 
     def has_data(self) -> bool:
-        """True when any LedgerX table still holds data (state/events/plat/balance)."""
+        """True when any LedgerX table still holds data (state/events/plat/balance/operations/jobs/instances)."""
         for table in (
             "ledger_state",
             "ledger_events",
             "ledger_plat",
             "ledger_balance",
+            "ledger_operations",
+            "ledger_foundry_jobs",
+            "ledger_equipment_instances",
         ):
             if self.db.query_one(f"SELECT 1 AS present FROM {table} LIMIT 1"):
                 return True
@@ -1711,6 +2920,24 @@ class InventoryLedger:
         the same key is a pure no-op (returns 0, no ledger_plat row, no wallet
         pending delta); the check and the insert share one transaction.
         """
+        return self._add_plat(
+            delta, category, item, qty, unit_price, source, note, ts, dedupe
+        )
+
+    def _add_plat(
+        self,
+        delta: int,
+        category: str = "trade",
+        item: str = "",
+        qty: int = 0,
+        unit_price: int = 0,
+        source: str = "wfmarket",
+        note: str = "",
+        ts: Optional[float] = None,
+        dedupe: Optional[str] = None,
+        op_id: Optional[int] = None,
+    ) -> int:
+        """Internal add_plat with an optional typed-operation link."""
         when = float(self._clock() if ts is None else ts)
         try:
             d = int(delta)
@@ -1728,9 +2955,10 @@ class InventoryLedger:
             try:
                 self.db.execute(
                     "INSERT INTO ledger_plat (ts, delta, category, item, qty, unit_price, "
-                    "source, note, dedupe) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "source, note, dedupe, op_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (when, d, str(category or "other"), str(item or ""), int(qty or 0),
-                     int(unit_price or 0), str(source or ""), str(note or ""), dedupe),
+                     int(unit_price or 0), str(source or ""), str(note or ""), dedupe,
+                     None if op_id is None else int(op_id)),
                 )
             except sqlite3.IntegrityError:
                 # Only a real duplicate dedupe key is a no-op; any other integrity
@@ -1762,6 +2990,370 @@ class InventoryLedger:
             self._save_wallet(wallet)
             self._bump_revision()
             return row_id
+
+    # ------------------------------------------------------------------ typed ledger operations
+    def _validate_typed_state(
+        self, inputs: list[dict[str, Any]], outputs: list[dict[str, Any]]
+    ) -> None:
+        """Check item lines against the *current* book before any write.
+
+        Inputs are simulated first (in order) and must be covered by the quantity
+        already in the book: an output of the same operation never funds its
+        inputs.  Upgrade lines mirror ``add_event`` exactly: a ranked line needs
+        a known, consistent rank distribution and its exact bucket; a rank-less
+        line works on the aggregate and invalidates the breakdown.
+        """
+        all_lines = [*inputs, *outputs]
+        agg: dict[tuple[str, str], int] = {}
+        for section, ref in {(line["section"], line["ref"]) for line in all_lines}:
+            row = self.db.query_one(
+                "SELECT qty FROM ledger_state WHERE section = ? AND ref = ?", (section, ref)
+            )
+            agg[(section, ref)] = _ledger_stored_int(row["qty"])[0] if row else 0
+        ranks: dict[str, dict[int, int]] = {}
+        known: dict[str, bool] = {}
+        upgrade_refs = {
+            line["ref"] for line in all_lines if line["section"] == "upgrade"
+        }
+        for ref in upgrade_refs:
+            dist: dict[int, int] = {}
+            for row in self.db.query(
+                "SELECT rank, qty FROM ledger_upgrade_ranks WHERE ref = ?", (ref,)
+            ):
+                try:
+                    rank_key = int(row["rank"])
+                    qty_value = int(row["qty"] or 0)
+                except (TypeError, ValueError):
+                    continue
+                if qty_value > 0:
+                    dist[rank_key] = qty_value
+            ranks[ref] = dist
+            total = agg.get(("upgrade", ref), 0)
+            known[ref] = sum(dist.values()) == total and (total > 0 or not dist)
+        for is_input, lines in ((True, inputs), (False, outputs)):
+            for line in lines:
+                section = line["section"]
+                ref = line["ref"]
+                qty = int(line["qty"])
+                rank = line["rank"]
+                key = (section, ref)
+                delta = -qty if is_input else qty
+                cur = agg.get(key, 0)
+                if section != "upgrade":
+                    if is_input and cur < qty:
+                        raise TypedOperationValidationError(
+                            "недостаточно доступного количества в секции %s" % section
+                        )
+                    agg[key] = cur + delta
+                    continue
+                if rank is None:
+                    if is_input and cur < qty:
+                        raise TypedOperationValidationError(
+                            "недостаточно доступного количества upgrade (агрегат)"
+                        )
+                    agg[key] = cur + delta
+                    ranks[ref] = {}
+                    known[ref] = agg[key] == 0
+                    continue
+                if not known.get(ref, False):
+                    raise TypedOperationValidationError(
+                        "распределение рангов upgrade неизвестно или несогласовано"
+                    )
+                dist = ranks.setdefault(ref, {})
+                bucket = int(dist.get(rank, 0))
+                if is_input and bucket < qty:
+                    raise TypedOperationValidationError(
+                        "недостаточно доступного количества upgrade для ранга %d" % rank
+                    )
+                new_bucket = bucket + delta
+                if new_bucket > 0:
+                    dist[rank] = new_bucket
+                else:
+                    dist.pop(rank, None)
+                agg[key] = cur + delta
+
+    def record_operation(
+        self,
+        kind: str,
+        *,
+        inputs: Any = None,
+        outputs: Any = None,
+        platinum: int = 0,
+        credits: int = 0,
+        ducats: int = 0,
+        endo: int = 0,
+        note: str = "",
+        dedupe: Optional[str] = None,
+        ts: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """Record one typed ledger operation (purchase/trade/npc/ducats/fusion/dissolve).
+
+        ``inputs`` (consumed) and ``outputs`` (gained) are iterables of mappings
+        ``{section, ref, qty[, rank]}`` (stack/equip/upgrade; rank only for
+        upgrade).  The signed currency arguments are validated per kind.  One
+        outer transaction writes the ``ledger_operations`` row first, then the
+        stock/journal events, the optional platinum row + wallet pending delta,
+        the non-platinum scalars with their ``scalars_v1`` provenance, the book
+        epoch and finally the operation's ``revision``.  Any failure rolls the
+        whole operation back.  All validation happens before the first write.
+
+        A repeated non-NULL ``dedupe`` returns the stored operation with
+        ``created=False`` and ``changed=False`` (no state/event/platinum/scalar/
+        revision change).  A new operation returns ``created=True``,
+        ``changed=True``, its ``revision`` (the book epoch after it), ``ts``,
+        ``dedupe``, normalised ``inputs``/``outputs``, currency deltas, ``note``
+        and the linked ``plat_id`` (or None).  Invalid kinds/lines/currencies,
+        insufficient stock, a missing rank distribution or an unknown current
+        scalar raise :class:`TypedOperationValidationError` and write nothing.
+        """
+        dedupe_key: Optional[str] = None
+        if dedupe is not None:
+            if not isinstance(dedupe, str):
+                raise TypedOperationValidationError("dedupe: ожидается строка")
+            dedupe_key = dedupe or None
+        with self.db.transaction():
+            # Idempotency wins: a known key returns the stored result unchanged.
+            if dedupe_key is not None:
+                existing = self.db.query_one(
+                    "SELECT id, ts, kind, dedupe, payload, note, revision "
+                    "FROM ledger_operations WHERE dedupe = ? LIMIT 1",
+                    (dedupe_key,),
+                )
+                if existing is not None:
+                    return self._operation_result(existing, created=False)
+            if not isinstance(kind, str) or kind not in TYPED_OPERATION_KINDS:
+                raise TypedOperationValidationError(
+                    "kind: допустимо " + "/".join(TYPED_OPERATION_KINDS)
+                )
+            in_lines = _normalize_typed_lines(inputs, "inputs")
+            out_lines = _normalize_typed_lines(outputs, "outputs")
+            platinum_value = _typed_int(platinum, "platinum")
+            credits_value = _typed_int(credits, "credits")
+            ducats_value = _typed_int(ducats, "ducats")
+            endo_value = _typed_int(endo, "endo")
+            if note is None:
+                note_text = ""
+            elif isinstance(note, str):
+                note_text = note
+            else:
+                raise TypedOperationValidationError("note: ожидается строка")
+            try:
+                when = float(self._clock() if ts is None else ts)
+            except (TypeError, ValueError) as exc:
+                raise TypedOperationValidationError("ts: ожидается число") from exc
+            if not math.isfinite(when):
+                raise TypedOperationValidationError("ts: недопустимое значение")
+            _validate_typed_operation(
+                kind, in_lines, out_lines,
+                platinum_value, credits_value, ducats_value, endo_value,
+            )
+            payload = {
+                "inputs": in_lines,
+                "outputs": out_lines,
+                "platinum": platinum_value,
+                "credits": credits_value,
+                "ducats": ducats_value,
+                "endo": endo_value,
+                "note": note_text,
+            }
+            payload_text = json.dumps(
+                payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+            )
+            meta = self._meta()
+            scalar_deltas = {
+                "credits": credits_value, "ducats": ducats_value, "endo": endo_value,
+            }
+            scalar_values: dict[str, int] = {}
+            for field in _TYPED_SCALARS:
+                if scalar_deltas[field] == 0:
+                    continue
+                current = self._int_or_none(meta.get(field))
+                if current is None:
+                    raise TypedOperationValidationError(
+                        f"{field}: текущее значение неизвестно — дельта невозможна"
+                    )
+                scalar_values[field] = current + scalar_deltas[field]
+            self._validate_typed_state(in_lines, out_lines)
+
+            # The operation row comes first; every following row links to its id.
+            self.db.execute(
+                "INSERT INTO ledger_operations (ts, kind, dedupe, payload, note, revision) "
+                "VALUES (?, ?, ?, ?, ?, 0)",
+                (when, kind, dedupe_key, payload_text, note_text),
+            )
+            inserted = self.db.query_one("SELECT last_insert_rowid() AS id") or {}
+            op_id = int(inserted.get("id") or 0)
+            if op_id <= 0:
+                raise LedgerError("typed ledger operation was not recorded")
+            detail_base = f"typed operation #{op_id} ({kind})"
+            if dedupe_key is not None:
+                detail_base += f" · dedupe={dedupe_key}"
+            event_index = 0
+            for is_input, lines in ((True, in_lines), (False, out_lines)):
+                for line in lines:
+                    section = line["section"]
+                    ref = line["ref"]
+                    qty = int(line["qty"])
+                    rank = line["rank"]
+                    derived: Optional[str] = None
+                    if dedupe_key is not None:
+                        derived = (
+                            f"typed:{dedupe_key}:ev:{event_index}:{section}:{ref}:"
+                            f"{'-' if rank is None else rank}"
+                        )
+                    direction = "in" if is_input else "out"
+                    applied = self._add_event(
+                        section, ref, -qty if is_input else qty, kind,
+                        source="typed",
+                        detail=f"{detail_base} · line {event_index} {direction}",
+                        dedupe=derived, ts=when, resolved=1, rank=rank, op_id=op_id,
+                    )
+                    if not applied:
+                        raise LedgerError("typed ledger operation line was not applied")
+                    event_index += 1
+            plat_id: Optional[int] = None
+            if platinum_value != 0:
+                item_count = sum(int(line["qty"]) for line in in_lines) + sum(
+                    int(line["qty"]) for line in out_lines
+                )
+                unit_price = 0
+                if (
+                    item_count > 0
+                    and abs(platinum_value) % item_count == 0
+                    and bool(in_lines) != bool(out_lines)
+                ):
+                    unit_price = abs(platinum_value) // item_count
+
+                def _summary_line(prefix: str, line: Mapping[str, Any]) -> str:
+                    rank_part = ""
+                    if line["section"] == "upgrade" and line["rank"] is not None:
+                        rank_part = f" r{int(line['rank'])}"
+                    return f"{prefix} {line['ref']} x{int(line['qty'])}{rank_part}"
+
+                item_summary = "; ".join(
+                    [_summary_line("in", line) for line in in_lines]
+                    + [_summary_line("out", line) for line in out_lines]
+                )
+                plat_dedupe = (
+                    f"typed:{dedupe_key}:plat" if dedupe_key is not None else None
+                )
+                plat_id = self._add_plat(
+                    platinum_value, category=kind, item=item_summary, qty=item_count,
+                    unit_price=unit_price, source="typed", note=note_text, ts=when,
+                    dedupe=plat_dedupe, op_id=op_id,
+                )
+                if plat_id <= 0:
+                    raise LedgerError("typed operation platinum row was not recorded")
+            if scalar_values:
+                scalars_prov = self._scalars_provenance(meta)
+                meta_updates: dict[str, Any] = {}
+                for field, new_value in scalar_values.items():
+                    meta_updates[field] = new_value
+                    scalars_prov[field] = {
+                        "as_of": float(when), "source": "typed", "confidence": "exact",
+                    }
+                meta_updates[SCALARS_META_KEY] = scalars_prov
+                self._set_meta(**meta_updates)
+            revision = self._bump_revision()
+            updated = self.db.execute(
+                "UPDATE ledger_operations SET revision = ? WHERE id = ?",
+                (revision, op_id),
+            )
+            if int(updated or 0) != 1:
+                raise LedgerError("typed ledger operation revision was not stored")
+            return {
+                "id": op_id,
+                "kind": kind,
+                "created": True,
+                "changed": True,
+                "revision": revision,
+                "ts": when,
+                "dedupe": dedupe_key,
+                "note": note_text,
+                "inputs": in_lines,
+                "outputs": out_lines,
+                "platinum": platinum_value,
+                "credits": credits_value,
+                "ducats": ducats_value,
+                "endo": endo_value,
+                "plat_id": plat_id,
+            }
+
+    @staticmethod
+    def _operation_row(row: Mapping[str, Any]) -> dict[str, Any]:
+        payload = _decode_typed_payload(row.get("payload"))
+        result: dict[str, Any] = dict(payload)
+        result.update({
+            "id": int(row["id"]),
+            "ts": row.get("ts"),
+            "kind": str(row["kind"]),
+            "dedupe": row.get("dedupe"),
+            "revision": int(row["revision"] or 0),
+        })
+        if row.get("note") is not None:
+            result["note"] = str(row.get("note") or "")
+        for key, default in (
+            ("inputs", []), ("outputs", []), ("platinum", 0),
+            ("credits", 0), ("ducats", 0), ("endo", 0),
+        ):
+            result.setdefault(key, default)
+        result.setdefault("note", "")
+        return result
+
+    def _operation_result(
+        self, row: Mapping[str, Any], *, created: bool
+    ) -> dict[str, Any]:
+        result = self._operation_row(row)
+        result["created"] = bool(created)
+        result["changed"] = bool(created)
+        return result
+
+    def operations(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Typed operations newest first (limit clamped to 1..200 like events)."""
+        try:
+            limited = max(1, min(200, int(limit)))
+        except (TypeError, ValueError):
+            limited = 50
+        rows = self.db.query(
+            "SELECT id, ts, kind, dedupe, payload, note, revision "
+            "FROM ledger_operations ORDER BY ts DESC, id DESC LIMIT ?",
+            (limited,),
+        )
+        return [self._operation_row(row) for row in rows]
+
+    def operation(self, op_id: Any) -> Optional[dict[str, Any]]:
+        """One typed operation by id (payload flattened) or None."""
+        if isinstance(op_id, bool):
+            return None
+        try:
+            oid = int(op_id)
+        except (TypeError, ValueError):
+            return None
+        if oid <= 0:
+            return None
+        row = self.db.query_one(
+            "SELECT id, ts, kind, dedupe, payload, note, revision "
+            "FROM ledger_operations WHERE id = ?",
+            (oid,),
+        )
+        return self._operation_row(row) if row is not None else None
+
+    def operation_events(self, op_id: Any) -> list[dict[str, Any]]:
+        """Journal rows linked to one typed operation, in application order."""
+        if isinstance(op_id, bool):
+            return []
+        try:
+            oid = int(op_id)
+        except (TypeError, ValueError):
+            return []
+        if oid <= 0:
+            return []
+        rows = self.db.query(
+            "SELECT id, ts, section, ref, delta, reason, source, detail, rank, op_id "
+            "FROM ledger_events WHERE op_id = ? ORDER BY id ASC",
+            (oid,),
+        )
+        return [dict(row) for row in rows]
 
     def plat_tx(self, limit: int = 100) -> list[dict[str, Any]]:
         try:
@@ -3573,9 +5165,19 @@ class InventoryLedger:
         "foundry_pending", source: "manual_reconcile", checked_count,
         changed_count, revision: <new epoch>, session_id?}`` is written even for a
         no-op; the epoch is bumped exactly once.  Only ``ledger_state`` rows of
-        the two pending sections, that confirmation key and the epoch change:
-        stacks, upgrades/ranks, equipment, mastery, scalars, wallet, platinum
-        history, ``inventory_*`` and ``wf_*`` are never touched.
+        the two pending sections, ``ledger_foundry_jobs`` for the targeted
+        blueprints, that confirmation key and the epoch change: stacks,
+        upgrades/ranks, equipment, mastery, scalars, wallet, platinum history,
+        ``inventory_*`` and ``wf_*`` are never touched.
+
+        Pending jobs follow the reconciled aggregate atomically: a target count of
+        0 closes every pending job of that blueprint; a lower count keeps at most
+        the ``count`` oldest jobs by ``(started_at, job_id)`` and closes the excess
+        with status ``closed`` (never ``claimed``, no ``claimed_event_id``, no
+        events); a larger count never invents jobs.  When a target has count 1 and
+        explicitly provides ``completion_ms``, the one remaining pending job (if
+        any) learns that completion.  ``claim_foundry_job`` on a closed job raises
+        :class:`FoundryJobError` without writes.
 
         ``completion`` for ``count > 1`` is stored as unknown (0).  If the book
         already holds a non-zero stored completion for a multi-order row, the
@@ -3652,6 +5254,7 @@ class InventoryLedger:
                     "учёт изменился после открытия сверки — обновите данные и проверьте снова"
                 )
             changed = 0
+            completion_overrides: dict[str, int] = {}
             for ref in sorted(wanted):
                 target = wanted[ref]
                 count = int(target["count"])
@@ -3685,6 +5288,10 @@ class InventoryLedger:
                     completion = int(raw_completion if raw_completion is not None else 0)
                 else:
                     completion = 0
+                if count == 1 and "completion_ms" in target:
+                    # An explicit single-order completion is also taught to the one
+                    # pending job (when it exists) by the aggregate sync below.
+                    completion_overrides[ref] = completion
                 if (
                     raw_count == count
                     and raw_completion == completion
@@ -3703,6 +5310,16 @@ class InventoryLedger:
                     (ref, count, when),
                 )
                 changed += 1
+            # Aggregate-only reconciliation must keep the per-order job table in
+            # step: close jobs above the target count (never mark them claimed),
+            # close all for count 0, and sync the single-order completion when the
+            # target provided one.  No ledger_events are written for this sync.
+            if wanted:
+                self._sync_jobs_to_aggregate(
+                    when=when,
+                    refs=set(wanted),
+                    completion_overrides=completion_overrides,
+                )
             new_revision = self._bump_revision()
             confirmation: dict[str, Any] = {
                 "confirmed_at": when,
@@ -3838,7 +5455,9 @@ class InventoryLedger:
 
         * ``ledger_events``: only ``resolved=1``, strictly older than the cutoff and
           without an idempotency ``dedupe`` key.  Unresolved rows of any age and
-          resolved rows carrying a ``dedupe`` key are kept.
+          resolved rows carrying a ``dedupe`` key are kept.  Events referenced by
+          ``ledger_foundry_jobs.claimed_event_id`` are also kept, so a claimed job's
+          link stays valid (the job/instance tables themselves are never touched).
         * ``ledger_plat``: only rows strictly older than the cutoff that are not
           referenced by wallet pending / any conflict-chain pending / the manual
           profile confirmation's unconfirmed ids and carry no ``dedupe`` key.  An
@@ -3866,13 +5485,29 @@ class InventoryLedger:
             "SELECT COUNT(*) AS n FROM ledger_events WHERE ts IS NULL OR ts >= ?",
             (cutoff,),
         ))
-        delete_event_ids = [
+        candidate_event_ids = [
             int(row["id"]) for row in db.query(
                 "SELECT id FROM ledger_events WHERE ts < ? AND resolved = 1 "
                 "AND dedupe IS NULL ORDER BY id",
                 (cutoff,),
             )
         ]
+        # Foundry job rows are never pruned; keep the claim events they point at
+        # instead of leaving a dangling claimed_event_id.
+        job_event_ids: set[int] = set()
+        for row in db.query(
+            "SELECT claimed_event_id FROM ledger_foundry_jobs "
+            "WHERE claimed_event_id IS NOT NULL"
+        ):
+            raw_id = row.get("claimed_event_id")
+            if isinstance(raw_id, bool):
+                continue
+            try:
+                job_event_ids.add(int(raw_id))
+            except (TypeError, ValueError):
+                continue
+        delete_event_ids = [i for i in candidate_event_ids if i not in job_event_ids]
+        kept_job_events = len(candidate_event_ids) - len(delete_event_ids)
         delete_plat_ids: list[int] = []
         kept_pending_plat = 0
         kept_dedupe_plat = 0
@@ -3915,6 +5550,7 @@ class InventoryLedger:
             "balance_deleted": len(delete_balance_ids),
             "kept_unresolved": kept_unresolved,
             "kept_dedupe_events": kept_dedupe_events,
+            "kept_job_events": kept_job_events,
             "kept_pending_plat": kept_pending_plat,
             "kept_dedupe_plat": kept_dedupe_plat,
             "kept_invalid_wallet_plat": kept_invalid_wallet_plat,
@@ -4071,11 +5707,13 @@ class InventoryLedger:
         ``ledger_meta.last_retention_v1`` happen in one transaction: an error
         rolls everything back (old epoch included).  Only rows described by
         ``_retention_plan`` are touched: unresolved events of any age, events and
-        platinum rows with a ``dedupe`` key, every platinum id referenced by the
+        platinum rows with a ``dedupe`` key, events referenced by a foundry job's
+        ``claimed_event_id``, every platinum id referenced by the
         wallet pending / conflict chain / profile confirmation, the newest old
         balance anchor and all newer rows stay; ``ledger_state``,
-        ``ledger_upgrade_ranks``, every other ``ledger_meta`` key (wallet_v1,
-        confirmations, scalars), ``inventory_*``, ``wf_*``, config/catalog and
+        ``ledger_upgrade_ranks``, ``ledger_foundry_jobs``,
+        ``ledger_equipment_instances``, every other ``ledger_meta`` key (wallet_v1,
+        confirmations, scalars), ``ledger_operations``, ``inventory_*``, ``wf_*``, config/catalog and
         ``PRAGMA user_version`` are never touched.  Nothing is written to
         ``ledger_events``.
 
@@ -4177,7 +5815,10 @@ class InventoryLedger:
 
         Removes state, events, meta (including ``wallet_v1``/anchors/pending),
         upgrade ranks, the platinum journal (``ledger_plat``) and the balance
-        snapshot history (``ledger_balance``).  Foreign tables — ``inventory_*``
+        snapshot history (``ledger_balance``) plus the typed operation audit
+        (``ledger_operations``), the per-order foundry jobs
+        (``ledger_foundry_jobs``) and the per-instance equipment
+        (``ledger_equipment_instances``).  Foreign tables — ``inventory_*``
         (the raw AlecaFrame archive), ``wf_*`` observations/pending sales — and
         the config/catalog are not touched, and ``PRAGMA user_version`` stays as
         is.  A failed DELETE rolls the whole clear back.
@@ -4196,6 +5837,9 @@ class InventoryLedger:
                 "ledger_upgrade_ranks",
                 "ledger_plat",
                 "ledger_balance",
+                "ledger_operations",
+                "ledger_foundry_jobs",
+                "ledger_equipment_instances",
             ):
                 self.db.execute(f"DELETE FROM {table}")
             self.db.execute(

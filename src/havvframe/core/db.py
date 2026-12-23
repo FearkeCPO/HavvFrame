@@ -48,6 +48,7 @@ SCHEMA_VERSION = 1
 INVENTORY_TABLES: tuple[str, ...] = (
     "inventory_upgrades",
     "inventory_upgrade_levels",
+    "inventory_pending_orders",
     "inventory_pending_counts",
     "inventory_pending",
     "inventory_mastery",
@@ -131,6 +132,16 @@ RUNTIME_SCHEMA_STATEMENTS: tuple[str, ...] = (
     CREATE TABLE IF NOT EXISTS inventory_pending_counts (
       recipe_game_ref TEXT PRIMARY KEY,
       item_count      INTEGER NOT NULL DEFAULT 0,
+      updated_at      INTEGER
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS inventory_pending_orders (
+      job_id          TEXT PRIMARY KEY,
+      recipe_game_ref TEXT NOT NULL,
+      item_id         TEXT NOT NULL DEFAULT '',
+      item_id_known   INTEGER NOT NULL DEFAULT 1,
+      completion_ms   INTEGER NOT NULL DEFAULT 0,
       updated_at      INTEGER
     )
     """,
