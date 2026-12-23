@@ -183,6 +183,20 @@ RETENTION_DEFAULT_DAYS = 90
 #: Dialog/API upper bound (ten years); ``days`` must be a plain integer >= 1.
 RETENTION_MAX_DAYS = 3650
 
+#: Stage 15: WFM evidence retention.  Mirrors ``wf_order_store`` (kept local so
+#: the inventory package does not import the network-facing market package):
+#: tombstone sources settle an order forever and are never deleted; ordinary
+#: non-tombstone sources may be dropped only for an EMPTY old gone row.
+_WF_TOMBSTONE_SOURCES = frozenset({"own_delete", "own_sold", "confirmed_sale"})
+_WF_NON_TOMBSTONE_SOURCES = frozenset(
+    {"poll", "seed", "pending_reseed", "own_update", "rejected"}
+)
+_WF_OBSERVATION_COLUMNS = (
+    "id", "account", "order_id", "state", "confirmed_at", "last_checked", "order_json",
+)
+_WF_SEEN_COLUMNS = ("account", "order_id", "baseline_qty", "state", "last_seen", "source")
+_WF_PENDING_COLUMNS = ("account", "order_id", "state")
+
 
 def _wallet_entry(raw: Any) -> Optional[dict[str, Any]]:
     """Strictly normalize one pending ledger_plat delta; None means an invalid entry."""
@@ -5446,6 +5460,193 @@ class InventoryLedger:
     def _retention_count(row: Optional[Mapping[str, Any]]) -> int:
         return int((row or {}).get("n") or 0)
 
+    @staticmethod
+    def _retention_valid_ts(value: Any) -> bool:
+        """A positive finite epoch-seconds number; booleans and strings are invalid."""
+        return (
+            not isinstance(value, bool)
+            and isinstance(value, (int, float))
+            and math.isfinite(value)
+            and value > 0
+        )
+
+    @staticmethod
+    def _retention_valid_order_json(raw: Any) -> bool:
+        """True only for a JSON object: malformed ``order_json`` protects the row."""
+        if not isinstance(raw, (str, bytes, bytearray)):
+            return False
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError, UnicodeDecodeError):
+            return False
+        return isinstance(parsed, dict)
+
+    @staticmethod
+    def _retention_has_columns(db: Any, table: str, columns: tuple[str, ...]) -> bool:
+        present = {str(row.get("name") or "") for row in db.query(f"PRAGMA table_info({table})")}
+        return set(columns) <= present
+
+    def _retention_wf_plan(
+        self, cutoff: float, db: Any
+    ) -> tuple[dict[str, int], list[int], list[tuple[str, str]]]:
+        """Counts + delete keys for the WFM evidence tables (read-only).
+
+        Only two kinds of rows may ever be deleted:
+
+        * ``wf_sale_observations`` terminal rows (``applied``/``rejected`` by
+          ``confirmed_at``, ``obsolete`` by ``last_checked``) whose timestamp is
+          a valid positive finite number strictly older than the cutoff, and
+          whose ``order_json`` is still a valid JSON object.  ``pending`` rows of
+          any age, unknown states and invalid timestamps/JSON are kept.
+        * ``wf_orders_seen`` rows that are ``state='gone'``, have an integer
+          ``baseline_qty=0``, a known non-tombstone ``source``, a valid positive
+          finite ``last_seen`` strictly older than the cutoff, and NO pending
+          observation for the exact ``(account, order_id)`` pair (any age).
+          Active rows, positive baselines, tombstones, unknown sources and
+          malformed rows are kept.
+
+        ``wf_sale_applied`` (permanent sale idempotency journal) and
+        ``wf_order_accounts`` (account markers that prevent masking/reseeding)
+        are never deleted — only counted as kept.  Missing tables (legacy or
+        partial DBs) contribute zero counts and are never created here; a table
+        with unexpected columns protects all of its rows.
+        """
+        counts: dict[str, int] = {
+            "wf_observations_deleted": 0,
+            "wf_observations_deleted_applied": 0,
+            "wf_observations_deleted_rejected": 0,
+            "wf_observations_deleted_obsolete": 0,
+            "wf_observations_kept_pending": 0,
+            "wf_observations_kept_newer": 0,
+            "wf_observations_kept_invalid": 0,
+            "wf_orders_seen_deleted": 0,
+            "wf_orders_seen_kept_protected": 0,
+            "wf_orders_seen_kept_pending": 0,
+            "wf_orders_seen_kept_newer": 0,
+            "wf_orders_seen_kept_invalid": 0,
+            "wf_sale_applied_kept": 0,
+            "wf_order_accounts_kept": 0,
+        }
+        delete_obs_ids: list[int] = []
+        delete_seen_keys: list[tuple[str, str]] = []
+        tables = {
+            str(row.get("name") or "")
+            for row in db.query(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+                "('wf_sale_observations', 'wf_orders_seen', 'wf_sale_applied', "
+                "'wf_order_accounts')"
+            )
+        }
+        for table, key in (
+            ("wf_sale_applied", "wf_sale_applied_kept"),
+            ("wf_order_accounts", "wf_order_accounts_kept"),
+        ):
+            if table in tables:
+                counts[key] = self._retention_count(db.query_one(f"SELECT COUNT(*) AS n FROM {table}"))
+
+        pending_pairs: set[tuple[Any, Any]] = set()
+        pending_protects_all = False
+        if "wf_sale_observations" in tables:
+            if not self._retention_has_columns(db, "wf_sale_observations", _WF_PENDING_COLUMNS):
+                # Cannot tell which orders have pending observations: keep every seen row.
+                pending_protects_all = True
+            else:
+                pending_pairs = {
+                    (row.get("account"), row.get("order_id"))
+                    for row in db.query(
+                        "SELECT account, order_id FROM wf_sale_observations WHERE state='pending'"
+                    )
+                }
+            if not self._retention_has_columns(db, "wf_sale_observations", _WF_OBSERVATION_COLUMNS):
+                counts["wf_observations_kept_invalid"] = self._retention_count(
+                    db.query_one("SELECT COUNT(*) AS n FROM wf_sale_observations")
+                )
+            else:
+                for row in db.query(
+                    "SELECT id, state, confirmed_at, last_checked, order_json "
+                    "FROM wf_sale_observations ORDER BY id"
+                ):
+                    state = row.get("state")
+                    if state == "pending":
+                        counts["wf_observations_kept_pending"] += 1
+                        continue
+                    if state not in ("applied", "rejected", "obsolete"):
+                        counts["wf_observations_kept_invalid"] += 1
+                        continue
+                    if not self._retention_valid_order_json(row.get("order_json")):
+                        counts["wf_observations_kept_invalid"] += 1
+                        continue
+                    column = "last_checked" if state == "obsolete" else "confirmed_at"
+                    ts = row.get(column)
+                    if not self._retention_valid_ts(ts):
+                        counts["wf_observations_kept_invalid"] += 1
+                        continue
+                    if float(ts) >= cutoff:
+                        counts["wf_observations_kept_newer"] += 1
+                        continue
+                    obs_id = row.get("id")
+                    if isinstance(obs_id, bool) or not isinstance(obs_id, int):
+                        counts["wf_observations_kept_invalid"] += 1
+                        continue
+                    delete_obs_ids.append(int(obs_id))
+                    counts["wf_observations_deleted"] += 1
+                    counts[f"wf_observations_deleted_{state}"] += 1
+
+        if "wf_orders_seen" in tables:
+            if pending_protects_all or not self._retention_has_columns(
+                db, "wf_orders_seen", _WF_SEEN_COLUMNS
+            ):
+                counts["wf_orders_seen_kept_invalid"] = self._retention_count(
+                    db.query_one("SELECT COUNT(*) AS n FROM wf_orders_seen")
+                )
+            else:
+                for row in db.query(
+                    "SELECT account, order_id, baseline_qty, state, last_seen, source "
+                    "FROM wf_orders_seen"
+                ):
+                    state = row.get("state")
+                    base = row.get("baseline_qty")
+                    source = row.get("source")
+                    account = row.get("account")
+                    order_id = row.get("order_id")
+                    if state not in ("active", "gone"):
+                        counts["wf_orders_seen_kept_invalid"] += 1
+                        continue
+                    if isinstance(base, bool) or not isinstance(base, int) or base < 0:
+                        counts["wf_orders_seen_kept_invalid"] += 1
+                        continue
+                    if state == "active":
+                        counts["wf_orders_seen_kept_protected"] += 1
+                        continue
+                    if base > 0:
+                        counts["wf_orders_seen_kept_protected"] += 1
+                        continue
+                    if source in _WF_TOMBSTONE_SOURCES:
+                        counts["wf_orders_seen_kept_protected"] += 1
+                        continue
+                    if (
+                        not isinstance(account, str)
+                        or not account
+                        or not isinstance(order_id, str)
+                        or not order_id
+                        or source not in _WF_NON_TOMBSTONE_SOURCES
+                    ):
+                        counts["wf_orders_seen_kept_invalid"] += 1
+                        continue
+                    if (account, order_id) in pending_pairs:
+                        counts["wf_orders_seen_kept_pending"] += 1
+                        continue
+                    last_seen = row.get("last_seen")
+                    if not self._retention_valid_ts(last_seen):
+                        counts["wf_orders_seen_kept_invalid"] += 1
+                        continue
+                    if float(last_seen) >= cutoff:
+                        counts["wf_orders_seen_kept_newer"] += 1
+                        continue
+                    delete_seen_keys.append((account, order_id))
+                    counts["wf_orders_seen_deleted"] += 1
+        return counts, delete_obs_ids, delete_seen_keys
+
     def _retention_plan(
         self, cutoff: float, meta: Mapping[str, Any], reader: Optional[Any] = None
     ) -> dict[str, Any]:
@@ -5465,6 +5666,11 @@ class InventoryLedger:
         * ``ledger_balance``: old rows are removed except the newest old row (the
           balance anchor at the cutoff kept for report start math); all rows at
           or after the cutoff are kept.
+        * ``wf_sale_observations`` / ``wf_orders_seen``: see
+          :meth:`_retention_wf_plan` — only old terminal observations and old
+          empty non-tombstone gone orders without a pending observation for the
+          same pair; ``wf_sale_applied`` and ``wf_order_accounts`` are never
+          deleted (only counted as kept).
 
         ``reader`` may be a private connection adapter (``query``/``query_one``);
         the default is the shared Database connection.
@@ -5543,6 +5749,9 @@ class InventoryLedger:
             "SELECT COUNT(*) AS n FROM ledger_balance WHERE ts IS NULL OR ts >= ?",
             (cutoff,),
         ))
+        wf_counts, wf_delete_obs_ids, wf_delete_seen_keys = self._retention_wf_plan(
+            cutoff, db
+        )
         counts = {
             "before_ts": cutoff,
             "events_deleted": len(delete_event_ids),
@@ -5559,14 +5768,21 @@ class InventoryLedger:
             "kept_newer_plat": kept_newer_plat,
             "kept_newer_balance": kept_newer_balance,
         }
+        counts.update(wf_counts)
         counts["changed"] = bool(
-            delete_event_ids or delete_plat_ids or delete_balance_ids
+            delete_event_ids
+            or delete_plat_ids
+            or delete_balance_ids
+            or wf_delete_obs_ids
+            or wf_delete_seen_keys
         )
         return {
             "counts": counts,
             "delete_event_ids": delete_event_ids,
             "delete_plat_ids": delete_plat_ids,
             "delete_balance_ids": delete_balance_ids,
+            "delete_wf_obs_ids": wf_delete_obs_ids,
+            "delete_wf_seen_keys": wf_delete_seen_keys,
         }
 
     def _retention_reader(self) -> Optional[_LedgerConnection]:
@@ -5615,7 +5831,9 @@ class InventoryLedger:
         cutoff validation as :meth:`prune_history` applies (positive epoch
         seconds, not in the future, at least :data:`RETENTION_MIN_AGE_SECONDS`
         old).  The in-memory fallback uses plain shared reads without an
-        explicit transaction (never a write lock).
+        explicit transaction (never a write lock).  Counts include the
+        conservative WFM evidence policy of :meth:`_retention_wf_plan`; missing
+        ``wf_*`` tables (legacy/partial DB) report zero and are never created.
         """
         cutoff = self._retention_cutoff(before_ts)
         reader = self._retention_reader()
@@ -5645,6 +5863,25 @@ class InventoryLedger:
             total += int(
                 executor.execute(
                     f"DELETE FROM {table} WHERE id IN ({placeholders})", tuple(chunk)
+                )
+                or 0
+            )
+        return total
+
+    def _delete_wf_seen_keys(
+        self, executor: Any, keys: list[tuple[str, str]], chunk_size: int = 200
+    ) -> int:
+        """Delete ``wf_orders_seen`` rows by their composite primary key."""
+        total = 0
+        for start in range(0, len(keys), chunk_size):
+            chunk = keys[start:start + chunk_size]
+            where = " OR ".join("(account=? AND order_id=?)" for _ in chunk)
+            params: list[Any] = []
+            for account, order_id in chunk:
+                params.extend((account, order_id))
+            total += int(
+                executor.execute(
+                    f"DELETE FROM wf_orders_seen WHERE {where}", tuple(params)
                 )
                 or 0
             )
@@ -5687,10 +5924,18 @@ class InventoryLedger:
             ids = plan[key]
             if ids:
                 deleted += self._delete_ids(executor, table, ids)
+        wf_obs_ids = plan["delete_wf_obs_ids"]
+        if wf_obs_ids:
+            deleted += self._delete_ids(executor, "wf_sale_observations", wf_obs_ids)
+        wf_seen_keys = plan["delete_wf_seen_keys"]
+        if wf_seen_keys:
+            deleted += self._delete_wf_seen_keys(executor, wf_seen_keys)
         expected = (
             int(counts["events_deleted"])
             + int(counts["plat_deleted"])
             + int(counts["balance_deleted"])
+            + int(counts["wf_observations_deleted"])
+            + int(counts["wf_orders_seen_deleted"])
         )
         if deleted != expected:
             raise LedgerError("history retention deleted an unexpected number of rows")
@@ -5710,12 +5955,22 @@ class InventoryLedger:
         platinum rows with a ``dedupe`` key, events referenced by a foundry job's
         ``claimed_event_id``, every platinum id referenced by the
         wallet pending / conflict chain / profile confirmation, the newest old
-        balance anchor and all newer rows stay; ``ledger_state``,
+        balance anchor and all newer rows stay.  In the WFM evidence tables only
+        old terminal ``wf_sale_observations`` (``applied``/``rejected`` by
+        ``confirmed_at``, ``obsolete`` by ``last_checked``; valid positive finite
+        time strictly before the cutoff, valid ``order_json``) and old empty
+        non-tombstone gone ``wf_orders_seen`` rows (integer ``baseline_qty=0``,
+        known safe source, ``last_seen`` strictly before the cutoff, no pending
+        observation for the exact account+order) are deleted.  Pending
+        observations of any age, positive baselines, active rows, tombstone
+        sources (own_delete/own_sold/confirmed_sale), unknown/malformed rows and
+        pending-protected pairs stay; ``wf_sale_applied`` (idempotency journal)
+        and ``wf_order_accounts`` (markers) are never deleted.  ``ledger_state``,
         ``ledger_upgrade_ranks``, ``ledger_foundry_jobs``,
         ``ledger_equipment_instances``, every other ``ledger_meta`` key (wallet_v1,
-        confirmations, scalars), ``ledger_operations``, ``inventory_*``, ``wf_*``, config/catalog and
-        ``PRAGMA user_version`` are never touched.  Nothing is written to
-        ``ledger_events``.
+        confirmations, scalars), ``ledger_operations``, ``inventory_*``,
+        config/catalog and ``PRAGMA user_version`` are never touched.  Nothing is
+        written to ``ledger_events``.
 
         If nothing qualifies, the call is a successful no-op (counts 0,
         ``changed=False``) and the book epoch is NOT bumped; the informational

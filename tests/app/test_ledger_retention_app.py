@@ -11,6 +11,7 @@ import pytest
 from havvframe.app import HavvFrameApp
 from havvframe.core.config import AppConfig
 from havvframe.core.db import DatabaseError
+from havvframe.core.models import InventorySnapshot
 from havvframe.core.paths import app_data_dir
 from havvframe.inventory import ledger as ledger_module
 from havvframe.inventory.ledger import LedgerRetentionError
@@ -248,6 +249,146 @@ def test_retention_worker_does_not_block_ui_reads(temp_data_dir, qapp, monkeypat
         assert app.db.query_one("SELECT COUNT(*) AS n FROM ledger_events")["n"] == 1
     finally:
         gate.set()
+        app.shutdown()
+
+
+# --------------------------------------------------------------------------- stage 15: WFM evidence
+def test_retention_prunes_old_wf_evidence_and_keeps_wf_sales_idempotent(temp_data_dir):
+    """Real app flow: an old applied WFM observation is pruned, its sale stays idempotent."""
+    app = _app()
+    try:
+        item = app.db.query_one(
+            "SELECT id, ru_name, game_ref FROM items "
+            "WHERE is_prime = 1 AND game_ref IS NOT NULL AND game_ref != '' "
+            "AND category IN ('prime_blueprint', 'prime_part') LIMIT 1"
+        )
+        assert item is not None
+        ref = item["game_ref"]
+        app.ledger.clear()
+        snap = InventorySnapshot()
+        snap.stacks = {ref: 5}
+        snap.platinum = 100
+        app.ledger.apply_snapshot(snap, "seed")
+        acct = "acct-1"
+        app._account_user = {"id": acct, "ingame_name": "Tenno"}
+        order = {
+            "id": "o1",
+            "itemId": item["id"],
+            "type": "sell",
+            "platinum": 7,
+            "quantity": 2,
+            "visible": True,
+        }
+        app._handle_account_result("orders", [order])
+        app._handle_account_result("orders", [])
+        pend = app.market_pending_sales()
+        assert len(pend) == 1 and pend[0]["order_id"] == "o1"
+        obs_id = int(pend[0]["id"])
+        assert app.market_confirm_wf_sale(obs_id) is True
+        assert app.ledger.state()["stack"].get(ref) == 3
+        assert app.ledger.platinum_report()["balance_now"] == 114
+        key = f"wf-sale:{acct}:o1:{obs_id}"
+        journal = app.db.query("SELECT * FROM wf_sale_applied")
+        assert len(journal) == 1 and journal[0]["sale_key"] == key
+        assert len(app.ledger.plat_tx()) == 1
+        assert [e for e in app.ledger.events(limit=50) if e["reason"] == "sale"]
+        tomb = app.db.query_one(
+            "SELECT * FROM wf_orders_seen WHERE account=? AND order_id=?", (acct, "o1")
+        )
+        assert tomb["state"] == "gone" and tomb["baseline_qty"] == 0
+        assert tomb["source"] == "confirmed_sale"
+
+        # only the terminal observation is old enough to be pruned
+        old = time.time() - 100 * 86400.0
+        app.db.execute(
+            "UPDATE wf_sale_observations SET confirmed_at=?, last_checked=?, first_detected=? "
+            "WHERE id=?",
+            (old, old, old, obs_id),
+        )
+        app.db.execute(
+            "UPDATE wf_orders_seen SET last_seen=?, first_seen=? WHERE account=? AND order_id=?",
+            (old, old, acct, "o1"),
+        )
+        rev_before = app.ledger._revision()
+        preview = app.ledger_history_retention_preview(30)
+        assert preview["ok"] is True and preview["changed"] is True
+        assert preview["wf_observations_deleted"] == 1
+        assert preview["wf_observations_deleted_applied"] == 1
+        assert preview["wf_orders_seen_deleted"] == 0  # tombstone stays
+        assert preview["wf_sale_applied_kept"] == 1
+        assert preview["wf_order_accounts_kept"] == 1
+        assert preview["events_deleted"] == 0 and preview["plat_deleted"] == 0
+        assert preview["balance_deleted"] == 0
+
+        result = app.prune_ledger_history(30)
+        assert result["changed"] is True
+        assert result["wf_observations_deleted"] == 1
+        assert result["wf_orders_seen_deleted"] == 0
+        assert result["wf_sale_applied_kept"] == 1
+        assert result["wf_order_accounts_kept"] == 1
+        assert result["events_deleted"] == 0
+        assert result["plat_deleted"] == 0 and result["balance_deleted"] == 0
+        assert Path(result["backup"]).is_file()
+        assert app.ledger._revision() == rev_before + 1
+        assert app.db.query_one(
+            "SELECT id FROM wf_sale_observations WHERE id=?", (obs_id,)
+        ) is None
+        assert app.db.query_one("SELECT COUNT(*) AS n FROM wf_sale_applied")["n"] == 1
+        assert app.db.query_one(
+            "SELECT COUNT(*) AS n FROM wf_orders_seen WHERE account=? AND order_id=?",
+            (acct, "o1"),
+        )["n"] == 1
+        meta = app.ledger.last_retention_status()
+        assert meta["changed"] is True and meta["wf_observations_deleted"] == 1
+        assert meta["revision"] == rev_before + 1 and meta["backup"] == result["backup"]
+
+        # duplicate confirm of the now-deleted observation: no second credit
+        assert app.market_confirm_wf_sale(obs_id) is False
+        assert app.ledger.state()["stack"].get(ref) == 3
+        assert app.ledger.platinum_report()["balance_now"] == 114
+        assert len(app.ledger.plat_tx()) == 1
+        # the journal still answers "already applied" for the same sale_key
+        assert app._wf_store.has_applied(key) is True
+        info = app._write_wf_sale(order, 2, rank=None, sale_key=key)
+        assert info["duplicate"] is True and info["applied"] is False
+        assert info["recorded"] is False
+        assert app.ledger.state()["stack"].get(ref) == 3
+        assert app.ledger.platinum_report()["balance_now"] == 114
+        assert len(app.ledger.plat_tx()) == 1
+        # ledger dedupe keys derived from sale_key survive independently
+        assert app.ledger.add_plat(
+            14, "prime_junk", "X", 2, 7, source="wfmarket", ts=time.time(),
+            dedupe=f"{key}:plat",
+        ) == 0
+        assert len(app.ledger.plat_tx()) == 1
+        assert app.ledger.add_event(
+            "stack", ref, -2, "sale", "wfmarket", detail="dup",
+            dedupe=f"{key}:ev:0:stack:{ref}:-",
+        ) is False
+        assert app.ledger.state()["stack"].get(ref) == 3
+
+        # new orders are still detected, confirmed, and rejectable after retention
+        order2 = dict(order, id="o2")
+        app._handle_account_result("orders", [order2])
+        app._handle_account_result("orders", [])
+        pend2 = app.market_pending_sales()
+        assert [p["order_id"] for p in pend2] == ["o2"]
+        assert app.market_confirm_wf_sale(pend2[0]["id"]) is True
+        assert app.ledger.state()["stack"].get(ref) == 1
+        assert app.db.query_one("SELECT COUNT(*) AS n FROM wf_sale_applied")["n"] == 2
+        assert app.market_pending_sales() == []
+        order3 = dict(order, id="o3")
+        app._handle_account_result("orders", [order3])
+        app._handle_account_result("orders", [])
+        pend3 = app.market_pending_sales()
+        assert [p["order_id"] for p in pend3] == ["o3"]
+        assert app.market_reject_wf_sale(pend3[0]["id"]) is True
+        assert app.market_pending_sales() == []
+        rejected = app.db.query_one(
+            "SELECT * FROM wf_sale_observations WHERE order_id='o3' ORDER BY id DESC LIMIT 1"
+        )
+        assert rejected["state"] == "rejected"
+    finally:
         app.shutdown()
 
 

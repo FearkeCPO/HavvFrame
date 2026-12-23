@@ -780,3 +780,728 @@ def test_report_wallet_pending_unresolved_and_consume_deficits_survive_prune(db)
     assert again["revision"] == rev_before_second + 1
     assert db.query_one("SELECT id FROM ledger_events WHERE id = ?", (deficit_id,)) is None
     assert led._revision() == again["revision"]
+
+
+# --------------------------------------------------------------------------- stage 15: wf_* evidence
+def _wf_schema(db):
+    store = WfOrderStore(db)
+    store.ensure_schema()
+    return store
+
+
+def _wf_obs(
+    db,
+    state,
+    *,
+    account="acc",
+    order_id="ord",
+    confirmed_at=None,
+    last_checked=None,
+    order_json="{}",
+):
+    db.execute(
+        "INSERT INTO wf_sale_observations "
+        "(account, order_id, item_id, state, first_detected, last_checked, "
+        "confirmed_at, order_json) VALUES (?, ?, '/item', ?, ?, ?, ?, ?)",
+        (
+            account,
+            order_id,
+            state,
+            CUTOFF - 1000,
+            CUTOFF - 1000 if last_checked is None else last_checked,
+            confirmed_at,
+            order_json,
+        ),
+    )
+    return _last_id(db)
+
+
+def _wf_seen(
+    db,
+    *,
+    account="acc",
+    order_id="ord",
+    baseline_qty=0,
+    state="gone",
+    source="poll",
+    last_seen=None,
+):
+    db.execute(
+        "INSERT INTO wf_orders_seen (account, order_id, item_id, baseline_qty, quantity, "
+        "first_seen, last_seen, state, source) VALUES (?, ?, '/item', ?, 0, ?, ?, ?, ?)",
+        (
+            account,
+            order_id,
+            baseline_qty,
+            CUTOFF - 1000,
+            CUTOFF - 100 if last_seen is None else last_seen,
+            state,
+            source,
+        ),
+    )
+
+
+def _wf_order(oid="o1", qty=2, platinum=7, **extra):
+    order = {
+        "id": oid,
+        "itemId": "item-1",
+        "type": "sell",
+        "platinum": platinum,
+        "quantity": qty,
+        "visible": True,
+        "perTrade": 1,
+    }
+    order.update(extra)
+    return order
+
+
+def _wf_key_counts(stats):
+    return {k: v for k, v in stats.items() if k.startswith("wf_")}
+
+
+def _wf_tables(db):
+    return {
+        r["name"]
+        for r in db.query("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'wf_%'")
+    }
+
+
+def test_wf_missing_tables_in_legacy_db_are_zero_and_never_created_by_preview_or_prune(db):
+    led = _led(db)
+    _event(db, CUTOFF - 10)
+    assert not _wf_tables(db)
+    stats = led.history_retention_stats(CUTOFF)
+    assert stats["events_deleted"] == 1  # ledger retention still works
+    assert stats["changed"] is True
+    for key, value in _wf_key_counts(stats).items():
+        assert value == 0, key
+    assert stats["wf_sale_applied_kept"] == 0 and stats["wf_order_accounts_kept"] == 0
+    assert not _wf_tables(db)  # preview never creates schema
+    result = led.prune_history(CUTOFF)
+    assert result["events_deleted"] == 1 and result["changed"] is True
+    assert result["wf_observations_deleted"] == 0 and result["wf_orders_seen_deleted"] == 0
+    assert not _wf_tables(db)  # prune never creates schema either
+    last = led.meta_get(RETENTION_META_KEY)
+    assert last["wf_observations_deleted"] == 0 and last["wf_sale_applied_kept"] == 0
+
+
+def test_wf_partial_legacy_db_counts_existing_tables_without_recreating_others(db):
+    led = _led(db)
+    _wf_schema(db)
+    db.execute("DROP TABLE wf_sale_observations")
+    db.execute("DROP TABLE wf_orders_seen")
+    db.execute(
+        "INSERT INTO wf_sale_applied (sale_key, account, order_id, qty, applied_at) "
+        "VALUES ('k1', 'acc', 'ord', 1, ?)",
+        (CUTOFF - 100,),
+    )
+    db.execute(
+        "INSERT INTO wf_order_accounts (account, seeded_at, last_reconcile) "
+        "VALUES ('acc', ?, ?)",
+        (CUTOFF - 500, CUTOFF - 100),
+    )
+    stats = led.history_retention_stats(CUTOFF)
+    assert stats["wf_sale_applied_kept"] == 1
+    assert stats["wf_order_accounts_kept"] == 1
+    assert stats["wf_observations_deleted"] == 0 and stats["wf_orders_seen_deleted"] == 0
+    assert stats["changed"] is False
+    result = led.prune_history(CUTOFF)
+    assert result["changed"] is False and result["revision"] == 0
+    assert result["wf_sale_applied_kept"] == 1 and result["wf_order_accounts_kept"] == 1
+    assert _wf_tables(db) == {"wf_sale_applied", "wf_order_accounts"}
+    assert db.query_one("SELECT COUNT(*) AS n FROM wf_sale_applied")["n"] == 1
+    assert db.query_one("SELECT COUNT(*) AS n FROM wf_order_accounts")["n"] == 1
+
+
+def test_wf_table_with_unexpected_columns_is_never_deleted_or_created(db):
+    led = _led(db)
+    db.execute("CREATE TABLE wf_orders_seen (k TEXT PRIMARY KEY, v TEXT)")
+    db.execute("INSERT INTO wf_orders_seen (k, v) VALUES ('a', 'b')")
+    stats = led.history_retention_stats(CUTOFF)
+    assert stats["wf_orders_seen_deleted"] == 0
+    assert stats["wf_orders_seen_kept_invalid"] == 1
+    assert stats["changed"] is False
+    result = led.prune_history(CUTOFF)
+    assert result["changed"] is False
+    assert _rows(db, "wf_orders_seen") == [{"k": "a", "v": "b"}]
+    assert _wf_tables(db) == {"wf_orders_seen"}
+
+
+def test_prune_wf_observations_only_old_valid_terminal_rows(db):
+    led = _led(db)
+    _wf_schema(db)
+    deleted = {
+        "applied_old": _wf_obs(db, "applied", order_id="a-old", confirmed_at=CUTOFF - 100),
+        "rejected_old": _wf_obs(db, "rejected", order_id="r-old", confirmed_at=CUTOFF - 1),
+        "obsolete_old": _wf_obs(db, "obsolete", order_id="o-old", last_checked=CUTOFF - 1),
+        "obsolete_tiny_ts": _wf_obs(
+            db, "obsolete", order_id="o-tiny", last_checked=1.0
+        ),
+    }
+    newer = {
+        "applied_boundary": _wf_obs(db, "applied", order_id="a-eq", confirmed_at=CUTOFF),
+        "rejected_boundary": _wf_obs(db, "rejected", order_id="r-eq", confirmed_at=CUTOFF),
+        "obsolete_boundary": _wf_obs(db, "obsolete", order_id="o-eq", last_checked=CUTOFF),
+        # applied/rejected are judged by confirmed_at, never by last_checked
+        "applied_newer_old_checked": _wf_obs(
+            db, "applied", order_id="a-new", confirmed_at=CUTOFF + 50,
+            last_checked=CUTOFF - 500,
+        ),
+        "obsolete_newer": _wf_obs(
+            db, "obsolete", order_id="o-new", last_checked=CUTOFF + 50
+        ),
+    }
+    pending = {
+        "pending_old": _wf_obs(
+            db, "pending", order_id="p-old", last_checked=CUTOFF - 500
+        ),
+        "pending_broken_json": _wf_obs(
+            db, "pending", order_id="p-broken", last_checked=CUTOFF - 500,
+            order_json="{broken",
+        ),
+        "pending_new": _wf_obs(
+            db, "pending", order_id="p-new", last_checked=CUTOFF + 100
+        ),
+    }
+    invalid = {
+        "applied_no_time": _wf_obs(db, "applied", order_id="a-none", confirmed_at=None),
+        "rejected_text_time": _wf_obs(
+            db, "rejected", order_id="r-text", confirmed_at="not-a-time"
+        ),
+        "applied_inf_time": _wf_obs(
+            db, "applied", order_id="a-inf", confirmed_at=float("inf")
+        ),
+        "applied_nan_time": _wf_obs(
+            db, "applied", order_id="a-nan", confirmed_at=float("nan")
+        ),
+        "obsolete_zero_time": _wf_obs(
+            db, "obsolete", order_id="o-zero", last_checked=0
+        ),
+        "obsolete_negative_time": _wf_obs(
+            db, "obsolete", order_id="o-neg", last_checked=-5
+        ),
+        "unknown_state": _wf_obs(
+            db, "mystery", order_id="m-old", confirmed_at=CUTOFF - 100,
+            last_checked=CUTOFF - 100,
+        ),
+        "applied_broken_json": _wf_obs(
+            db, "applied", order_id="a-broken", confirmed_at=CUTOFF - 100,
+            order_json="not-json",
+        ),
+        "obsolete_json_array": _wf_obs(
+            db, "obsolete", order_id="o-array", last_checked=CUTOFF - 100,
+            order_json="[]",
+        ),
+        "applied_json_null": _wf_obs(
+            db, "applied", order_id="a-null", confirmed_at=CUTOFF - 100,
+            order_json="null",
+        ),
+        "rejected_broken_json": _wf_obs(
+            db, "rejected", order_id="r-broken", confirmed_at=CUTOFF - 100,
+            order_json="{",
+        ),
+    }
+    total = len(deleted) + len(newer) + len(pending) + len(invalid)
+    assert db.query_one("SELECT COUNT(*) AS n FROM wf_sale_observations")["n"] == total
+    expected = {
+        "wf_observations_deleted": len(deleted),
+        "wf_observations_deleted_applied": 1,
+        "wf_observations_deleted_rejected": 1,
+        "wf_observations_deleted_obsolete": 2,
+        "wf_observations_kept_pending": len(pending),
+        "wf_observations_kept_newer": len(newer),
+        "wf_observations_kept_invalid": len(invalid),
+    }
+
+    stats = led.history_retention_stats(CUTOFF)
+    for key, value in expected.items():
+        assert stats[key] == value, key
+    assert stats["changed"] is True and stats["dry_run"] is True and stats["revision"] == 0
+    assert db.query_one("SELECT COUNT(*) AS n FROM wf_sale_observations")["n"] == total
+    assert RETENTION_META_KEY not in led._meta()
+
+    result = led.prune_history(CUTOFF)
+    for key, value in expected.items():
+        assert result[key] == value, key
+    assert result["changed"] is True and result["dry_run"] is False
+    assert result["revision"] == 1 and result["revision_before"] == 0
+    assert result["events_deleted"] == 0 and result["plat_deleted"] == 0
+    assert result["balance_deleted"] == 0
+    assert db.query_one("SELECT COUNT(*) AS n FROM ledger_events")["n"] == 0
+    assert db.query_one("SELECT COUNT(*) AS n FROM wf_sale_observations")["n"] == (
+        len(newer) + len(pending) + len(invalid)
+    )
+    remaining = {r["id"] for r in db.query("SELECT id FROM wf_sale_observations")}
+    assert remaining == set(newer.values()) | set(pending.values()) | set(invalid.values())
+    assert not (remaining & set(deleted.values()))
+    last = led.meta_get(RETENTION_META_KEY)
+    for key, value in expected.items():
+        assert last[key] == value, key
+    assert last["changed"] is True and last["before_ts"] == CUTOFF
+    assert last["revision"] == 1 and last["dry_run"] is False and last["at"] == NOW
+
+    # dry-run after the prune: nothing more qualifies, pending/newer/invalid counts stay
+    again = led.history_retention_stats(CUTOFF)
+    assert again["changed"] is False and again["wf_observations_deleted"] == 0
+    assert again["wf_observations_kept_pending"] == len(pending)
+    assert again["wf_observations_kept_newer"] == len(newer)
+    assert again["wf_observations_kept_invalid"] == len(invalid)
+
+
+def test_prune_wf_orders_seen_only_empty_old_non_tombstone_without_pending(db, tmp_path):
+    led = _led(db)
+    _wf_schema(db)
+    pending_id = _wf_obs(
+        db, "pending", account="acc", order_id="held", last_checked=CUTOFF - 500
+    )
+    other_pending_id = _wf_obs(
+        db, "pending", account="acc", order_id="p-only", last_checked=CUTOFF - 500
+    )
+    # an obsolete observation for the same pair does NOT protect the gone row
+    _wf_obs(
+        db, "obsolete", account="acc", order_id="obs-only", last_checked=CUTOFF - 100
+    )
+    deleted_sources = ("poll", "seed", "pending_reseed", "own_update", "rejected")
+    for source in deleted_sources:
+        _wf_seen(db, order_id=f"del-{source}", source=source)
+    _wf_seen(db, order_id="obs-only", source="poll")  # only an obsolete obs: deletable
+    _wf_seen(db, order_id="other", source="poll")  # pending is for a DIFFERENT order id
+    _wf_seen(db, account="acc2", order_id="held", source="poll")  # different account
+    protected = (
+        ("active-zero", dict(state="active", baseline_qty=0, source="poll")),
+        ("active-positive", dict(state="active", baseline_qty=1, source="poll")),
+        ("gone-positive", dict(state="gone", baseline_qty=2, source="poll")),
+        ("tomb-delete", dict(state="gone", baseline_qty=0, source="own_delete")),
+        ("tomb-sold", dict(state="gone", baseline_qty=0, source="own_sold")),
+        ("tomb-confirmed", dict(state="gone", baseline_qty=0, source="confirmed_sale")),
+        ("gone-positive-rejected", dict(state="gone", baseline_qty=1, source="rejected")),
+    )
+    for order_id, fields in protected:
+        _wf_seen(db, order_id=order_id, **fields)
+    _wf_seen(db, order_id="held", source="poll")  # protected by pending (acc, held)
+    _wf_seen(db, order_id="fresh-boundary", source="poll", last_seen=CUTOFF)
+    _wf_seen(db, order_id="fresh", source="poll", last_seen=CUTOFF + 50)
+    malformed = (
+        ("unknown-source", dict(source="mystery")),
+        ("bad-last-zero", dict(last_seen=0)),
+        ("bad-last-negative", dict(last_seen=-5)),
+        ("bad-last-text", dict(last_seen="not-a-time")),
+        ("bad-base-text", dict(baseline_qty="corrupt")),
+        ("bad-base-negative", dict(baseline_qty=-1)),
+        ("bad-base-float", dict(baseline_qty=0.5)),
+        ("bad-state", dict(state="frozen")),
+    )
+    for order_id, fields in malformed:
+        _wf_seen(db, order_id=order_id, **fields)
+    total_seen = 5 + 1 + 1 + 1 + len(protected) + 1 + 2 + len(malformed)
+    assert db.query_one("SELECT COUNT(*) AS n FROM wf_orders_seen")["n"] == total_seen
+    expected = {
+        "wf_observations_deleted": 1,  # only the obsolete obs for obs-only, old & valid
+        "wf_observations_deleted_obsolete": 1,
+        "wf_observations_kept_pending": 2,
+        "wf_orders_seen_deleted": 8,
+        "wf_orders_seen_kept_protected": len(protected),
+        "wf_orders_seen_kept_pending": 1,
+        "wf_orders_seen_kept_newer": 2,
+        "wf_orders_seen_kept_invalid": len(malformed),
+    }
+    stats = led.history_retention_stats(CUTOFF)
+    for key, value in expected.items():
+        assert stats[key] == value, key
+    assert (
+        stats["wf_orders_seen_deleted"]
+        + stats["wf_orders_seen_kept_protected"]
+        + stats["wf_orders_seen_kept_pending"]
+        + stats["wf_orders_seen_kept_newer"]
+        + stats["wf_orders_seen_kept_invalid"]
+        == total_seen
+    )
+    assert stats["changed"] is True
+    assert db.query_one("SELECT COUNT(*) AS n FROM wf_orders_seen")["n"] == total_seen
+    assert led._revision() == 0
+
+    dest = tmp_path / "backups" / "wf-seen.sqlite"
+    result = led.prune_history(CUTOFF, backup=dest)
+    for key, value in expected.items():
+        assert result[key] == value, key
+    assert result["changed"] is True
+    assert result["events_deleted"] == 0 and result["plat_deleted"] == 0
+    assert result["balance_deleted"] == 0
+    assert result["revision"] == 1 and result["revision_before"] == 0
+    assert result["backup"] == str(dest) and dest.is_file()
+    assert led._revision() == 1
+    assert db.query_one("SELECT COUNT(*) AS n FROM wf_orders_seen")["n"] == (
+        total_seen - 8
+    )
+    remaining_ids = {r["order_id"] for r in db.query("SELECT order_id FROM wf_orders_seen")}
+    for source in deleted_sources:
+        assert f"del-{source}" not in remaining_ids
+    assert not {"obs-only", "other"} & remaining_ids
+    assert not [
+        r for r in db.query("SELECT account, order_id FROM wf_orders_seen")
+        if (r["account"], r["order_id"]) == ("acc2", "held")
+    ]
+    assert {
+        "active-zero", "active-positive", "gone-positive", "tomb-delete", "tomb-sold",
+        "tomb-confirmed", "gone-positive-rejected", "held", "fresh-boundary", "fresh",
+    } <= remaining_ids
+    for order_id, _fields in malformed:
+        assert order_id in remaining_ids
+    obs_ids_left = {r["id"] for r in db.query("SELECT id FROM wf_sale_observations")}
+    assert obs_ids_left == {pending_id, other_pending_id}
+    assert db.query_one("SELECT COUNT(*) AS n FROM ledger_events")["n"] == 0
+    last = led.meta_get(RETENTION_META_KEY)
+    for key, value in expected.items():
+        assert last[key] == value, key
+    assert last["backup"] == str(dest) and last["revision"] == 1
+    assert last["changed"] is True and last["dry_run"] is False
+    # the backup is the pre-prune snapshot
+    con = sqlite3.connect(str(dest))
+    try:
+        assert con.execute("SELECT COUNT(*) FROM wf_orders_seen").fetchone()[0] == total_seen
+        assert con.execute("SELECT COUNT(*) FROM wf_sale_observations").fetchone()[0] == 3
+    finally:
+        con.close()
+
+    again = led.history_retention_stats(CUTOFF)
+    assert again["changed"] is False
+    assert again["wf_orders_seen_deleted"] == 0 and again["wf_observations_deleted"] == 0
+    noop = led.prune_history(CUTOFF)
+    assert noop["changed"] is False and noop["revision"] == 1
+    assert noop["revision_before"] == 1 and led._revision() == 1
+    assert led.meta_get(RETENTION_META_KEY)["changed"] is False
+
+
+def test_wf_only_prune_requires_backup_bumps_epoch_and_records_meta(db, tmp_path, monkeypatch):
+    led = _led(db)
+    _wf_schema(db)
+    obs_id = _wf_obs(db, "applied", order_id="o-old", confirmed_at=CUTOFF - 100)
+    _wf_seen(db, order_id="o-old")
+    db.execute(
+        "INSERT INTO wf_sale_applied (sale_key, account, order_id, obs_id, qty, platinum, "
+        "total, applied_at) VALUES ('wf-sale:acc:o-old:1', 'acc', 'o-old', ?, 1, 7, 7, ?)",
+        (obs_id, CUTOFF - 100),
+    )
+    db.execute(
+        "INSERT INTO wf_order_accounts (account, seeded_at, last_reconcile) VALUES ('acc', ?, ?)",
+        (CUTOFF - 500, CUTOFF - 100),
+    )
+    before = {
+        "obs": _rows(db, "wf_sale_observations"),
+        "seen": _rows(db, "wf_orders_seen"),
+        "applied": _rows(db, "wf_sale_applied"),
+        "accounts": _rows(db, "wf_order_accounts"),
+        "meta": led._meta(),
+        "revision": led._revision(),
+    }
+    stats = led.history_retention_stats(CUTOFF)
+    assert stats["changed"] is True
+    assert stats["wf_observations_deleted"] == 1
+    assert stats["wf_orders_seen_deleted"] == 1
+    assert stats["wf_sale_applied_kept"] == 1 and stats["wf_order_accounts_kept"] == 1
+    assert stats["events_deleted"] == 0 and stats["plat_deleted"] == 0
+    assert stats["balance_deleted"] == 0 and stats["dry_run"] is True
+    assert stats["revision"] == 0
+    assert _rows(db, "wf_sale_observations") == before["obs"]
+    assert _rows(db, "wf_orders_seen") == before["seen"]
+    assert RETENTION_META_KEY not in led._meta()
+
+    # a failing backup means: no deletes, no epoch bump, no meta record
+    def boom(dest):
+        raise RuntimeError("wf backup failed")
+
+    monkeypatch.setattr(db, "backup", boom)
+    target = tmp_path / "never.sqlite"
+    with pytest.raises(RuntimeError, match="wf backup failed"):
+        led.prune_history(CUTOFF, backup=target)
+    assert not target.exists()
+    assert {
+        "obs": _rows(db, "wf_sale_observations"),
+        "seen": _rows(db, "wf_orders_seen"),
+        "applied": _rows(db, "wf_sale_applied"),
+        "accounts": _rows(db, "wf_order_accounts"),
+        "meta": led._meta(),
+        "revision": led._revision(),
+    } == before
+    monkeypatch.undo()
+
+    dest = tmp_path / "backups" / "wf-only.sqlite"
+    result = led.prune_history(CUTOFF, backup=dest)
+    comparable = {
+        k: v for k, v in stats.items()
+        if k not in ("dry_run", "revision")
+    }
+    for key, value in comparable.items():
+        assert result[key] == value, key
+    assert result["changed"] is True and result["dry_run"] is False
+    assert result["revision"] == 1 and result["revision_before"] == 0
+    assert result["backup"] == str(dest) and result["at"] == NOW
+    assert result["before_ts"] == CUTOFF
+    assert led._revision() == 1
+    assert db.query_one("SELECT COUNT(*) AS n FROM ledger_events")["n"] == 0
+    assert db.query_one("SELECT COUNT(*) AS n FROM wf_sale_observations")["n"] == 0
+    assert db.query_one("SELECT COUNT(*) AS n FROM wf_orders_seen")["n"] == 0
+    # permanent evidence survived
+    assert _rows(db, "wf_sale_applied") == before["applied"]
+    assert _rows(db, "wf_order_accounts") == before["accounts"]
+    last = led.meta_get(RETENTION_META_KEY)
+    for key in (
+        "before_ts", "at", "backup", "changed", "revision", "revision_before", "dry_run",
+        "wf_observations_deleted", "wf_orders_seen_deleted", "wf_sale_applied_kept",
+        "wf_order_accounts_kept", "events_deleted", "plat_deleted", "balance_deleted",
+        "kept_unresolved", "kept_pending_plat", "kept_dedupe_events", "kept_balance_anchor",
+    ):
+        assert last[key] == result[key], key
+    assert last["changed"] is True and last["revision"] == 1
+    # a wf-only prune does not touch ledger tables other than meta/revision
+    assert led._meta() == {RETENTION_META_KEY: last}
+    # the backup is the pre-prune snapshot
+    con = sqlite3.connect(str(dest))
+    try:
+        assert con.execute("SELECT COUNT(*) FROM wf_sale_observations").fetchone()[0] == 1
+        assert con.execute("SELECT COUNT(*) FROM wf_orders_seen").fetchone()[0] == 1
+        assert con.execute("SELECT COUNT(*) FROM wf_sale_applied").fetchone()[0] == 1
+        assert con.execute("SELECT COUNT(*) FROM wf_order_accounts").fetchone()[0] == 1
+    finally:
+        con.close()
+
+    # no-op second run keeps the epoch, still records the fresh no-op meta
+    again = led.prune_history(CUTOFF)
+    assert again["changed"] is False and again["revision"] == 1
+    assert again["revision_before"] == 1 and again["wf_observations_deleted"] == 0
+    assert again["wf_orders_seen_deleted"] == 0
+    assert again["wf_sale_applied_kept"] == 1 and again["wf_order_accounts_kept"] == 1
+    assert led._revision() == 1
+    assert led.meta_get(RETENTION_META_KEY)["changed"] is False
+    assert led.meta_get(RETENTION_META_KEY)["revision"] == 1
+
+
+@pytest.mark.parametrize(
+    "fail_on",
+    ["DELETE FROM wf_sale_observations", "DELETE FROM wf_orders_seen"],
+)
+def test_wf_delete_failure_rolls_back_ledger_wf_epoch_and_meta(
+    db, tmp_path, monkeypatch, fail_on
+):
+    led = _led(db)
+    _wf_schema(db)
+    _event(db, CUTOFF - 10)
+    _event(db, CUTOFF - 5, resolved=0)
+    _plat(db, CUTOFF - 10)
+    _balance(db, CUTOFF - 10, 1)
+    _balance(db, CUTOFF - 5, 2)
+    _wf_obs(db, "applied", order_id="a-old", confirmed_at=CUTOFF - 100)
+    _wf_seen(db, order_id="s-old")
+    db.execute(
+        "INSERT INTO wf_sale_applied (sale_key, account, order_id, qty, applied_at) "
+        "VALUES ('k', 'acc', 'a-old', 1, ?)",
+        (CUTOFF - 100,),
+    )
+    led._bump_revision()  # starting epoch = 1
+    led.meta_set("marker", {"keep": True})
+    before = {
+        "events": _rows(db, "ledger_events"),
+        "plat": _rows(db, "ledger_plat"),
+        "balance": _rows(db, "ledger_balance"),
+        "obs": _rows(db, "wf_sale_observations"),
+        "seen": _rows(db, "wf_orders_seen"),
+        "applied": _rows(db, "wf_sale_applied"),
+        "meta": led._meta(),
+        "revision": led._revision(),
+    }
+    dest = tmp_path / "backups" / "wf-rollback.sqlite"
+    original = ledger_module._LedgerConnection.execute
+
+    def broken(self, sql, params=()):
+        if fail_on in sql:
+            raise sqlite3.OperationalError("simulated wf delete failure")
+        return original(self, sql, params)
+
+    monkeypatch.setattr(ledger_module._LedgerConnection, "execute", broken)
+    with pytest.raises(sqlite3.OperationalError, match="simulated wf delete failure"):
+        led.prune_history(CUTOFF, backup=dest)
+    # backup stays on disk (written before the failed TX) and holds the old rows
+    assert dest.is_file()
+    con = sqlite3.connect(str(dest))
+    try:
+        assert con.execute("SELECT COUNT(*) FROM ledger_events").fetchone()[0] == 2
+        assert con.execute("SELECT COUNT(*) FROM wf_sale_observations").fetchone()[0] == 1
+        assert con.execute("SELECT COUNT(*) FROM wf_orders_seen").fetchone()[0] == 1
+    finally:
+        con.close()
+    # ledger deletes, wf deletes, epoch bump and meta record all rolled back together
+    assert {
+        "events": _rows(db, "ledger_events"),
+        "plat": _rows(db, "ledger_plat"),
+        "balance": _rows(db, "ledger_balance"),
+        "obs": _rows(db, "wf_sale_observations"),
+        "seen": _rows(db, "wf_orders_seen"),
+        "applied": _rows(db, "wf_sale_applied"),
+        "meta": led._meta(),
+        "revision": led._revision(),
+    } == before
+    assert led._revision() == 1
+    assert RETENTION_META_KEY not in led._meta()
+
+
+def test_wf_only_prune_in_memory_fallback_uses_the_same_policy(catalog_path):
+    database = Database(":memory:", catalog_path=catalog_path, auto_ensure=False)
+    try:
+        led = InventoryLedger(database, clock=lambda: NOW)
+        _wf_schema(database)
+        _wf_obs(database, "applied", order_id="a-old", confirmed_at=CUTOFF - 100)
+        _wf_obs(database, "pending", order_id="p-old", last_checked=CUTOFF - 100)
+        _wf_seen(database, order_id="s-old")
+        db_stats = led.history_retention_stats(CUTOFF)
+        assert db_stats["changed"] is True
+        assert db_stats["wf_observations_deleted"] == 1
+        assert db_stats["wf_orders_seen_deleted"] == 1
+        assert db_stats["wf_observations_kept_pending"] == 1
+        result = led.prune_history(CUTOFF)
+        assert result["changed"] is True and result["revision"] == 1
+        assert result["wf_observations_deleted"] == 1
+        assert result["wf_orders_seen_deleted"] == 1
+        assert database.query_one("SELECT COUNT(*) AS n FROM wf_sale_observations")["n"] == 1
+        assert database.query_one("SELECT COUNT(*) AS n FROM wf_orders_seen")["n"] == 0
+        assert led._revision() == 1
+        assert database.query_one("SELECT COUNT(*) AS n FROM ledger_events")["n"] == 0
+    finally:
+        database.close()
+
+
+def test_wf_store_sale_flow_and_retention_keep_journal_and_idempotency(db):
+    store = _wf_schema(db)
+    led = _led(db)
+    acct = "acc"
+    t0 = CUTOFF - 3000
+
+    # ---- seed three orders
+    assert store.reconcile(acct, [_wf_order("o-confirm", 3), _wf_order("o-reject", 2),
+                                  _wf_order("o-obsolete", 2)], now=t0)["seeded"] is True
+    # ---- partial reduction -> pending; confirm PART, leave a pending remainder
+    store.reconcile(acct, [_wf_order("o-confirm", 1), _wf_order("o-obsolete", 1)], now=t0 + 10)
+    pend = store.get_pending_for_order(acct, "o-confirm")
+    assert pend is not None and pend["delta_qty"] == 2
+    obs = dict(pend)
+    key = f"wf-sale:{acct}:o-confirm:{obs['id']}"
+    assert store.claim_pending(obs["id"], acct, 1, key, t0 + 20) is True
+    assert store.claim_pending(obs["id"], acct, 1, key, t0 + 20) is False  # dup claim
+    store.record_applied(key, acct, "o-confirm", obs["id"], 1, 7, 7, t0 + 20)
+    store.reduce_baseline(obs, 1, t0 + 20)
+    rem_id = store.insert_remainder(obs, 1, 1, t0 + 21)
+    assert rem_id and rem_id != obs["id"]
+    rem = store.get_pending(rem_id, acct)
+    assert rem is not None and rem["delta_qty"] == 1
+    assert store.get_pending_for_order(acct, "o-confirm")["id"] == rem_id
+    # ---- reject the disappeared order o-reject (baseline := observed 0, gone)
+    rej_obs_id = store.get_pending_for_order(acct, "o-reject")["id"]
+    assert store.reject(rej_obs_id, acct, t0 + 30) is True
+    assert store.reject(rej_obs_id, acct, t0 + 30) is False
+    rej_seen = db.query_one(
+        "SELECT * FROM wf_orders_seen WHERE account=? AND order_id=?", (acct, "o-reject")
+    )
+    assert rej_seen["state"] == "gone" and rej_seen["baseline_qty"] == 0
+    assert rej_seen["source"] == "rejected"
+    # ---- o-obsolete: the order returns to its old quantity -> pending obsolete
+    store.reconcile(acct, [_wf_order("o-confirm", 1), _wf_order("o-obsolete", 2)], now=t0 + 40)
+    assert store.get_pending_for_order(acct, "o-obsolete") is None
+    obs_state = db.query_one("SELECT state FROM wf_sale_observations WHERE order_id='o-obsolete'")
+    assert obs_state["state"] == "obsolete"
+    # prune the gone row for o-confirm? it is active with a positive baseline: protected
+    assert db.query_one(
+        "SELECT baseline_qty, state FROM wf_orders_seen WHERE account=? AND order_id=?",
+        (acct, "o-confirm"),
+    )["baseline_qty"] == 2
+
+    before = led.history_retention_stats(CUTOFF)
+    assert before["wf_observations_deleted"] == 3  # applied + rejected + obsolete
+    assert before["wf_observations_deleted_applied"] == 1
+    assert before["wf_observations_deleted_rejected"] == 1
+    assert before["wf_observations_deleted_obsolete"] == 1
+    assert before["wf_observations_kept_pending"] == 1  # remainder only
+    assert before["wf_orders_seen_deleted"] == 1  # the empty rejected gone row
+    assert before["wf_orders_seen_kept_protected"] == 2  # active positive baselines
+    assert before["wf_sale_applied_kept"] == 1
+    assert before["wf_order_accounts_kept"] == 1
+    assert before["changed"] is True and before["events_deleted"] == 0
+    result = led.prune_history(CUTOFF)
+    for key_name, value in before.items():
+        if key_name in ("dry_run", "revision"):
+            continue
+        assert result[key_name] == value, key_name
+    assert result["changed"] is True and result["revision"] == 1
+    assert result["events_deleted"] == 0
+    assert db.query_one("SELECT COUNT(*) AS n FROM wf_sale_observations")["n"] == 1
+    assert db.query("SELECT id FROM wf_sale_observations")[0]["id"] == rem_id
+    seen_ids = {r["order_id"] for r in db.query("SELECT order_id FROM wf_orders_seen")}
+    assert seen_ids == {"o-confirm", "o-obsolete"}
+    assert store.has_applied(key) is True
+    assert db.query_one("SELECT COUNT(*) AS n FROM wf_sale_applied")["n"] == 1
+    assert [r["account"] for r in db.query("SELECT account FROM wf_order_accounts")] == [acct]
+    # the applied observation is gone, but the sale journal is the idempotency source
+    assert db.query_one("SELECT id FROM wf_sale_observations WHERE id=?", (obs["id"],)) is None
+    assert store.reject(obs["id"], acct, t0 + 50) is False
+    assert store.claim_pending(obs["id"], acct, 1, key, t0 + 50) is False
+
+    # ---- the surviving remainder can still be confirmed after retention
+    key2 = f"wf-sale:{acct}:o-confirm:{rem_id}"
+    assert store.claim_pending(rem_id, acct, 1, key2, NOW - 10) is True
+    assert store.claim_pending(rem_id, acct, 1, key2, NOW - 10) is False  # dup claim
+    store.record_applied(key2, acct, "o-confirm", rem_id, 1, 7, 7, NOW - 10)
+    store.reduce_baseline(rem, 1, NOW - 10)
+    assert store.has_applied(key2) is True
+    assert db.query_one("SELECT COUNT(*) AS n FROM wf_sale_applied")["n"] == 2
+    assert store.pending_count(acct) == 0
+    seen = db.query_one(
+        "SELECT * FROM wf_orders_seen WHERE account=? AND order_id=?", (acct, "o-confirm")
+    )
+    assert seen["baseline_qty"] == 1 and seen["state"] == "active"
+
+    # ---- pending detection still works after retention: confirm the last unit
+    store.reconcile(acct, [_wf_order("o-confirm", 1), _wf_order("o-obsolete", 2)], now=NOW)
+    assert store.pending_count(acct) == 0
+    store.reconcile(acct, [], now=NOW + 1)  # both disappeared
+    pend3 = store.get_pending_for_order(acct, "o-confirm")
+    assert pend3 is not None and pend3["delta_qty"] == 1
+    key3 = f"wf-sale:{acct}:o-confirm:{pend3['id']}"
+    assert store.claim_pending(pend3["id"], acct, 1, key3, NOW + 2) is True
+    store.record_applied(key3, acct, "o-confirm", pend3["id"], 1, 7, 7, NOW + 2)
+    store.reduce_baseline(dict(pend3), 1, NOW + 2)
+    final_seen = db.query_one(
+        "SELECT * FROM wf_orders_seen WHERE account=? AND order_id=?", (acct, "o-confirm")
+    )
+    assert final_seen["baseline_qty"] == 0 and final_seen["state"] == "gone"
+    assert final_seen["source"] == "confirmed_sale"  # tombstone: never resurrected
+    assert db.query_one("SELECT COUNT(*) AS n FROM wf_sale_applied")["n"] == 3
+    # obsolete obs of o-obsolete for the new disappearance is pending now
+    assert store.get_pending_for_order(acct, "o-obsolete") is not None
+
+    # ---- a tombstone is protected even when old and empty; the retired entries stay
+    db.execute(
+        "UPDATE wf_orders_seen SET last_seen=? WHERE account=? AND state='gone'",
+        (CUTOFF - 100, acct),
+    )
+    db.execute(
+        "UPDATE wf_sale_observations SET confirmed_at=?, last_checked=? WHERE state='applied'",
+        (CUTOFF - 100, CUTOFF - 100),
+    )
+    db.execute(
+        "UPDATE wf_sale_observations SET last_checked=?, first_detected=? WHERE state='pending'",
+        (CUTOFF - 100, CUTOFF - 100),
+    )
+    tail = led.history_retention_stats(CUTOFF)
+    assert tail["wf_observations_deleted"] == 2  # two applied obs of o-confirm
+    assert tail["wf_observations_kept_pending"] == 1  # o-obsolete pending of any age
+    assert tail["wf_orders_seen_deleted"] == 0
+    assert tail["wf_orders_seen_kept_protected"] == 2  # tombstone + positive active
+    assert tail["wf_sale_applied_kept"] == 3
+    assert tail["wf_order_accounts_kept"] == 1
+    led.prune_history(CUTOFF)
+    assert store.has_applied(key) is True and store.has_applied(key2) is True
+    assert store.has_applied(key3) is True
+    assert db.query_one("SELECT COUNT(*) AS n FROM wf_sale_applied")["n"] == 3
+    assert store.get_pending_for_order(acct, "o-obsolete") is not None
+    assert db.query_one(
+        "SELECT state FROM wf_orders_seen WHERE account=? AND order_id=?",
+        (acct, "o-confirm"),
+    )["state"] == "gone"

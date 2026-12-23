@@ -336,3 +336,86 @@ def test_retention_dialog_close_drops_in_flight_preview(page, qapp, monkeypatch)
     assert app._db_ops_busy is False
     assert _backups() == []
     assert app.db.query_one("SELECT COUNT(*) AS n FROM ledger_events")["n"] == 2
+
+
+# --------------------------------------------------------------------------- stage 15: WFM wording/counts
+def test_retention_ui_describes_wf_policy_and_tolerates_old_counts(page, qapp):
+    from PySide6.QtWidgets import QLabel
+
+    from havvframe.ui.retention_dialog import history_retention_status_text
+
+    app, widget = page
+    widget._btn_ledger_retention.click()
+    dialog = widget._retention_dialog
+    assert dialog is not None
+    warning = dialog._warning_label.text()
+    assert "wf_sale_observations" in warning and "wf_sale_applied" in warning
+    assert "wf_order_accounts" in warning and "pending" in warning
+    assert "baseline" in warning and "own_delete" in warning
+    assert "confirmed_at" in warning and "last_checked" in warning
+    assert "НЕ удаляются" in warning and "wf_*" in warning
+    # the settings-page hint no longer promises that all of wf_* is untouched
+    hint = next(
+        label.text()
+        for label in widget.findChildren(QLabel)
+        if "Ручная очистка старой истории LedgerX" in label.text()
+    )
+    assert "wf_sale_applied" in hint and "wf_sale_observations" in hint
+    assert "настройки и wf_* сохраняются" not in hint
+    assert "wf_orders_seen" in hint and "pending" in hint
+
+    # new preview payload: WFM counts are displayed
+    new_stats = {
+        "days": dialog.days(), "ok": True, "changed": True,
+        "events_deleted": 2, "plat_deleted": 1, "balance_deleted": 1,
+        "kept_unresolved": 3, "kept_pending_plat": 4, "kept_dedupe_events": 0,
+        "kept_dedupe_plat": 0,
+        "wf_observations_deleted": 5, "wf_orders_seen_deleted": 6,
+        "wf_observations_kept_pending": 7, "wf_orders_seen_kept_protected": 8,
+        "wf_sale_applied_kept": 9, "wf_order_accounts_kept": 10,
+    }
+    dialog.set_preview(new_stats)
+    text = dialog._preview_label.text()
+    assert "WFM:" in text and "наблюдений 5" in text
+    assert "пустых gone-ордеров 6" in text
+    assert "pending-наблюдений 7" in text and "защищённых ордеров 8" in text
+    assert "wf_sale_applied 9" in text and "аккаунтов 10" in text
+    assert dialog._btn_confirm.isEnabled() is True
+
+    # old fake payload (no wf_* keys): still accepted, no invented WFM zeros
+    dialog.set_preview({
+        "days": dialog.days(), "ok": True, "changed": True,
+        "events_deleted": 2, "plat_deleted": 1, "balance_deleted": 1,
+        "kept_unresolved": 3, "kept_pending_plat": 4,
+    })
+    text = dialog._preview_label.text()
+    assert "WFM:" not in text
+    assert "событий 2" in text and "снимков баланса 1" in text
+
+    # status text (last_retention_v1): new keys shown, old payload tolerated
+    with_wf = history_retention_status_text({
+        "at": time.time(), "changed": True, "backup": "b.sqlite",
+        "events_deleted": 2, "plat_deleted": 1, "balance_deleted": 1,
+        "kept_unresolved": 3, "kept_pending_plat": 4,
+        "wf_observations_deleted": 5, "wf_orders_seen_deleted": 6,
+    })
+    assert "удалено событий 2" in with_wf and "наблюдений WFM 5" in with_wf
+    assert "gone-ордеров WFM 6" in with_wf and with_wf.endswith("backup: b.sqlite")
+    without_wf = history_retention_status_text({
+        "at": time.time(), "changed": True, "backup": "b.sqlite",
+        "events_deleted": 2, "plat_deleted": 1, "balance_deleted": 1,
+        "kept_unresolved": 3, "kept_pending_plat": 4,
+    })
+    assert "WFM" not in without_wf and "удалено событий 2" in without_wf
+    assert without_wf.endswith("backup: b.sqlite")
+    # corrupt/None wf values never break the text
+    bad = history_retention_status_text({
+        "at": time.time(), "changed": True,
+        "wf_observations_deleted": "oops", "wf_orders_seen_deleted": None,
+    })
+    assert "наблюдений WFM 0" in bad and "gone-ордеров WFM 0" in bad
+    dialog._btn_cancel.click()
+    qapp.processEvents()
+    assert widget._retention_dialog is None
+    assert app._db_ops_busy is False
+    assert _backups() == []

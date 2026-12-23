@@ -41,10 +41,17 @@ WARNING_TEXT = (
     "Будут удалены только старые подтверждённые данные LedgerX: resolved-события "
     "журнала старше выбранного срока (кроме строк с dedupe-ключом идемпотентности), "
     "старые платиновые операции, не входящие в ожидающие/неподтверждённые, и старые "
-    "снимки баланса — кроме последнего якоря до отсечки. НЕ удаляются: "
+    "снимки баланса — кроме последнего якоря до отсечки. В WFM (wf_*) из "
+    "wf_sale_observations удаляются только старые терминальные наблюдения продаж "
+    "(applied/rejected по confirmed_at, obsolete по last_checked), а из wf_orders_seen — "
+    "старые пустые gone-ордера без pending-наблюдения. "
+    "НЕ удаляются: "
     "unresolved-расхождения любого возраста, ожидающие и неподтверждённые платиновые "
     "операции (wallet_v1, конфликты, подтверждения), строки с dedupe-ключами, свежие "
-    "записи, инвентарь, кузница, ранги, состояние, настройки и наблюдения WFM (wf_*). "
+    "записи, инвентарь, кузница, ранги, состояние, настройки, pending-наблюдения WFM, "
+    "ордера WFM с положительным baseline, active-ордера, tombstone-надгробия "
+    "(own_delete, own_sold, confirmed_sale), журнал идемпотентности wf_sale_applied и "
+    "маркеры аккаунтов wf_order_accounts. "
     "Действие необратимо."
 )
 
@@ -70,6 +77,21 @@ def _count(data: Mapping[str, Any], key: str) -> int:
         return 0
 
 
+_WF_COUNT_KEYS = (
+    "wf_observations_deleted",
+    "wf_orders_seen_deleted",
+    "wf_observations_kept_pending",
+    "wf_orders_seen_kept_protected",
+    "wf_sale_applied_kept",
+    "wf_order_accounts_kept",
+)
+
+
+def _has_wf_counts(data: Mapping[str, Any]) -> bool:
+    """Old ``last_retention_v1`` payloads (before WFM retention) have no wf keys."""
+    return any(key in data for key in _WF_COUNT_KEYS)
+
+
 def history_retention_status_text(last: Any) -> str:
     """One-line status of the last manual retention from ``ledger_status``."""
     if not isinstance(last, Mapping):
@@ -81,11 +103,20 @@ def history_retention_status_text(last: Any) -> str:
             f"Старая история LedgerX: удалять было нечего ({when or 'дата неизвестна'}); "
             f"backup: {backup}"
         )
-    return (
+    text = (
         f"Старая история LedgerX очищена {when or '(дата неизвестна)'}: удалено событий "
         f"{_count(last, 'events_deleted')}, платиновых операций "
         f"{_count(last, 'plat_deleted')}, снимков баланса "
-        f"{_count(last, 'balance_deleted')}; сохранено unresolved "
+        f"{_count(last, 'balance_deleted')}"
+    )
+    if _has_wf_counts(last):
+        text += (
+            f"; удалено наблюдений WFM {_count(last, 'wf_observations_deleted')}, "
+            f"пустых gone-ордеров WFM {_count(last, 'wf_orders_seen_deleted')}"
+        )
+    return (
+        text
+        + f"; сохранено unresolved "
         f"{_count(last, 'kept_unresolved')}, ожидающих plat "
         f"{_count(last, 'kept_pending_plat')}; backup: {backup}"
     )
@@ -289,7 +320,7 @@ class LedgerRetentionDialog(QDialog):
             return
         self._has_work = True
         dedupe = _count(stats, "kept_dedupe_events") + _count(stats, "kept_dedupe_plat")
-        self._preview_label.setText(
+        text = (
             "Будет удалено: событий "
             f"{_count(stats, 'events_deleted')}, платиновых операций "
             f"{_count(stats, 'plat_deleted')}, снимков баланса "
@@ -297,6 +328,18 @@ class LedgerRetentionDialog(QDialog):
             f"{_count(stats, 'kept_unresolved')}, ожидающих/неподтверждённых plat "
             f"{_count(stats, 'kept_pending_plat')}, строк с dedupe-ключами {dedupe}."
         )
+        if _has_wf_counts(stats):
+            text += (
+                " WFM: будет удалено наблюдений "
+                f"{_count(stats, 'wf_observations_deleted')} и пустых gone-ордеров "
+                f"{_count(stats, 'wf_orders_seen_deleted')}; сохранятся "
+                "pending-наблюдений "
+                f"{_count(stats, 'wf_observations_kept_pending')}, защищённых ордеров "
+                f"{_count(stats, 'wf_orders_seen_kept_protected')}, журнал продаж "
+                f"wf_sale_applied {_count(stats, 'wf_sale_applied_kept')}, маркеры "
+                f"аккаунтов {_count(stats, 'wf_order_accounts_kept')}."
+            )
+        self._preview_label.setText(text)
         self._btn_confirm.setEnabled(True)
 
     def _on_confirm_clicked(self) -> None:
