@@ -1,0 +1,749 @@
+"""Offline tests for the pure assisted OCR/icon stack inventory scanner.
+
+No screen capture, no DB, no bundled game templates: synthetic PIL images and
+fake OCR engines only.
+"""
+from __future__ import annotations
+
+import dataclasses
+
+import pytest
+from PIL import Image, ImageDraw
+
+from havvframe.vision.inventory_scan import (
+    ICON_REGION_FRACTION,
+    MAX_SCAN_CANDIDATES,
+    MAX_SCAN_CELLS,
+    SCAN_GRID_ENV,
+    SUMMARY_KEYS,
+    IconTemplateIndex,
+    InventoryGridGeometry,
+    InventoryScanError,
+    InventoryScanResult,
+    ScanSuggestion,
+    StackCandidate,
+    coerce_scan_candidates,
+    default_stack_grid,
+    extract_icon_region,
+    grid_from_env,
+    match_stack_name,
+    normalize_scan_text,
+    parse_grid_spec,
+    parse_stack_cell_text,
+    scan_inventory_stacks,
+)
+from havvframe.vision.ocr import OcrResult, join_ocr_lines
+
+
+# --------------------------------------------------------------------------- geometry
+def test_cell_boxes_row_major_and_within_image():
+    grid = InventoryGridGeometry(2, 2, 10, 20, 30, 40, 5, 6)
+    assert grid.cell_count == 4
+    assert grid.cell_boxes((100, 120)) == [
+        (0, (10, 20, 40, 60)),
+        (1, (45, 20, 75, 60)),
+        (2, (10, 66, 40, 106)),
+        (3, (45, 66, 75, 106)),
+    ]
+
+
+def test_cell_boxes_are_clamped_and_keep_stable_indices():
+    grid = InventoryGridGeometry(2, 2, 10, 20, 30, 40, 5, 6)
+    # row 1 starts at y=66 -> outside a 60 px high image; cell 1 is cut at x=60
+    assert grid.cell_boxes((60, 60)) == [
+        (0, (10, 20, 40, 60)),
+        (1, (45, 20, 60, 60)),
+    ]
+    # partially visible bottom-right cell keeps its own index
+    assert grid.cell_boxes((50, 70)) == [
+        (0, (10, 20, 40, 60)),
+        (1, (45, 20, 50, 60)),
+        (2, (10, 66, 40, 70)),
+        (3, (45, 66, 50, 70)),
+    ]
+
+
+def test_cell_boxes_outside_image_or_bad_size():
+    outside = InventoryGridGeometry(2, 1, 500, 500, 20, 20)
+    assert outside.cell_boxes((100, 100)) == []
+    valid = InventoryGridGeometry(1, 1, 0, 0, 10, 10)
+    for bad in [(0, 100), (100, -1), (100,), ("100", 10)]:
+        with pytest.raises(ValueError):
+            valid.cell_boxes(bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"columns": 0},
+        {"rows": 0},
+        {"cell_width": 0},
+        {"cell_height": -1},
+        {"left": -1},
+        {"top": -1},
+        {"gap_x": -1},
+        {"gap_y": -1},
+        {"columns": True},
+        {"rows": 2.5},
+        {"columns": 25, "rows": 21},  # 525 > MAX_SCAN_CELLS
+    ],
+)
+def test_geometry_validation(override):
+    params = {
+        "columns": 2, "rows": 2, "left": 0, "top": 0,
+        "cell_width": 10, "cell_height": 10, "gap_x": 0, "gap_y": 0,
+    }
+    params.update(override)
+    with pytest.raises(ValueError):
+        InventoryGridGeometry(**params)
+
+
+def test_geometry_accepts_exactly_the_cell_cap():
+    grid = InventoryGridGeometry(MAX_SCAN_CELLS, 1, 0, 0, 1, 1)
+    assert grid.cell_count == MAX_SCAN_CELLS
+    assert len(grid.cell_boxes((MAX_SCAN_CELLS, 1))) == MAX_SCAN_CELLS
+
+
+def test_default_stack_grid_is_proportional_and_clamped():
+    small = default_stack_grid(1920, 1080)
+    large = default_stack_grid(2560, 1440)
+    assert small.columns == large.columns == 8
+    assert small.rows == large.rows == 5
+    assert large.cell_width > small.cell_width
+    assert large.left > small.left
+    for grid, size in ((small, (1920, 1080)), (large, (2560, 1440))):
+        boxes = grid.cell_boxes(size)
+        assert len(boxes) == grid.columns * grid.rows
+        for _index, (x1, y1, x2, y2) in boxes:
+            assert 0 <= x1 < x2 <= size[0]
+            assert 0 <= y1 < y2 <= size[1]
+    for bad in [(0, 100), (100, 0), (-1, 10), (100, True)]:
+        with pytest.raises(ValueError):
+            default_stack_grid(*bad)  # type: ignore[arg-type]
+
+
+def test_grid_spec_parser_and_optional_gaps():
+    assert parse_grid_spec("6,3,10,20,64,48,4,6") == InventoryGridGeometry(
+        6, 3, 10, 20, 64, 48, 4, 6
+    )
+    six = parse_grid_spec("2;2;5;6;40;50")
+    assert (six.gap_x, six.gap_y) == (0, 0)
+    seven = parse_grid_spec(" 4 2 1 2 30 40 2 ")
+    assert (seven.gap_x, seven.gap_y) == (2, 0)
+    assert parse_grid_spec("1,1,0,0,20,20") == InventoryGridGeometry(1, 1, 0, 0, 20, 20)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",
+        "   ",
+        "1,2,3",
+        "1,2,3,4,5,6,7,8,9",
+        "2,2,0,0,abc,10",
+        "0,2,0,0,10,10,0,0",
+        "2,2,-1,0,10,10,0,0",
+        "2,2,0,0,10,10,-1,0",
+        "25,21,0,0,10,10,0,0",
+    ],
+)
+def test_grid_spec_parser_rejects_invalid_specs_clearly(bad):
+    with pytest.raises(ValueError) as excinfo:
+        parse_grid_spec(bad)
+    assert SCAN_GRID_ENV in str(excinfo.value)
+
+
+def test_grid_from_env(monkeypatch):
+    assert grid_from_env({}) is None
+    assert grid_from_env({SCAN_GRID_ENV: "   "}) is None
+    assert grid_from_env({SCAN_GRID_ENV: "2,2,0,0,10,10"}) == InventoryGridGeometry(
+        2, 2, 0, 0, 10, 10, 0, 0
+    )
+    with pytest.raises(ValueError):
+        grid_from_env({SCAN_GRID_ENV: "nonsense"})
+    monkeypatch.setenv(SCAN_GRID_ENV, "1,1,0,0,20,20")
+    assert grid_from_env() == InventoryGridGeometry(1, 1, 0, 0, 20, 20)
+
+
+# --------------------------------------------------------------------------- text parsing
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("Морфиды\n12", ("Морфиды", 12)),
+        ("Морфиды\nx12", ("Морфиды", 12)),
+        ("Морфиды\n× 12", ("Морфиды", 12)),
+        ("Морфиды\nX12", ("Морфиды", 12)),
+        ("Морфиды\nХ 7", ("Морфиды", 7)),  # Cyrillic Х as the multiplication sign
+        ("Morphics\nx 12", ("Morphics", 12)),
+        ("Morphics\n1 200", ("Morphics", 1200)),
+        ("Morphics\n1,250", ("Morphics", 1250)),
+        ("Морфиды 12\nx3", ("Морфиды 12", 3)),  # digits in the name are kept
+        ("Форма 2 Прайм 99\n12", ("Форма 2 Прайм 99", 12)),
+        ("12", ("", 12)),  # quantity-only OCR, name from an icon or unknown
+        ("x3", ("", 3)),
+        ("Морфиды\n\n12\n", ("Морфиды", 12)),
+        ("  Морфиды  \n  x 12 ", ("Морфиды", 12)),
+    ],
+)
+def test_parse_valid_quantities(text, expected):
+    assert parse_stack_cell_text(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("", ("", None)),
+        ("   \n\t ", ("", None)),
+        ("Морфиды", ("Морфиды", None)),
+        ("Морфиды\n0", ("Морфиды", None)),
+        ("Морфиды\nx0", ("Морфиды", None)),
+        ("Морфиды\n-3", ("Морфиды", None)),
+        ("Морфиды\n12.5", ("Морфиды", None)),
+        ("Морфиды\n12abc", ("Морфиды 12abc", None)),
+    ],
+)
+def test_parse_missing_or_malformed_quantity(text, expected):
+    assert parse_stack_cell_text(text) == expected
+
+
+def test_parse_uses_ocr_lines_not_the_joined_text():
+    # OcrResult.text joins lines with spaces; the line structure must be used.
+    res = OcrResult(text="Морфиды 12", lines=["Морфиды", "12"])
+    assert parse_stack_cell_text(res) == ("Морфиды", 12)
+    empty = OcrResult(text="   ", lines=[])
+    assert parse_stack_cell_text(empty) == ("", None)
+
+
+def test_normalize_scan_text():
+    assert normalize_scan_text("  Морфиды, (x2)!  ") == "морфиды х2"
+    assert normalize_scan_text("Чертёж: Ёлка") == "чертеж елка"
+    assert normalize_scan_text("  A__B  C- ") == "а в с"
+    assert normalize_scan_text(None) == ""
+    # Latin OCR look-alikes fold to Cyrillic so mixed-script OCR still matches.
+    assert normalize_scan_text("Mорфиды") == "морфиды"  # Latin M + Cyrillic
+    assert normalize_scan_text("MORPHICS") == normalize_scan_text("morphics")
+
+
+# --------------------------------------------------------------------------- name matching
+def _name_candidates():
+    return [
+        StackCandidate("morphics", "Морфиды", aliases=("Morphics",)),
+        StackCandidate("neurodes", "Нейроды", aliases=("Neurodes",)),
+        StackCandidate("catalyst", "Орокин Катализатор", aliases=("Orokin Catalyst",)),
+        StackCandidate("reactor", "Орокин Реактор", aliases=("Orokin Reactor",)),
+        StackCandidate("gallium", "Галлий", aliases=("Gallium",)),
+    ]
+
+
+def test_match_exact_normalized_name_and_alias_wins():
+    cands = _name_candidates()
+    for query, ref in [
+        ("  МОРФИДЫ!!! ", "morphics"),
+        ("morphics", "morphics"),
+        ("MORPHICS", "morphics"),
+        ("Mорфиды", "morphics"),  # Latin M OCR look-alike + Cyrillic tail
+        ("орокин катализатор", "catalyst"),
+        ("Orokin Reactor", "reactor"),
+    ]:
+        result = match_stack_name(query, cands)
+        assert result.status == "matched", query
+        assert result.ref == ref
+        assert result.score == 100.0
+
+
+def test_match_fuzzy_typo_works_for_ru_and_en_alias():
+    cands = _name_candidates()
+    ru = match_stack_name("морфид", cands)
+    assert ru.status == "matched" and ru.ref == "morphics"
+    assert ru.score >= 88.0
+    en = match_stack_name("Neurode", cands)
+    assert en.status == "matched" and en.ref == "neurodes"
+
+
+def test_match_close_scores_are_ambiguous_with_top_alternatives():
+    cands = _name_candidates()
+    result = match_stack_name("Орокин", cands)
+    assert result.status == "ambiguous"
+    assert result.ref is None
+    assert result.score >= 88.0
+    top = result.alternatives[:2]
+    assert {ref for ref, _score in top} == {"catalyst", "reactor"}
+    assert all(score >= 88.0 for _ref, score in top)
+
+
+def test_match_exact_collision_is_ambiguous_not_an_arbitrary_pick():
+    cands = [StackCandidate("a", "Морфиды"), StackCandidate("b", "Морфиды")]
+    result = match_stack_name("морфиды", cands)
+    assert result.status == "ambiguous" and result.ref is None
+    assert result.alternatives == (("a", 100.0), ("b", 100.0))
+
+
+def test_match_unknown_below_threshold_or_empty():
+    cands = _name_candidates()
+    low = match_stack_name("Абракадабра", cands)
+    assert low.status == "unknown" and low.ref is None
+    assert low.score < 88.0
+    assert low.alternatives  # informative even when unknown
+    assert match_stack_name("", cands).status == "unknown"
+    assert match_stack_name("Кува", cands).status == "unknown"
+    assert match_stack_name("Что-то", []).status == "unknown"
+    # a single OCR-noise character never fuzzy-matches a long candidate name
+    assert match_stack_name("м", cands).status == "unknown"
+
+
+def test_candidate_validation_and_coercion():
+    cand = StackCandidate("  ref  ", "  Name  ", aliases=" Alias ")
+    assert cand.ref == "ref" and cand.name == "Name"
+    assert cand.aliases == ("Alias",) and cand.section == "stack"
+    with pytest.raises(ValueError):
+        StackCandidate("", "Name")
+    with pytest.raises(ValueError):
+        StackCandidate("ref", "   ")
+    with pytest.raises(ValueError):
+        StackCandidate("ref", "Name", aliases=(1,))  # type: ignore[arg-type]
+
+    coerced = coerce_scan_candidates(
+        [{"ref": "r", "name": "Name", "aliases": ["Alias"]}]
+    )
+    assert coerced == (StackCandidate("r", "Name", aliases=("Alias",)),)
+    with pytest.raises(ValueError):
+        coerce_scan_candidates([StackCandidate("r", "Name", section="equip")])
+    with pytest.raises(ValueError):
+        coerce_scan_candidates([StackCandidate("r", "A"), StackCandidate("r", "B")])
+    with pytest.raises(ValueError):
+        coerce_scan_candidates("not-a-list")
+    with pytest.raises(ValueError):
+        coerce_scan_candidates(None)
+    many = [StackCandidate(f"r{i}", f"n{i}") for i in range(MAX_SCAN_CANDIDATES + 1)]
+    with pytest.raises(ValueError, match="too many candidates"):
+        coerce_scan_candidates(many)
+    with pytest.raises(ValueError):
+        match_stack_name("x", [StackCandidate("r", "n", section="equip")])
+
+
+# --------------------------------------------------------------------------- scan with fake OCR
+class _FakeOcr:
+    """One canned result per cell: str, OcrResult, list of lines or an exception."""
+
+    def __init__(self, results):
+        self._results = list(results)
+        self.calls: list[tuple[tuple[int, int], str]] = []
+
+    def recognize(self, image, variant="mask"):
+        self.calls.append((image.size, variant))
+        item = self._results.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        if isinstance(item, OcrResult):
+            return item
+        if isinstance(item, str):
+            return OcrResult(text=item, lines=item.splitlines(), variant=variant)
+        lines = list(item)
+        return OcrResult(
+            text=join_ocr_lines(lines), lines=lines, elapsed_ms=1.0, variant=variant
+        )
+
+
+def _scan_candidates():
+    return _name_candidates()
+
+
+def test_scan_reports_all_cell_statuses_and_never_mutates_the_image():
+    image = Image.new("RGB", (60, 50), (1, 2, 3))
+    before = image.tobytes()
+    grid = InventoryGridGeometry(2, 3, 0, 0, 20, 10)
+    fake = _FakeOcr(
+        [
+            ["Морфиды", "12"],
+            ["Нейроды"],
+            "",
+            ["Орокин", "12"],
+            ["Абракадабра"],
+            RuntimeError("boom"),
+        ]
+    )
+    result = scan_inventory_stacks(image, ocr=fake, candidates=_scan_candidates(), grid=grid)
+
+    assert isinstance(result, InventoryScanResult)
+    assert list(result.summary) == list(SUMMARY_KEYS)
+    assert dict(result.summary) == {
+        "scanned": 6, "empty": 1, "matched": 1, "ambiguous": 1,
+        "unknown": 1, "no_qty": 1, "error": 1,
+    }
+    assert [cell.status for cell in result.cells] == [
+        "matched", "no_qty", "empty", "ambiguous", "unknown", "error",
+    ]
+    matched = result.cells[0]
+    assert (matched.ref, matched.qty, matched.name, matched.score) == (
+        "morphics", 12, "Морфиды", 100.0,
+    )
+    assert matched.match_via == "ocr"
+    assert "Морфиды" in matched.text and "12" in matched.text
+    assert matched.box == (0, 0, 20, 10)
+
+    no_qty = result.cells[1]
+    assert no_qty.ref == "neurodes" and no_qty.qty is None
+    assert no_qty.status == "no_qty"
+
+    assert result.cells[2].text == ""
+    ambiguous = result.cells[3]
+    assert ambiguous.ref is None and ambiguous.qty == 12
+    assert {ref for ref, _score in ambiguous.alternatives[:2]} == {"catalyst", "reactor"}
+    assert result.cells[4].ref is None and result.cells[4].status == "unknown"
+    assert "RuntimeError: boom" in result.cells[5].error
+
+    assert len(result.suggestions) == 1
+    suggestion = result.suggestions[0]
+    assert isinstance(suggestion, ScanSuggestion)
+    assert (suggestion.ref, suggestion.name, suggestion.qty) == ("morphics", "Морфиды", 12)
+    assert suggestion.cell_indices == (0,)
+    assert suggestion.ocr_name == "Морфиды" and suggestion.match_via == "ocr"
+    assert result.suggestion_for("morphics") is suggestion
+    assert result.suggestion_for("unknown") is None
+    assert result.conflicts == ()
+
+    assert len(fake.calls) == 6
+    assert all(variant == "mask" for _size, variant in fake.calls)
+    assert all(size == (20, 10) for size, _variant in fake.calls)
+    assert image.tobytes() == before  # the screenshot is never modified
+
+    # frozen dataclasses
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        matched.qty = 99  # type: ignore[misc]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        result.suggestions = ()  # type: ignore[misc]
+
+
+def test_scan_accepts_a_plain_callable_and_uses_ocr_lines():
+    image = Image.new("RGB", (20, 20))
+    grid = InventoryGridGeometry(1, 1, 0, 0, 20, 20)
+    seen: list[tuple[int, int]] = []
+
+    def callable_ocr(crop):
+        seen.append(crop.size)
+        return OcrResult(text="Morphics x4", lines=["Morphics", "x4"])
+
+    result = scan_inventory_stacks(
+        image, ocr=callable_ocr, candidates=_scan_candidates(), grid=grid
+    )
+    assert seen == [(20, 20)]
+    assert [(s.ref, s.qty) for s in result.suggestions] == [("morphics", 4)]
+    assert result.summary["matched"] == 1
+
+    # callable returning a plain multi-line string is accepted too
+    string_callable = lambda _crop: "Neurodes\nx3"  # noqa: E731
+    result = scan_inventory_stacks(
+        image, ocr=string_callable, candidates=_scan_candidates(), grid=grid
+    )
+    assert [(s.ref, s.qty) for s in result.suggestions] == [("neurodes", 3)]
+
+
+def test_scan_duplicate_ref_same_qty_collapses_into_one_suggestion():
+    image = Image.new("RGB", (40, 20))
+    grid = InventoryGridGeometry(2, 1, 0, 0, 20, 20)
+    fake = _FakeOcr([["Морфиды", "3"], ["Morphics", "x3"]])
+    result = scan_inventory_stacks(image, ocr=fake, candidates=_scan_candidates(), grid=grid)
+    assert len(result.suggestions) == 1
+    suggestion = result.suggestions[0]
+    assert (suggestion.ref, suggestion.qty) == ("morphics", 3)
+    assert suggestion.cell_indices == (0, 1)
+    assert result.summary["matched"] == 2
+    assert result.conflicts == ()
+
+
+def test_scan_duplicate_ref_conflicting_qty_is_excluded_and_flagged():
+    image = Image.new("RGB", (60, 20))
+    grid = InventoryGridGeometry(3, 1, 0, 0, 20, 20)
+    fake = _FakeOcr([["Морфиды", "3"], ["Morphics", "4"], ["Морфиды", "3"]])
+    result = scan_inventory_stacks(image, ocr=fake, candidates=_scan_candidates(), grid=grid)
+    assert result.suggestions == ()
+    assert result.conflicts == ("morphics",)
+    assert result.summary["matched"] == 3  # cells stay matched for transparency
+    assert [cell.qty for cell in result.cells] == [3, 4, 3]
+    assert all(cell.ref == "morphics" for cell in result.cells)
+
+
+def test_scan_ocr_none_lazily_creates_engine_with_clear_error(monkeypatch):
+    import havvframe.vision.ocr as ocr_module
+
+    image = Image.new("RGB", (20, 20))
+    grid = InventoryGridGeometry(1, 1, 0, 0, 20, 20)
+    fake = _FakeOcr([["Морфиды", "2"]])
+    calls: list[bool] = []
+
+    def make_fake():
+        calls.append(True)
+        return fake
+
+    monkeypatch.setattr(ocr_module, "create_ocr", make_fake)
+    result = scan_inventory_stacks(
+        image, candidates=_scan_candidates(), grid=grid, ocr=None
+    )
+    assert calls == [True]
+    assert [(s.ref, s.qty) for s in result.suggestions] == [("morphics", 2)]
+
+    def broken():
+        raise RuntimeError("no OCR runtime")
+
+    monkeypatch.setattr(ocr_module, "create_ocr", broken)
+    with pytest.raises(InventoryScanError, match="OCR engine is unavailable"):
+        scan_inventory_stacks(image, candidates=_scan_candidates(), grid=grid)
+
+
+def test_scan_closes_the_engine_it_created_but_not_a_caller_owned_one(monkeypatch):
+    import havvframe.vision.inventory_scan as scan_module
+    import havvframe.vision.ocr as ocr_module
+
+    image = Image.new("RGB", (20, 20))
+    grid = InventoryGridGeometry(1, 1, 0, 0, 20, 20)
+    created = _FakeOcr([["Морфиды", "2"]])
+    created_closed: list[str] = []
+    created.close = lambda: created_closed.append("owned")  # type: ignore[attr-defined]
+    monkeypatch.setattr(ocr_module, "create_ocr", lambda: created)
+    result = scan_inventory_stacks(image, candidates=_scan_candidates(), grid=grid)
+    assert result.suggestions[0].qty == 2
+    assert created_closed == ["owned"]
+
+    # A caller-supplied engine belongs to the caller: never closed here.
+    caller = _FakeOcr([["Морфиды", "2"]])
+    caller_closed: list[str] = []
+    caller.close = lambda: caller_closed.append("caller")  # type: ignore[attr-defined]
+    scan_inventory_stacks(
+        image, ocr=caller, candidates=_scan_candidates(), grid=grid
+    )
+    assert caller_closed == []
+
+    # The privately created engine is also closed when the scan body raises.
+    created2 = _FakeOcr([])
+    created2_closed: list[str] = []
+    created2.close = lambda: created2_closed.append("owned2")  # type: ignore[attr-defined]
+    monkeypatch.setattr(ocr_module, "create_ocr", lambda: created2)
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("scan body failed")
+
+    monkeypatch.setattr(scan_module, "_scan_with_ocr", boom)
+    with pytest.raises(RuntimeError, match="scan body failed"):
+        scan_inventory_stacks(image, candidates=_scan_candidates(), grid=grid)
+    assert created2_closed == ["owned2"]
+
+
+def test_scan_validates_inputs_and_default_grid_crops_only_grid_cells():
+    image = Image.new("RGB", (20, 20))
+    with pytest.raises(TypeError):
+        scan_inventory_stacks("not-an-image", ocr=_FakeOcr([]), candidates=[])
+    with pytest.raises(TypeError):
+        scan_inventory_stacks(
+            image, ocr=_FakeOcr([]), candidates=[], grid={"columns": 1}  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError):
+        scan_inventory_stacks(
+            image,
+            ocr=_FakeOcr([]),
+            candidates=[StackCandidate("r", "n", section="equip")],
+        )
+
+    # grid=None uses the preliminary default geometry, one OCR call per cell
+    class _CountOcr:
+        def __init__(self):
+            self.calls = 0
+
+        def recognize(self, _image, variant="mask"):
+            self.calls += 1
+            return ""
+
+    expected_cells = len(default_stack_grid(20, 20).cell_boxes((20, 20)))
+    counting = _CountOcr()
+    result = scan_inventory_stacks(image, ocr=counting, candidates=_scan_candidates())
+    assert counting.calls == expected_cells
+    assert result.summary["scanned"] == expected_cells
+    assert result.summary["empty"] == expected_cells
+    assert result.suggestions == ()
+
+
+# --------------------------------------------------------------------------- optional icon matching
+def _icon(kind: str) -> Image.Image:
+    image = Image.new("RGB", (48, 34), (18, 22, 30))
+    draw = ImageDraw.Draw(image)
+    if kind == "red":
+        draw.rectangle((4, 6, 44, 26), fill=(235, 60, 50))
+    elif kind == "green":
+        draw.ellipse((8, 3, 40, 29), fill=(60, 220, 90))
+        draw.rectangle((20, 10, 28, 31), fill=(250, 250, 250))
+    elif kind == "blue":
+        for x in range(6, 44, 8):
+            draw.rectangle((x, 4, x + 4, 29), fill=(60, 100, 240))
+    elif kind == "yellow":
+        draw.polygon([(24, 2), (46, 30), (2, 30)], fill=(245, 220, 50))
+    else:  # "purple": unrelated cross
+        draw.line((4, 4, 44, 29), fill=(200, 80, 220), width=5)
+        draw.line((44, 4, 4, 29), fill=(200, 80, 220), width=5)
+    return image
+
+
+_ICONS = {name: _icon(name) for name in ("red", "green", "blue", "yellow", "purple")}
+
+
+def _icon_image(icons, *, cell=48, pad=5, gap=10):
+    width = pad + len(icons) * cell + (len(icons) - 1) * gap + pad
+    height = pad + cell + pad
+    image = Image.new("RGB", (width, height), (0, 0, 0))
+    for i, icon in enumerate(icons):
+        if icon is not None:
+            image.paste(icon, (pad + i * (cell + gap), pad))
+    grid = InventoryGridGeometry(len(icons), 1, pad, pad, cell, cell, gap, 0)
+    return image, grid
+
+
+def test_icon_index_exact_noisy_no_match_and_ambiguity():
+    index = IconTemplateIndex(
+        {"red": _ICONS["red"], "green": _ICONS["green"], "blue": _ICONS["blue"]}
+    )
+    match = index.match(_ICONS["red"])
+    assert match.key == "red" and match.distance == 0.0
+    assert match.alternatives[0] == ("red", 0.0)
+    assert tuple(match)[0] == "red"  # NamedTuple: (key, distance, alternatives)
+
+    noisy = _ICONS["red"].copy()
+    noisy.putpixel((10, 10), (230, 60, 50))
+    assert index.match(noisy).key == "red"
+
+    unrelated = index.match(_ICONS["yellow"])
+    assert unrelated.key is None
+    assert unrelated.distance > index.max_distance
+    assert {key for key, _distance in unrelated.alternatives} <= {"red", "green", "blue"}
+
+    duplicate = IconTemplateIndex({"a": _ICONS["red"], "b": _ICONS["red"].copy()})
+    tied = duplicate.match(_ICONS["red"])
+    assert tied.key is None and tied.distance == 0.0
+    assert [key for key, _distance in tied.alternatives[:2]] == ["a", "b"]
+
+    empty = IconTemplateIndex({})
+    assert tuple(empty.match(_ICONS["red"])) == (None, 1.0, ())
+
+    with pytest.raises(TypeError):
+        IconTemplateIndex({"bad": "not-an-image"})  # type: ignore[dict-item]
+    with pytest.raises(ValueError):
+        IconTemplateIndex({" ": _ICONS["red"]})
+    with pytest.raises(TypeError):
+        index.match("not-an-image")  # type: ignore[arg-type]
+
+
+def test_extract_icon_region_uses_the_top_fraction():
+    cell = Image.new("RGB", (48, 48), (1, 2, 3))
+    region = extract_icon_region(cell)
+    assert region.size == (48, int(round(48 * ICON_REGION_FRACTION)))
+    assert extract_icon_region(cell, 1.0).size == (48, 48)
+    for bad in (0, -0.1, 1.5, True):
+        with pytest.raises(ValueError):
+            extract_icon_region(cell, bad)  # type: ignore[arg-type]
+
+
+def _icon_candidates():
+    return [
+        StackCandidate("catalyst", "Орокин Катализатор", aliases=("Orokin Catalyst",)),
+        StackCandidate("reactor", "Орокин Реактор", aliases=("Orokin Reactor",)),
+        StackCandidate("morphics", "Морфиды", aliases=("Morphics",)),
+    ]
+
+
+def test_icon_disambiguates_ambiguous_ocr_and_reads_icon_only_quantities():
+    index = IconTemplateIndex(
+        {"catalyst": _ICONS["red"], "reactor": _ICONS["green"]}
+    )
+    image, grid = _icon_image([_ICONS["red"], _ICONS["green"]])
+    fake = _FakeOcr([["Орокин", "x2"], "12"])
+    result = scan_inventory_stacks(
+        image, ocr=fake, candidates=_icon_candidates(), grid=grid, icon_index=index
+    )
+    assert [cell.status for cell in result.cells] == ["matched", "matched"]
+    disambiguated = result.cells[0]
+    assert (disambiguated.ref, disambiguated.qty, disambiguated.match_via) == (
+        "catalyst", 2, "icon",
+    )
+    assert {ref for ref, _score in disambiguated.alternatives[:2]} == {
+        "catalyst", "reactor",
+    }
+    icon_only = result.cells[1]
+    assert (icon_only.ref, icon_only.qty, icon_only.match_via) == (
+        "reactor", 12, "icon",
+    )
+    assert icon_only.name == ""  # OCR read only the quantity line
+    assert {(s.ref, s.qty) for s in result.suggestions} == {("catalyst", 2), ("reactor", 12)}
+
+
+def test_icon_only_cell_without_quantity_is_no_qty_not_a_suggestion():
+    index = IconTemplateIndex({"catalyst": _ICONS["red"], "reactor": _ICONS["green"]})
+    image, grid = _icon_image([_ICONS["red"]])
+    fake = _FakeOcr([""])
+    result = scan_inventory_stacks(
+        image, ocr=fake, candidates=_icon_candidates(), grid=grid, icon_index=index
+    )
+    assert result.suggestions == ()
+    cell = result.cells[0]
+    assert cell.status == "no_qty"
+    assert cell.ref == "catalyst" and cell.qty is None and cell.match_via == "icon"
+    assert result.summary["no_qty"] == 1 and result.summary["matched"] == 0
+
+
+def test_ocr_match_wins_over_a_different_confident_icon():
+    index = IconTemplateIndex({"catalyst": _ICONS["red"], "reactor": _ICONS["green"]})
+    image, grid = _icon_image([_ICONS["red"]])
+    fake = _FakeOcr([["Морфиды", "7"]])
+    result = scan_inventory_stacks(
+        image, ocr=fake, candidates=_icon_candidates(), grid=grid, icon_index=index
+    )
+    cell = result.cells[0]
+    assert cell.status == "matched" and cell.ref == "morphics" and cell.qty == 7
+    assert cell.match_via == "ocr"
+    assert cell.icon_key is None  # OCR was primary: the icon was never consulted
+    assert [(s.ref, s.qty) for s in result.suggestions] == [("morphics", 7)]
+
+
+def test_unmatched_icon_or_icon_key_outside_candidates_never_invents_a_ref():
+    index = IconTemplateIndex({"catalyst": _ICONS["red"], "reactor": _ICONS["green"]})
+    # yellow/purple icons have no template: icon-only OCR stays empty...
+    image, grid = _icon_image([_ICONS["yellow"]])
+    fake = _FakeOcr([""])
+    result = scan_inventory_stacks(
+        image, ocr=fake, candidates=_icon_candidates(), grid=grid, icon_index=index
+    )
+    assert result.cells[0].status == "empty"
+    assert result.cells[0].icon_key is None
+    assert result.suggestions == ()
+    # ...and a quantity-only cell with an unknown icon stays unknown (no ref).
+    fake = _FakeOcr(["12"])
+    result = scan_inventory_stacks(
+        image, ocr=fake, candidates=_icon_candidates(), grid=grid, icon_index=index
+    )
+    assert result.cells[0].status == "unknown"
+    assert result.cells[0].ref is None and result.cells[0].qty == 12
+    assert result.suggestions == ()
+
+    # a confident icon whose key is not a candidate ref is never proposed
+    foreign = IconTemplateIndex({"not_a_candidate": _ICONS["blue"]})
+    image, grid = _icon_image([_ICONS["blue"]])
+    fake = _FakeOcr(["12"])
+    result = scan_inventory_stacks(
+        image, ocr=fake, candidates=_icon_candidates(), grid=grid, icon_index=foreign
+    )
+    cell = result.cells[0]
+    assert cell.status == "unknown" and cell.ref is None
+    assert cell.icon_key == "not_a_candidate"
+    assert result.suggestions == ()
+
+
+def test_icon_ambiguous_different_from_ocr_alternatives_does_not_decide():
+    index = IconTemplateIndex(
+        {"catalyst": _ICONS["red"], "reactor": _ICONS["green"], "morphics": _ICONS["blue"]}
+    )
+    image, grid = _icon_image([_ICONS["blue"]])  # icon says morphics
+    fake = _FakeOcr([["Орокин", "x2"]])  # OCR is ambiguous between catalyst/reactor
+    result = scan_inventory_stacks(
+        image, ocr=fake, candidates=_icon_candidates(), grid=grid, icon_index=index
+    )
+    cell = result.cells[0]
+    assert cell.status == "ambiguous" and cell.ref is None
+    assert cell.icon_key == "morphics"
+    assert cell.qty == 2
+    assert result.suggestions == ()

@@ -12,6 +12,14 @@ Optimistic concurrency: the token read at open becomes stale as soon as LedgerX
 changes.  On a conflict/DB error the draft is kept, a message is shown and the
 user can refresh the token explicitly («Обновить и проверить снова»); there is no
 automatic retry.  Closing the dialog or switching away from LedgerX invalidates it.
+
+The optional «Сканировать экран (OCR)» action asks the controller for a background
+screen capture + OCR scan of the visible stack grid.  It is only a suggestion
+source: the result may prefill draft quantities for existing rows of the current
+positive stack token, never adds/removes rows, and never commits.  Rows the user
+edited manually in this dialog (before or during the scan) are skipped and
+counted in the status label.  Late results for an old token, a closed dialog or
+an explicit refresh are ignored; the scan itself runs outside the UI thread.
 """
 from __future__ import annotations
 
@@ -38,6 +46,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..inventory.ledger import STACK_RECONCILE_MAX_QTY
+from ..vision.inventory_scan import SCAN_GRID_ENV, StackCandidate
 from . import theme
 from .dialogs import _DIALOG_FULL_STYLE, _kicker, _rule
 
@@ -99,6 +108,18 @@ class StackReconcileDialog(QDialog):
         self._applying = False
         self._closed = False
         self._result: Optional[dict[str, Any]] = None
+        #: the current token is stale until an explicit refresh succeeds
+        self._needs_refresh = False
+        #: assisted OCR/icon scan (worker on the controller; latest-wins token)
+        self._scan_supported = False
+        self._scan_inflight = False
+        self._scan_token: Optional[int] = None
+        self._scan_early: dict[int, tuple[str, Any]] = {}
+        self._scan_request_values: dict[str, int] = {}
+        self._scan_prefilling = False
+        #: controller scan signals we connected to (disconnected on close/done)
+        self._scan_signal_done: Any = None
+        self._scan_signal_failed: Any = None
         #: controller signal we connected to (disconnected on close/done)
         self._inv_signal: Any = None
         self.setWindowTitle("Сверить стеки")
@@ -113,7 +134,9 @@ class StackReconcileDialog(QDialog):
                 self._inv_signal = sig
         except Exception:  # noqa: BLE001 - fake controllers in tests may lack the signal
             pass
+        self._connect_scan_signals()
         self._load_initial()
+        self._update_scan_controls()
 
     # ------------------------------------------------------------------ build
     def _build(self) -> None:
@@ -179,6 +202,20 @@ class StackReconcileDialog(QDialog):
         self._readonly_label.setWordWrap(True)
         self._readonly_label.setVisible(False)
         root.addWidget(self._readonly_label)
+
+        scan_row = QHBoxLayout()
+        scan_row.setSpacing(8)
+        self._btn_scan = QPushButton("Сканировать экран (OCR)")
+        self._btn_scan.setObjectName("ghost")
+        self._btn_scan.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_scan.setEnabled(False)
+        self._btn_scan.clicked.connect(self._on_scan_clicked)
+        scan_row.addWidget(self._btn_scan)
+        self._scan_label = QLabel("")
+        self._scan_label.setObjectName("hint")
+        self._scan_label.setWordWrap(True)
+        scan_row.addWidget(self._scan_label, 1)
+        root.addLayout(scan_row)
 
         root.addWidget(_rule(soft=True))
 
@@ -263,22 +300,30 @@ class StackReconcileDialog(QDialog):
         self._apply_payload(self._open(), keep_targets=None)
 
     def _apply_payload(self, payload: Any, keep_targets: Optional[dict[str, int]]) -> bool:
+        if self._scan_inflight or self._scan_token is not None:
+            self._cancel_scan()
+            self._scan_early.clear()
+            self._set_scan_status("")
         if not isinstance(payload, Mapping) or not payload.get("ok"):
             error = ""
             if isinstance(payload, Mapping):
                 error = str(payload.get("error") or "")
             self._token = None
+            self._needs_refresh = True
             self._show_error(error or "Сверка стеков недоступна")
             self._btn_apply.setEnabled(False)
             self._btn_refresh.setVisible(True)
             self._update_counters()
+            self._update_scan_controls()
             return False
         token = payload.get("token")
         if not isinstance(token, Mapping):
             self._token = None
+            self._needs_refresh = True
             self._show_error("Повреждённый токен сверки")
             self._btn_apply.setEnabled(False)
             self._btn_refresh.setVisible(True)
+            self._update_scan_controls()
             return False
         self._token = dict(token)
         token_rows = token.get("rows") if isinstance(token.get("rows"), Mapping) else {}
@@ -320,11 +365,13 @@ class StackReconcileDialog(QDialog):
             }
         self._rebuild_table(new_base, keep_targets or {})
         self._conflict = False
+        self._needs_refresh = False
         self._show_error("")
         self._btn_refresh.setVisible(False)
         self._btn_apply.setEnabled(True)
         self._apply_filter()
         self._update_counters()
+        self._update_scan_controls()
         return True
 
     def _rebuild_table(
@@ -332,6 +379,9 @@ class StackReconcileDialog(QDialog):
     ) -> None:
         old_meta = dict(self._base_meta)
         old_added = set(self._draft_added)
+        old_dirty = {
+            ref: bool(info.get("dirty")) for ref, info in self._row_info.items()
+        }
         self._table.setRowCount(0)
         self._row_info = {}
         for ref, info in base.items():
@@ -382,6 +432,10 @@ class StackReconcileDialog(QDialog):
                 new_added.add(ref)
         self._base_meta = new_meta
         self._draft_added = new_added
+        # An explicit refresh rebases the numbers but keeps manual-edit marks:
+        # a later OCR scan must not silently overwrite quantities the user typed.
+        for ref, info in self._row_info.items():
+            info["dirty"] = old_dirty.get(ref, False)
         self._update_counters()
 
     # ------------------------------------------------------------------ rows
@@ -467,6 +521,9 @@ class StackReconcileDialog(QDialog):
             "new": bool(new),
             "readonly": read_only,
             "delta_item": delta_item,
+            "name_item": name_item,
+            "tooltip_base": tip,
+            "dirty": False,
         }
         self._update_row_delta(ref)
 
@@ -495,6 +552,8 @@ class StackReconcileDialog(QDialog):
         info = self._row_info.get(ref)
         if info is None:
             return
+        if not self._scan_prefilling:
+            info["dirty"] = True
         self._update_row_delta(ref)
         self._update_counters()
 
@@ -637,6 +696,374 @@ class StackReconcileDialog(QDialog):
             except Exception:  # noqa: BLE001
                 pass
 
+    # ------------------------------------------------------------------ assisted OCR scan
+    def _connect_scan_signals(self) -> None:
+        start = getattr(self._controller, "start_inventory_stack_scan", None)
+        done = getattr(self._controller, "inventory_scan_done", None)
+        failed = getattr(self._controller, "inventory_scan_failed", None)
+        if not (callable(start) and done is not None and failed is not None):
+            return
+        try:
+            done.connect(self._on_scan_done)
+            self._scan_signal_done = done
+            failed.connect(self._on_scan_failed)
+            self._scan_signal_failed = failed
+        except Exception:  # noqa: BLE001 - old/fake controllers may lack the signals
+            self._disconnect_scan_signals()
+            return
+        self._scan_supported = True
+
+    def _disconnect_scan_signals(self) -> None:
+        for attr, handler in (
+            ("_scan_signal_done", self._on_scan_done),
+            ("_scan_signal_failed", self._on_scan_failed),
+        ):
+            sig = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if sig is None:
+                continue
+            try:
+                sig.disconnect(handler)
+            except Exception:  # noqa: BLE001 - already disconnected / deleted
+                pass
+        self._scan_supported = False
+
+    def _scan_candidates(self) -> list[StackCandidate]:
+        """Only positive rows of the *current* session token may be proposed."""
+        token = self._token
+        if not isinstance(token, Mapping):
+            return []
+        rows = token.get("rows")
+        if not isinstance(rows, Mapping):
+            return []
+        out: list[StackCandidate] = []
+        for ref_raw, qty_raw in rows.items():
+            if isinstance(qty_raw, bool):
+                continue
+            try:
+                qty = int(qty_raw)
+            except (TypeError, ValueError):
+                continue
+            if qty <= 0:
+                continue
+            ref = str(ref_raw or "").strip()
+            if not ref:
+                continue
+            info = self._row_info.get(ref) or self._base_meta.get(ref) or {}
+            name = str(info.get("name") or "").strip() or (
+                ref.rsplit("/", 1)[-1] or "Неизвестный предмет"
+            )
+            en_name = str(info.get("en_name") or "").strip()
+            aliases = (en_name,) if en_name and en_name != name else ()
+            try:
+                out.append(
+                    StackCandidate(ref=ref, name=name, aliases=aliases, section="stack")
+                )
+            except ValueError:
+                continue
+        return out
+
+    def _set_scan_status(self, text: str, *, error: bool = False) -> None:
+        self._scan_label.setText(str(text or ""))
+        if error:
+            self._scan_label.setStyleSheet(
+                f"color: {theme.RED}; font-family: {theme.STACK_BODY}; font-size: 12px;"
+                " background: transparent;"
+            )
+        else:
+            self._scan_label.setStyleSheet("")
+
+    def _update_scan_controls(self) -> None:
+        btn = getattr(self, "_btn_scan", None)
+        if btn is None:
+            return
+        if not self._scan_supported:
+            btn.setEnabled(False)
+            btn.setToolTip("Сканирование экрана недоступно в этом контроллере.")
+            if not self._scan_label.text():
+                self._set_scan_status("Сканирование экрана недоступно.")
+            return
+        can = bool(
+            not self._closed
+            and not self._scan_inflight
+            and not self._needs_refresh
+            and self._token is not None
+        )
+        btn.setEnabled(can)
+        btn.setToolTip(
+            "Снять экран и распознать видимые стеки (OCR, необязательные иконки). "
+            f"Геометрию сетки задаёт {SCAN_GRID_ENV}; по умолчанию — "
+            "предварительная пропорциональная сетка. Значения только подставляются "
+            "в черновик; проверьте их и нажмите «Применить»."
+        )
+
+    def _on_scan_clicked(self) -> None:
+        if (
+            self._closed
+            or self._applying
+            or self._scan_inflight
+            or not self._scan_supported
+        ):
+            return
+        if self._token is None or self._needs_refresh:
+            self._set_scan_status(
+                "Сканирование недоступно: сначала обновите данные сверки.", error=True
+            )
+            return
+        fn = getattr(self._controller, "start_inventory_stack_scan", None)
+        if not callable(fn):
+            return
+        candidates = self._scan_candidates()
+        if not candidates:
+            self._set_scan_status(
+                "Нет положительных строк стеков для сканирования.", error=True
+            )
+            return
+        self._scan_early.clear()
+        self._scan_inflight = True
+        self._scan_token = None
+        self._scan_request_values = {
+            ref: int(info["spin"].value())
+            for ref, info in self._row_info.items()
+            if info.get("spin") is not None
+        }
+        self._set_scan_status("Сканирую экран…")
+        self._update_scan_controls()
+        start_error = ""
+        try:
+            raw_token = fn(candidates)
+        except Exception as exc:  # noqa: BLE001
+            raw_token = 0
+            start_error = (
+                f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            )
+        try:
+            token = int(raw_token)
+        except (TypeError, ValueError):
+            token = 0
+        if self._closed:
+            if token > 0:
+                self._cancel_scan_at_controller(token)
+            return
+        if token <= 0:
+            self._scan_inflight = False
+            self._scan_token = None
+            self._scan_early.clear()
+            self._scan_request_values = {}
+            self._set_scan_status(
+                "Не удалось запустить сканирование экрана"
+                + (f": {start_error}" if start_error else "."),
+                error=True,
+            )
+            self._update_scan_controls()
+            return
+        self._scan_token = token
+        early = self._scan_early.pop(token, None)
+        self._scan_early.clear()
+        if early is not None:
+            self._accept_scan_signal(early[0], token, early[1])
+
+    def _cancel_scan_at_controller(self, token: int) -> None:
+        fn = getattr(self._controller, "cancel_inventory_stack_scan", None)
+        if callable(fn):
+            try:
+                fn(int(token))
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _cancel_scan(self) -> None:
+        token = self._scan_token
+        had_work = self._scan_inflight or token is not None
+        self._scan_token = None
+        self._scan_inflight = False
+        self._scan_early.clear()
+        self._scan_request_values = {}
+        if token is not None:
+            self._cancel_scan_at_controller(token)
+        elif had_work:
+            fn = getattr(self._controller, "cancel_inventory_stack_scan", None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _on_scan_done(self, token: Any, result: Any) -> None:
+        if self._closed:
+            return
+        try:
+            tok = int(token)
+        except (TypeError, ValueError):
+            return
+        self._accept_scan_signal("done", tok, result)
+
+    def _on_scan_failed(self, token: Any, message: Any) -> None:
+        if self._closed:
+            return
+        try:
+            tok = int(token)
+        except (TypeError, ValueError):
+            return
+        self._accept_scan_signal("failed", tok, str(message or ""))
+
+    def _accept_scan_signal(self, kind: str, token: int, payload: Any) -> None:
+        if self._closed:
+            return
+        if self._scan_token is None:
+            if self._scan_inflight:
+                # A fake/in-process controller may emit before start() returns
+                # its token; remember it and consume it after the token is known.
+                self._scan_early[token] = (kind, payload)
+            return
+        if token != self._scan_token:
+            return
+        self._scan_token = None
+        self._scan_inflight = False
+        self._scan_early.clear()
+        try:
+            try:
+                if kind == "done":
+                    self._apply_scan_result(payload)
+                else:
+                    self._set_scan_status(
+                        "Не удалось просканировать экран: "
+                        + (str(payload) or "неизвестная ошибка"),
+                        error=True,
+                    )
+            except Exception:  # noqa: BLE001 - a malformed result must not crash the dialog
+                self._set_scan_status(
+                    "Не удалось обработать результат сканирования — "
+                    "проверьте черновик вручную.",
+                    error=True,
+                )
+        finally:
+            self._scan_request_values = {}
+            self._update_scan_controls()
+
+    @staticmethod
+    def _suggestion_field(suggestion: Any, name: str, default: Any = None) -> Any:
+        if isinstance(suggestion, Mapping):
+            return suggestion.get(name, default)
+        return getattr(suggestion, name, default)
+
+    def _apply_scan_result(self, result: Any) -> None:
+        if self._closed or self._needs_refresh or self._token is None:
+            if self._needs_refresh:
+                self._set_scan_status(
+                    "Данные сверки устарели — обновите и повторите сканирование.",
+                    error=True,
+                )
+            return
+        summary = getattr(result, "summary", None)
+        suggestions = getattr(result, "suggestions", None)
+        if not isinstance(summary, Mapping) or suggestions is None:
+            self._set_scan_status(
+                "Сканер вернул некорректный результат — черновик не изменён.", error=True
+            )
+            return
+        try:
+            suggestion_list = list(suggestions)
+        except TypeError:
+            suggestion_list = []
+        token = self._token
+        token_rows = token.get("rows") if isinstance(token, Mapping) else None
+        if not isinstance(token_rows, Mapping):
+            token_rows = {}
+        applied = 0
+        skipped_dirty = 0
+        seen: set[str] = set()
+        for suggestion in suggestion_list:
+            ref = self._suggestion_field(suggestion, "ref")
+            raw_qty = self._suggestion_field(suggestion, "qty")
+            if not isinstance(ref, str) or not ref or ref in seen:
+                continue
+            if isinstance(raw_qty, bool):
+                continue
+            try:
+                qty = int(raw_qty)
+            except (TypeError, ValueError):
+                continue
+            if qty <= 0:
+                continue
+            # Only rows of the positive stack book map may ever be prefilled:
+            # unmatched/ambiguous/unseen refs never add or zero anything.
+            if ref not in token_rows:
+                continue
+            base_raw = token_rows.get(ref)
+            if isinstance(base_raw, bool):
+                continue
+            try:
+                base_qty = int(base_raw)
+            except (TypeError, ValueError):
+                continue
+            if base_qty <= 0:
+                continue
+            info = self._row_info.get(ref)
+            if info is None:
+                continue
+            spin = info.get("spin")
+            if spin is None:
+                continue
+            seen.add(ref)
+            current = int(spin.value())
+            if info.get("dirty") or current != int(
+                self._scan_request_values.get(ref, current)
+            ):
+                skipped_dirty += 1
+                continue
+            if qty > int(spin.maximum()):
+                continue
+            self._scan_prefilling = True
+            try:
+                spin.setValue(qty)
+            finally:
+                self._scan_prefilling = False
+            applied += 1
+            self._mark_row_scanned(info, suggestion)
+        conflicts = getattr(result, "conflicts", ()) or ()
+        try:
+            conflict_count = len(conflicts)
+        except TypeError:
+            conflict_count = 0
+
+        def count(key: str) -> int:
+            try:
+                return int(summary.get(key) or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        text = (
+            f"OCR: распознано ячеек {count('scanned')}, пусто {count('empty')}, "
+            f"совпало {count('matched')}, неоднозначно {count('ambiguous')}, "
+            f"неизвестно {count('unknown')}, без количества {count('no_qty')}, "
+            f"ошибок {count('error')}. Подставлено строк: {applied}; "
+            f"пропущено (изменены вручную): {skipped_dirty}."
+        )
+        if conflict_count:
+            text += f" Противоречивые дубли: {conflict_count} — эти строки не изменены."
+        text += " Значения — предложение OCR, проверьте и нажмите «Применить»."
+        self._set_scan_status(text)
+
+    def _mark_row_scanned(self, info: dict[str, Any], suggestion: Any) -> None:
+        """Append the OCR evidence to the row tooltip (optional, display only)."""
+        item = info.get("name_item")
+        if item is None:
+            return
+        try:
+            raw_name = str(
+                self._suggestion_field(suggestion, "ocr_name", "") or ""
+            ).strip()
+            via = str(self._suggestion_field(suggestion, "match_via", "") or "")
+            score = self._suggestion_field(suggestion, "score", None)
+            base_tip = str(info.get("tooltip_base") or "")
+            label = "OCR (иконка)" if via == "icon" else "OCR"
+            tip = f"{base_tip}\n{label}: {raw_name or '—'}"
+            if isinstance(score, (int, float)) and not isinstance(score, bool):
+                tip += f" · {float(score):.0f}%"
+            item.setToolTip(tip)
+        except Exception:  # noqa: BLE001 - tooltip is cosmetic only
+            pass
+
     # ------------------------------------------------------------------ commit / conflicts
     def _show_error(self, text: str) -> None:
         text = str(text or "")
@@ -651,6 +1078,11 @@ class StackReconcileDialog(QDialog):
     def _submit(self) -> None:
         if self._applying or self._token is None:
             return
+        if self._scan_inflight:
+            # The commit consumes the token: a scan that would prefill this
+            # draft afterwards is no longer relevant.
+            self._cancel_scan()
+            self._set_scan_status("")
         fn = getattr(self._controller, "stack_reconcile_commit", None)
         if not callable(fn):
             self._conflict = False
@@ -684,11 +1116,18 @@ class StackReconcileDialog(QDialog):
         self._show_error(error)
         self._btn_refresh.setVisible(True)
         self._btn_apply.setEnabled(False)
+        self._needs_refresh = True
         self._update_counters()
+        self._update_scan_controls()
 
     def _refresh_current_token(self) -> None:
         if self._applying:
             return
+        if self._scan_inflight or self._scan_token is not None:
+            # Refresh can fail before _apply_payload; cancel the in-flight scan
+            # here too so its late result can never fill a stale draft.
+            self._cancel_scan()
+            self._set_scan_status("")
         keep = self._targets()
         payload = self._open()
         if not isinstance(payload, Mapping) or not payload.get("ok"):
@@ -698,6 +1137,8 @@ class StackReconcileDialog(QDialog):
             self._conflict = False
             self._show_error(error or "Не удалось обновить данные сверки")
             self._btn_apply.setEnabled(False)
+            self._needs_refresh = True
+            self._update_scan_controls()
             return
         ok = self._apply_payload(payload, keep_targets=keep)
         if ok and self._error_label.text():
@@ -733,6 +1174,7 @@ class StackReconcileDialog(QDialog):
 
     def _disconnect_controller(self) -> None:
         """Drop the controller.inventory_changed connection (closing must not leak)."""
+        self._disconnect_scan_signals()
         sig = self._inv_signal
         self._inv_signal = None
         if sig is None:
@@ -744,10 +1186,12 @@ class StackReconcileDialog(QDialog):
 
     def _cleanup(self) -> None:
         self._closed = True
+        self._cancel_scan()
         self._invalidate_token()
         self._disconnect_controller()
 
     def reject(self) -> None:  # noqa: D401 - QDialog API
+        self._cancel_scan()
         self._invalidate_token()
         super().reject()
 

@@ -56,8 +56,17 @@ from .market.account import MarketAccount, MarketAccountError, validate_orders_l
 from .market.client import MarketClient
 from .market.wf_order_store import WfOrderStore, sale_total
 from .overlay.hud import HudOverlay
+from .vision.inventory_scan import (
+    InventoryScanResult,
+    StackCandidate,
+    coerce_scan_candidates,
+    default_stack_grid,
+    grid_from_env,
+    scan_inventory_stacks,
+)
+from .vision.ocr import create_ocr
 from .vision.reward_parser import RewardRecognizer
-from .vision.screen import ScreenLayout
+from .vision.screen import ScreenLayout, capture_screen
 
 log = logging.getLogger("havvframe.app")
 
@@ -171,6 +180,10 @@ class HavvFrameApp(QObject):
     #: Stage 13: latest background retention preview result (token, payload) for
     #: the dialog; older/closed-dialog previews are dropped (latest-wins).
     ledger_retention_preview_done = Signal(int, object)
+    #: Assisted OCR/icon stack scan finished on the main thread: (token, result).
+    inventory_scan_done = Signal(int, object)
+    #: Assisted OCR/icon stack scan failed on the main thread: (token, message).
+    inventory_scan_failed = Signal(int, str)
 
     # Internal signals used to hop from worker threads to the Qt main thread.
     _ee_event = Signal(object)
@@ -187,6 +200,8 @@ class HavvFrameApp(QObject):
     _db_maintenance_done = Signal(str, bool, str)
     _retention_done = Signal(bool, object)
     _retention_preview_done = Signal(int, object)
+    _inventory_scan_done = Signal(int, object)
+    _inventory_scan_failed = Signal(int, str)
     #: 0.4.0: worker -> main thread for account calls (kind, payload).
     _account_result = Signal(str, object)
 
@@ -385,6 +400,8 @@ class HavvFrameApp(QObject):
         self._report_error = ""
         self._db_ops_busy = False
         self._retention_preview_token = 0
+        #: Assisted OCR/icon stack scan: latest-wins request token.
+        self._inventory_scan_token = 0
         #: Stage 8: the one currently open manual stack-reconcile session (single-use).
         self._stack_reconcile_session: Optional[str] = None
         #: Stage 9: the one currently open manual upgrade/ranks-reconcile session.
@@ -434,6 +451,8 @@ class HavvFrameApp(QObject):
         self._db_maintenance_done.connect(self._handle_db_maintenance_done)
         self._retention_done.connect(self._handle_ledger_retention_done)
         self._retention_preview_done.connect(self._handle_ledger_retention_preview_done)
+        self._inventory_scan_done.connect(self._handle_inventory_stack_scan_done)
+        self._inventory_scan_failed.connect(self._handle_inventory_stack_scan_failed)
 
     # ------------------------------------------------------------------ lifecycle
     def start(self) -> None:
@@ -456,6 +475,7 @@ class HavvFrameApp(QObject):
         self._started = False
         self._selfcheck_token += 1
         self._report_token += 1  # invalidate in-flight report workers
+        self._inventory_scan_token += 1  # invalidate in-flight stack scans
         self._tick_timer.stop()
         self._open_watchdog.stop()
         if self._demo_timer is not None:
@@ -1160,6 +1180,9 @@ class HavvFrameApp(QObject):
         self._equip_reconcile_session = None
         self._profile_reconcile_session = None
         self._foundry_reconcile_session = None
+        # An assisted OCR scan belongs to the LedgerX call that started it: any
+        # late worker result (done or failed) must be dropped after a mode switch.
+        self.cancel_inventory_stack_scan()
         # LedgerX does not read AlecaFrame: stop the watcher while ledgerx is active
         # and start it again on return (only when the app is running and the source
         # allows AlecaFrame).  A repeated same-mode call is a no-op above.
@@ -2227,6 +2250,132 @@ class HavvFrameApp(QObject):
             "changed_count": changed,
             "confirmed_at": result.get("confirmed_at"),
         }
+
+    # ------------------------------------------------------------------ Stage 16: assisted OCR stack scan
+    def start_inventory_stack_scan(self, candidates: Any) -> int:
+        """Start the assisted OCR/icon stack scan in a worker (latest-wins token).
+
+        Returns a positive request token, or 0 when the scan is refused: not in
+        LedgerX mode, shutting down, or an empty/invalid/oversized candidate
+        list.  The worker only captures the primary screen, creates the OCR
+        engine and runs the pure scanner; it never touches the database or
+        widgets, and nothing is committed.  The newest result is delivered on
+        the Qt main thread via ``inventory_scan_done(token, result)``; failures
+        via ``inventory_scan_failed(token, message)``.  A newer request or
+        :meth:`cancel_inventory_stack_scan` invalidates older results.
+        """
+        if self._shutdown or self.inventory_mode() != "ledgerx":
+            return 0
+        try:
+            normalized = coerce_scan_candidates(candidates)
+        except ValueError:
+            return 0
+        if not normalized:
+            return 0
+        self._inventory_scan_token += 1
+        token = self._inventory_scan_token
+
+        def emit_failed(message: str) -> None:
+            if self._shutdown:
+                return
+            try:
+                self._inventory_scan_failed.emit(
+                    token, str(message or "ошибка сканирования")
+                )
+            except RuntimeError:
+                pass
+
+        def work() -> None:
+            try:
+                result = self._inventory_stack_scan_job(normalized)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("inventory stack scan failed: %s", type(exc).__name__)
+                detail = str(exc)
+                emit_failed(f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__)
+                return
+            problem = self._inventory_scan_problem(result)
+            if problem:
+                emit_failed(problem)
+                return
+            if self._shutdown:
+                return
+            try:
+                self._inventory_scan_done.emit(token, result)
+            except RuntimeError:
+                pass
+
+        threading.Thread(
+            target=work, name="havvframe-inventory-scan", daemon=True
+        ).start()
+        return token
+
+    def _inventory_stack_scan_job(
+        self, candidates: tuple[StackCandidate, ...]
+    ) -> InventoryScanResult:
+        """Worker-thread body: capture -> OCR engine -> pure scan (no DB/widgets)."""
+        image = capture_screen()
+        ocr = create_ocr()
+        try:
+            grid = grid_from_env()
+            if grid is None:
+                grid = default_stack_grid(image.width, image.height)
+            return scan_inventory_stacks(
+                image, ocr=ocr, candidates=candidates, grid=grid
+            )
+        finally:
+            close = getattr(ocr, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    @staticmethod
+    def _inventory_scan_problem(result: Any) -> str:
+        """Human-readable reason when a scan result is unusable, else ``''``."""
+        if not isinstance(result, InventoryScanResult):
+            return "Некорректный результат сканирования"
+        summary = result.summary if isinstance(result.summary, Mapping) else {}
+        try:
+            scanned = int(summary.get("scanned") or 0)
+            errors = int(summary.get("error") or 0)
+        except (TypeError, ValueError):
+            scanned, errors = 0, 0
+        if scanned <= 0:
+            return "Сетка сканирования не попадает в изображение (проверьте HAVVFRAME_SCAN_GRID)"
+        if errors >= scanned:
+            detail = next((cell.error for cell in result.cells if cell.error), "")
+            return "OCR не смог обработать ни одной ячейки" + (
+                f": {detail}" if detail else ""
+            )
+        return ""
+
+    def cancel_inventory_stack_scan(self, token: Optional[int] = None) -> None:
+        """Drop the in-flight scan result; optionally only for ``token``.
+
+        Capture/OCR cannot be interrupted; a late worker result is simply
+        ignored.  With ``token`` only the current request (if it matches) is
+        invalidated, so a stale caller cannot cancel a newer scan.
+        """
+        if token is not None and token != self._inventory_scan_token:
+            return
+        self._inventory_scan_token += 1
+
+    def _handle_inventory_stack_scan_done(self, token: int, result: object) -> None:
+        # Main thread (queued from the worker).  Stale results are dropped.
+        if self._shutdown or token != self._inventory_scan_token:
+            return
+        if not isinstance(result, InventoryScanResult):
+            self.inventory_scan_failed.emit(int(token), "Некорректный результат сканирования")
+            return
+        self.inventory_scan_done.emit(int(token), result)
+
+    def _handle_inventory_stack_scan_failed(self, token: int, message: str) -> None:
+        if self._shutdown or token != self._inventory_scan_token:
+            return
+        self.inventory_scan_failed.emit(
+            int(token), str(message or "Не удалось просканировать экран")
+        )
 
     # ------------------------------------------------------------------ Stage 9: manual upgrade/ranks reconcile
     def _upgrade_rows_meta(self, rows: Mapping[str, Any]) -> list[dict[str, Any]]:

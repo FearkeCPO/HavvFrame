@@ -76,6 +76,9 @@ class FakeController:
             tesseract_done = Signal(bool)
             # 0.8.2: bulk hide/cancel of own orders finished (see pages_market._on_bulk_done).
             orders_bulk_done = Signal(object)
+            # Assisted OCR/icon stack scan finished/failed (token, payload).
+            inventory_scan_done = Signal(int, object)
+            inventory_scan_failed = Signal(int, str)
 
         self._qobject = _Signals()
         self._signals = self._qobject
@@ -84,6 +87,8 @@ class FakeController:
         self.selfcheck_checks: list[dict[str, Any]] = []
         self.autodetect_result: Optional[str] = None
         self.selfcheck_calls = 0
+        self.inventory_scan_token = 0
+        self.inventory_scan_candidates: list[Any] = []
 
     # -- signals forwarded to the window/dialog --------------------------------
     @property
@@ -109,6 +114,14 @@ class FakeController:
     @property
     def orders_bulk_done(self):
         return self._signals.orders_bulk_done
+
+    @property
+    def inventory_scan_done(self):
+        return self._signals.inventory_scan_done
+
+    @property
+    def inventory_scan_failed(self):
+        return self._signals.inventory_scan_failed
 
     # -- controller API used by MainWindow -----------------------------------
     def status(self) -> dict[str, Any]:
@@ -332,6 +345,18 @@ class FakeController:
 
     def import_inventory_file(self, path: Any) -> None:
         self.calls.append(("import_inventory_file", str(path)))
+
+    # -- assisted OCR/icon stack scan -----------------------------------------
+    def start_inventory_stack_scan(self, candidates: Any) -> int:
+        self.inventory_scan_token += 1
+        self.inventory_scan_candidates = list(candidates or [])
+        self.calls.append(("start_inventory_stack_scan", self.inventory_scan_candidates))
+        return self.inventory_scan_token
+
+    def cancel_inventory_stack_scan(self, token: Optional[int] = None) -> None:
+        if token is None or int(token) == self.inventory_scan_token:
+            self.inventory_scan_token += 1
+        self.calls.append(("cancel_inventory_stack_scan", token))
 
     # -- helpers ------------------------------------------------------------
     def emit_notice(self, text: str) -> None:

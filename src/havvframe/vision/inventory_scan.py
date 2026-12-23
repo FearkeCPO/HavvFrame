@@ -1,0 +1,990 @@
+"""Assisted OCR/icon inventory scanner for LedgerX stack rows (read-only).
+
+This module is pure: it never touches the database, the UI or the network and
+never writes anything.  The caller supplies a screenshot, an OCR engine (or the
+scanner lazily creates one), the *positive stack rows* it is allowed to propose
+values for, and optional grid geometry + icon templates.  The result is only a
+list of suggestions; confirming them is the job of the existing manual stack
+reconciliation (``StackReconcileDialog`` -> ``stack_reconcile_commit``).
+
+Geometry
+--------
+The inventory grid is not calibrated.  :func:`default_stack_grid` is a
+preliminary proportional guess for the game's inventory screen; real layouts
+should be supplied through ``HAVVFRAME_SCAN_GRID`` (see :func:`parse_grid_spec`)
+or an explicit :class:`InventoryGridGeometry`::
+
+    HAVVFRAME_SCAN_GRID="columns,rows,left,top,cell_width,cell_height,gap_x,gap_y"
+    # gap_x / gap_y are optional and default to 0
+    HAVVFRAME_SCAN_GRID="8,5,154,216,218,108,12,10"
+
+Each cell is cropped from the screenshot and passed to the injected OCR engine
+as ``recognize(crop, variant="mask")`` (or simply ``ocr(crop)`` when the engine
+is a plain callable).  The OCR text is split into lines; the *last* line may be
+a quantity (``12``, ``x12``, ``× 12``, ``1 200``) and is stripped before the
+item name is matched.  Digits inside the item name are never treated as the
+quantity.
+
+Matching
+--------
+Names and aliases of the supplied :class:`StackCandidate` objects are
+normalized (case-fold, ``ё -> е``, Latin OCR look-alikes folded to Cyrillic,
+punctuation/extra spaces) and compared with
+``rapidfuzz.fuzz.WRatio``.  A unique exact normalized match wins; otherwise the
+best score must reach :data:`SCAN_ACCEPT_SCORE` and beat the runner-up by
+:data:`SCAN_AMBIGUITY_MARGIN`.  Otherwise the cell is ``ambiguous`` (a close
+runner-up exists) or ``unknown``.
+
+Icons (optional, uncalibrated)
+------------------------------
+:class:`IconTemplateIndex` is a lightweight average-hash + thumbnail distance
+over synthetic/PIL images.  Its keys must equal candidate refs.  No game
+templates are bundled and the defaults are not calibrated for real screenshots.
+When OCR is ambiguous/unknown (or only a quantity was read), the top region of
+the cell is matched against the index and a confident icon may pick/identify a
+candidate.  OCR still wins whenever it produced a unique match, and an icon
+never supplies a quantity: a suggestion always needs a positive parsed number.
+
+Duplicate cells
+---------------
+Cells that resolve to the same ref with the same positive quantity collapse
+into one suggestion carrying all ``cell_indices``.  If two cells disagree about
+the quantity, the ref is excluded from ``suggestions`` and listed in
+``conflicts`` (the cells stay ``matched`` for transparency).
+"""
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Any, Iterable, Mapping, NamedTuple, Optional
+
+from PIL import Image
+from rapidfuzz import fuzz
+
+from ..core.matching import fold_homoglyphs
+
+__all__ = [
+    "MAX_SCAN_CELLS",
+    "MAX_SCAN_CANDIDATES",
+    "SCAN_GRID_ENV",
+    "SCAN_ACCEPT_SCORE",
+    "SCAN_AMBIGUITY_MARGIN",
+    "ICON_REGION_FRACTION",
+    "SUMMARY_KEYS",
+    "InventoryScanError",
+    "InventoryGridGeometry",
+    "default_stack_grid",
+    "parse_grid_spec",
+    "grid_from_env",
+    "StackCandidate",
+    "StackNameMatch",
+    "ScannedCell",
+    "ScanSuggestion",
+    "InventoryScanResult",
+    "normalize_scan_text",
+    "parse_stack_cell_text",
+    "match_stack_name",
+    "coerce_scan_candidates",
+    "extract_icon_region",
+    "IconMatch",
+    "IconTemplateIndex",
+    "scan_inventory_stacks",
+]
+
+#: Hard cap on the number of grid cells one scan may crop/OCR (5x100 etc.).
+MAX_SCAN_CELLS = 500
+#: Hard cap on the number of candidate rows the scanner accepts.
+MAX_SCAN_CANDIDATES = 2000
+#: Environment variable holding the optional grid calibration spec.
+SCAN_GRID_ENV = "HAVVFRAME_SCAN_GRID"
+#: Minimum fuzzy score (0..100) for a non-exact name match.
+SCAN_ACCEPT_SCORE = 88.0
+#: Minimum lead over the runner-up for a unique fuzzy match.
+SCAN_AMBIGUITY_MARGIN = 5.0
+#: Upper part of a cell (icon area) used for optional icon matching.
+ICON_REGION_FRACTION = 0.7
+#: Keys always present in :attr:`InventoryScanResult.summary`.
+SUMMARY_KEYS = (
+    "scanned", "empty", "matched", "ambiguous", "unknown", "no_qty", "error",
+)
+
+_MAX_MATCH_ALTERNATIVES = 5
+_MIN_FUZZY_QUERY_LEN = 2
+_MAX_ICON_ALTERNATIVES = 3
+
+
+class InventoryScanError(RuntimeError):
+    """The scan could not be set up (e.g. no OCR engine could be created)."""
+
+
+def _plain_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+# --------------------------------------------------------------------------- geometry
+@dataclass(frozen=True)
+class InventoryGridGeometry:
+    """Rectangular grid of inventory cells in screen pixels.
+
+    Validation happens in ``__post_init__``: positive columns/rows/cell sizes,
+    non-negative offsets and gaps, at most :data:`MAX_SCAN_CELLS` cells.
+    """
+
+    columns: int
+    rows: int
+    left: int
+    top: int
+    cell_width: int
+    cell_height: int
+    gap_x: int = 0
+    gap_y: int = 0
+
+    def __post_init__(self) -> None:
+        for name in ("columns", "rows", "cell_width", "cell_height"):
+            value = getattr(self, name)
+            if not _plain_int(value) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer, got {value!r}")
+        for name in ("left", "top", "gap_x", "gap_y"):
+            value = getattr(self, name)
+            if not _plain_int(value) or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+        total = self.columns * self.rows
+        if total > MAX_SCAN_CELLS:
+            raise ValueError(
+                f"grid has {total} cells; the maximum is {MAX_SCAN_CELLS} "
+                f"({self.columns}x{self.rows})"
+            )
+
+    @property
+    def cell_count(self) -> int:
+        return int(self.columns) * int(self.rows)
+
+    def as_dict(self) -> dict[str, int]:
+        return {
+            "columns": self.columns,
+            "rows": self.rows,
+            "left": self.left,
+            "top": self.top,
+            "cell_width": self.cell_width,
+            "cell_height": self.cell_height,
+            "gap_x": self.gap_x,
+            "gap_y": self.gap_y,
+        }
+
+    def cell_boxes(self, image_size: tuple[int, int]) -> list[tuple[int, tuple[int, int, int, int]]]:
+        """Row-major ``(index, (x1, y1, x2, y2))`` boxes clamped to the image.
+
+        Indices are kept stable even when cells fall outside the image; boxes
+        that would be completely outside (or collapse to zero area after
+        clamping) are omitted.
+        """
+        if not isinstance(image_size, (tuple, list)) or len(image_size) != 2:
+            raise ValueError("image_size must be a (width, height) pair")
+        width, height = image_size
+        if not _plain_int(width) or not _plain_int(height) or width <= 0 or height <= 0:
+            raise ValueError(f"image_size must be positive integers, got {image_size!r}")
+        out: list[tuple[int, tuple[int, int, int, int]]] = []
+        index = 0
+        for row in range(self.rows):
+            y1 = self.top + row * (self.cell_height + self.gap_y)
+            y2 = y1 + self.cell_height
+            for col in range(self.columns):
+                x1 = self.left + col * (self.cell_width + self.gap_x)
+                x2 = x1 + self.cell_width
+                cx1, cy1 = max(0, min(width, x1)), max(0, min(height, y1))
+                cx2, cy2 = max(0, min(width, x2)), max(0, min(height, y2))
+                if cx2 > cx1 and cy2 > cy1:
+                    out.append((index, (cx1, cy1, cx2, cy2)))
+                index += 1
+        return out
+
+
+def default_stack_grid(width: int, height: int) -> InventoryGridGeometry:
+    """Preliminary proportional stack-grid guess for a screen size (UNVERIFIED).
+
+    Not calibrated against the game: 8 columns x 5 rows anchored at ~6% from
+    the left and ~15% from the top.  Override with ``HAVVFRAME_SCAN_GRID``.
+    """
+    if not _plain_int(width) or not _plain_int(height) or width <= 0 or height <= 0:
+        raise ValueError(f"screen size must be positive integers, got {width!r}x{height!r}")
+    left = int(round(width * 0.06))
+    top = int(round(height * 0.15))
+    cell_width = max(1, int(round(width * 0.085)))
+    cell_height = max(1, int(round(height * 0.075)))
+    gap_x = max(0, int(round(width * 0.005)))
+    gap_y = max(0, int(round(height * 0.006)))
+    return InventoryGridGeometry(8, 5, left, top, cell_width, cell_height, gap_x, gap_y)
+
+
+def parse_grid_spec(spec: str) -> InventoryGridGeometry:
+    """Parse ``"cols,rows,left,top,cell_w,cell_h[,gap_x[,gap_y]]"``.
+
+    Comma, semicolon and whitespace separators are accepted.  Raises
+    :class:`ValueError` with a message naming ``HAVVFRAME_SCAN_GRID`` for
+    malformed or invalid geometry.
+    """
+    if not isinstance(spec, str):
+        raise ValueError(f"{SCAN_GRID_ENV}: expected a comma-separated string")
+    text = spec.strip()
+    if not text:
+        raise ValueError(
+            f"{SCAN_GRID_ENV}: empty spec; expected "
+            "'columns,rows,left,top,cell_width,cell_height[,gap_x[,gap_y]]'"
+        )
+    tokens = [token for token in re.split(r"[\s,;]+", text) if token]
+    if not 6 <= len(tokens) <= 8:
+        raise ValueError(
+            f"{SCAN_GRID_ENV}: expected 6..8 integers "
+            "'columns,rows,left,top,cell_width,cell_height[,gap_x[,gap_y]]', "
+            f"got {len(tokens)} value(s) in {spec!r}"
+        )
+    try:
+        values = [int(token, 10) for token in tokens]
+    except ValueError:
+        raise ValueError(
+            f"{SCAN_GRID_ENV}: non-integer value in {spec!r}; expected integers only"
+        ) from None
+    values.extend([0] * (8 - len(values)))
+    try:
+        return InventoryGridGeometry(*values)
+    except ValueError as exc:
+        raise ValueError(f"{SCAN_GRID_ENV}: {exc}") from None
+
+
+def grid_from_env(environ: Optional[Mapping[str, str]] = None) -> Optional[InventoryGridGeometry]:
+    """Read and parse ``HAVVFRAME_SCAN_GRID``; ``None`` when unset/blank."""
+    env = os.environ if environ is None else environ
+    raw = env.get(SCAN_GRID_ENV)
+    if raw is None or not str(raw).strip():
+        return None
+    return parse_grid_spec(str(raw))
+
+
+# --------------------------------------------------------------------------- candidates / results
+@dataclass(frozen=True)
+class StackCandidate:
+    """One positive LedgerX stack row the scanner may propose a quantity for."""
+
+    ref: str
+    name: str
+    aliases: tuple[str, ...] = ()
+    section: str = "stack"
+
+    def __post_init__(self) -> None:
+        ref = self.ref.strip() if isinstance(self.ref, str) else ""
+        name = self.name.strip() if isinstance(self.name, str) else ""
+        if not ref:
+            raise ValueError("StackCandidate.ref must be a non-empty string")
+        if not name:
+            raise ValueError("StackCandidate.name must be a non-empty string")
+        aliases = self.aliases
+        if aliases is None:
+            aliases = ()
+        elif isinstance(aliases, str):
+            aliases = (aliases,)
+        try:
+            alias_items = tuple(aliases)
+        except TypeError:
+            raise ValueError("StackCandidate.aliases must be an iterable of strings") from None
+        clean_aliases: list[str] = []
+        for alias in alias_items:
+            if not isinstance(alias, str):
+                raise ValueError("StackCandidate.aliases must contain only strings")
+            stripped = alias.strip()
+            if stripped:
+                clean_aliases.append(stripped)
+        section = self.section.strip() if isinstance(self.section, str) else ""
+        if not section:
+            raise ValueError("StackCandidate.section must be a non-empty string")
+        object.__setattr__(self, "ref", ref)
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "aliases", tuple(clean_aliases))
+        object.__setattr__(self, "section", section)
+
+
+def coerce_scan_candidates(
+    candidates: Any, *, limit: int = MAX_SCAN_CANDIDATES
+) -> tuple[StackCandidate, ...]:
+    """Validate a candidate list (stack section only, unique refs, bounded).
+
+    Accepts :class:`StackCandidate` objects or mappings with ``ref``/``name``/
+    optional ``aliases``/``section``.  Raises :class:`ValueError` for invalid
+    input; an empty list is allowed here (each cell then stays ``unknown``) but
+    the application refuses to start a scan without candidates.
+    """
+    if isinstance(candidates, (str, bytes, Mapping)):
+        raise ValueError("candidates must be an iterable of StackCandidate/mapping")
+    try:
+        items = list(candidates)
+    except TypeError:
+        raise ValueError("candidates must be an iterable of StackCandidate/mapping") from None
+    if limit is not None and len(items) > int(limit):
+        raise ValueError(f"too many candidates: {len(items)} > {int(limit)}")
+    out: list[StackCandidate] = []
+    seen: set[str] = set()
+    for i, item in enumerate(items):
+        if isinstance(item, StackCandidate):
+            cand = item
+        elif isinstance(item, Mapping):
+            try:
+                cand = StackCandidate(
+                    ref=item.get("ref"),  # type: ignore[arg-type]
+                    name=item.get("name"),  # type: ignore[arg-type]
+                    aliases=item.get("aliases") or (),
+                    section=item.get("section") or "stack",
+                )
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"candidates[{i}]: {exc}") from None
+        else:
+            raise ValueError(f"candidates[{i}]: expected StackCandidate or mapping")
+        if str(cand.section).strip().lower() != "stack":
+            raise ValueError(
+                f"candidates[{i}]: section must be 'stack', got {cand.section!r}"
+            )
+        if cand.ref in seen:
+            raise ValueError(f"candidates[{i}]: duplicate ref {cand.ref!r}")
+        seen.add(cand.ref)
+        out.append(cand)
+    return tuple(out)
+
+
+@dataclass(frozen=True)
+class ScannedCell:
+    """Outcome of one grid cell (crop + OCR + optional icon lookup)."""
+
+    index: int
+    box: tuple[int, int, int, int]
+    status: str
+    text: str = ""
+    name: str = ""
+    qty: Optional[int] = None
+    ref: Optional[str] = None
+    score: float = 0.0
+    alternatives: tuple[tuple[str, float], ...] = ()
+    match_via: str = ""
+    icon_key: Optional[str] = None
+    icon_distance: Optional[float] = None
+    error: str = ""
+
+
+@dataclass(frozen=True)
+class ScanSuggestion:
+    """A unique positive quantity proposed for one existing stack ref."""
+
+    ref: str
+    name: str
+    qty: int
+    cell_indices: tuple[int, ...] = ()
+    score: float = 0.0
+    ocr_name: str = ""
+    match_via: str = ""
+
+
+@dataclass(frozen=True)
+class InventoryScanResult:
+    """Pure result of :func:`scan_inventory_stacks` (never applied anywhere)."""
+
+    cells: tuple[ScannedCell, ...] = ()
+    suggestions: tuple[ScanSuggestion, ...] = ()
+    summary: Mapping[str, int] = field(default_factory=dict)
+    conflicts: tuple[str, ...] = ()
+
+    def suggestion_for(self, ref: str) -> Optional[ScanSuggestion]:
+        for suggestion in self.suggestions:
+            if suggestion.ref == ref:
+                return suggestion
+        return None
+
+
+@dataclass(frozen=True)
+class StackNameMatch:
+    """Result of matching one OCR name against the candidates."""
+
+    status: str
+    ref: Optional[str] = None
+    score: float = 0.0
+    alternatives: tuple[tuple[str, float], ...] = ()
+
+
+# --------------------------------------------------------------------------- text parsing
+_WS_RE = re.compile(r"\s+")
+_NON_WORD_RE = re.compile(r"[\W_]+", re.UNICODE)
+_QTY_PREFIX = r"[xXхХ×]\s*"
+_QTY_VALID_RE = re.compile(
+    r"^(?:" + _QTY_PREFIX + r")?(?P<num>\d+|\d{1,3}(?:[ ,\u00a0]\d{3})+)$"
+)
+_QTY_LIKE_RE = re.compile(
+    r"^(?:" + _QTY_PREFIX + r")?[+-]?\d[\d\s.,\u00a0]*[xXхХ×]?$"
+)
+
+
+def normalize_scan_text(value: Any) -> str:
+    """Fold Latin OCR look-alikes, case-fold, ``ё -> е``, strip punctuation."""
+    text = "" if value is None else str(value)
+    text = fold_homoglyphs(text).casefold().replace("ё", "е")
+    text = _NON_WORD_RE.sub(" ", text)
+    return _WS_RE.sub(" ", text).strip()
+
+
+def _normalized_lines(value: Any) -> list[str]:
+    """Get non-empty stripped OCR lines from a string or an OcrResult-like."""
+    raw_lines: Optional[Iterable[Any]] = None
+    if value is not None:
+        if isinstance(value, Mapping):
+            lines_attr = value.get("lines")
+        else:
+            lines_attr = getattr(value, "lines", None)
+        if lines_attr:
+            try:
+                raw_lines = list(lines_attr)
+            except TypeError:
+                raw_lines = None
+    if raw_lines is None:
+        if isinstance(value, str):
+            raw = value
+        else:
+            if isinstance(value, Mapping):
+                text_attr = value.get("text")
+            else:
+                text_attr = getattr(value, "text", None)
+            raw = text_attr if isinstance(text_attr, str) else ("" if value is None else str(value))
+        raw_lines = raw.splitlines()
+    out: list[str] = []
+    for line in raw_lines:
+        clean = " ".join(str(line).replace("\u00a0", " ").split())
+        if clean:
+            out.append(clean)
+    return out
+
+
+def _parse_lines(lines: Iterable[str]) -> tuple[str, Optional[int]]:
+    cleaned = [str(line).strip() for line in lines if str(line).strip()]
+    if not cleaned:
+        return "", None
+    last = cleaned[-1]
+    qty: Optional[int] = None
+    name_lines = cleaned
+    match = _QTY_VALID_RE.fullmatch(last)
+    if match is not None:
+        name_lines = cleaned[:-1]
+        digits = re.sub(r"[ ,\u00a0]", "", match.group("num"))
+        try:
+            value = int(digits)
+        except ValueError:
+            value = 0
+        if value > 0:
+            qty = value
+    elif _QTY_LIKE_RE.fullmatch(last) is not None:
+        # Looks like a quantity but is not a valid positive integer (0, -3,
+        # 12.5, "x", ...): drop it from the name, never guess a number.
+        name_lines = cleaned[:-1]
+    return " ".join(name_lines).strip(), qty
+
+
+def parse_stack_cell_text(text: Any) -> tuple[str, Optional[int]]:
+    """Split OCR text into ``(name, qty|None)``.
+
+    Empty/whitespace text gives ``("", None)``.  Only the *last* non-empty
+    line is considered as a quantity; digits inside the item name stay there.
+    Accepted positive quantity forms: ``12``, ``x12``, ``× 12`` and simple
+    thousands grouping (``1 200``).  A line that looks like a malformed, zero
+    or negative quantity (``0``, ``-3``, ``12.5``, ...) is dropped from the
+    name and yields ``None``; other trailing text stays part of the name with
+    ``qty=None``.  A string or an ``OcrResult``-like object (its ``lines`` win
+    over ``text``) is accepted.
+    """
+    return _parse_lines(_normalized_lines(text))
+
+
+# --------------------------------------------------------------------------- name matching
+def _candidate_keys(candidate: StackCandidate) -> tuple[str, ...]:
+    keys: list[str] = []
+    seen: set[str] = set()
+    for raw in (candidate.name, *candidate.aliases):
+        normalized = normalize_scan_text(raw)
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            keys.append(normalized)
+    return tuple(keys)
+
+
+def _build_name_index(
+    candidates: tuple[StackCandidate, ...],
+) -> tuple[tuple[tuple[StackCandidate, tuple[str, ...]], ...], dict[str, tuple[int, ...]]]:
+    entries: list[tuple[StackCandidate, tuple[str, ...]]] = []
+    exact: dict[str, list[int]] = {}
+    for idx, candidate in enumerate(candidates):
+        keys = _candidate_keys(candidate)
+        entries.append((candidate, keys))
+        for key in keys:
+            exact.setdefault(key, []).append(idx)
+    return tuple(entries), {key: tuple(value) for key, value in exact.items()}
+
+
+def _match_in_index(
+    text: Any,
+    entries: tuple[tuple[StackCandidate, tuple[str, ...]], ...],
+    exact: Mapping[str, tuple[int, ...]],
+    accept: float,
+    margin: float,
+) -> StackNameMatch:
+    query = normalize_scan_text(text)
+    if not query:
+        return StackNameMatch("unknown")
+    hits = exact.get(query)
+    if hits:
+        unique_hits = list(dict.fromkeys(hits))
+        if len(unique_hits) == 1:
+            cand = entries[unique_hits[0]][0]
+            return StackNameMatch("matched", cand.ref, 100.0, ((cand.ref, 100.0),))
+        alternatives = tuple(
+            (entries[i][0].ref, 100.0) for i in unique_hits[:_MAX_MATCH_ALTERNATIVES]
+        )
+        return StackNameMatch("ambiguous", None, 100.0, alternatives)
+    scored: list[tuple[float, int]] = []
+    for idx, (_candidate, keys) in enumerate(entries):
+        best = 0.0
+        for key in keys:
+            score = float(fuzz.WRatio(query, key))
+            if score > best:
+                best = score
+        if best > 0.0:
+            scored.append((best, idx))
+    if not scored:
+        return StackNameMatch("unknown")
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    best_score, best_idx = scored[0]
+    alternatives = tuple(
+        (entries[i][0].ref, round(score, 2)) for score, i in scored[:_MAX_MATCH_ALTERNATIVES]
+    )
+    if len(query) < _MIN_FUZZY_QUERY_LEN or best_score < accept:
+        return StackNameMatch("unknown", None, round(best_score, 2), alternatives)
+    second = scored[1][0] if len(scored) > 1 else 0.0
+    if len(scored) == 1 or (best_score - second) >= margin:
+        ref = entries[best_idx][0].ref
+        return StackNameMatch("matched", ref, round(best_score, 2), alternatives)
+    return StackNameMatch("ambiguous", None, round(best_score, 2), alternatives)
+
+
+def match_stack_name(
+    text: Any,
+    candidates: Any,
+    *,
+    accept: float = SCAN_ACCEPT_SCORE,
+    margin: float = SCAN_AMBIGUITY_MARGIN,
+) -> StackNameMatch:
+    """Match one OCR name against candidate names/aliases.
+
+    Exact normalized matches win; fuzzy matches need ``accept`` and a lead of
+    at least ``margin`` over the runner-up.  Close runner-ups -> ``ambiguous``
+    with ``alternatives``; low scores -> ``unknown``.
+    """
+    if not isinstance(accept, (int, float)) or isinstance(accept, bool):
+        raise ValueError("accept must be a number")
+    if not isinstance(margin, (int, float)) or isinstance(margin, bool) or margin < 0:
+        raise ValueError("margin must be a non-negative number")
+    cands = coerce_scan_candidates(candidates)
+    entries, exact = _build_name_index(cands)
+    return _match_in_index(text, entries, exact, float(accept), float(margin))
+
+
+# --------------------------------------------------------------------------- icon matching
+class IconMatch(NamedTuple):
+    """Result of :meth:`IconTemplateIndex.match`: key (or None), distance, top list."""
+
+    key: Optional[str]
+    distance: float
+    alternatives: tuple[tuple[str, float], ...]
+
+
+@dataclass(frozen=True)
+class _IconSignature:
+    bits: int
+    thumb: bytes
+
+
+def _icon_signature(image: Image.Image, hash_size: int, thumb_size: int) -> _IconSignature:
+    rgb = image.convert("RGB")
+    gray = rgb.convert("L").resize((hash_size, hash_size), Image.Resampling.BILINEAR)
+    values = gray.tobytes()
+    mean = sum(values) / float(len(values)) if values else 0.0
+    bits = 0
+    for value in values:
+        bits = (bits << 1) | (1 if value >= mean else 0)
+    thumb = rgb.resize((thumb_size, thumb_size), Image.Resampling.BILINEAR).tobytes()
+    return _IconSignature(bits, thumb)
+
+
+def _icon_distance(a: _IconSignature, b: _IconSignature, bits_len: int, thumb_len: int) -> float:
+    hash_part = (a.bits ^ b.bits).bit_count() / float(bits_len) if bits_len else 0.0
+    if thumb_len:
+        total = sum(abs(x - y) for x, y in zip(a.thumb, b.thumb))
+        thumb_part = total / (255.0 * thumb_len)
+    else:
+        thumb_part = 0.0
+    return 0.5 * hash_part + 0.5 * thumb_part
+
+
+class IconTemplateIndex:
+    """Optional tiny-image matcher: 8x8 average hash + 16x16 thumbnail distance.
+
+    ``templates`` maps *candidate refs* to PIL images (the icon area of a cell,
+    top ~70%).  ``match(icon_crop)`` returns ``(key|None, distance, alternatives)``.
+    A key is returned only when the best distance is at most ``max_distance``
+    and beats the runner-up by at least ``margin``.  Distances are in 0..1
+    (lower is closer).  These defaults are NOT calibrated against the game and
+    no templates are bundled.
+    """
+
+    def __init__(
+        self,
+        templates: Mapping[str, Image.Image],
+        *,
+        hash_size: int = 8,
+        thumb_size: int = 16,
+        max_distance: float = 0.12,
+        margin: float = 0.04,
+    ) -> None:
+        if not isinstance(templates, Mapping):
+            raise TypeError("templates must be a mapping of ref -> PIL.Image.Image")
+        if not _plain_int(hash_size) or hash_size <= 0:
+            raise ValueError("hash_size must be a positive integer")
+        if not _plain_int(thumb_size) or thumb_size <= 0:
+            raise ValueError("thumb_size must be a positive integer")
+        if not isinstance(max_distance, (int, float)) or isinstance(max_distance, bool):
+            raise ValueError("max_distance must be a number in 0..1")
+        if not 0.0 <= float(max_distance) <= 1.0:
+            raise ValueError("max_distance must be in 0..1")
+        if not isinstance(margin, (int, float)) or isinstance(margin, bool):
+            raise ValueError("margin must be a non-negative number")
+        if float(margin) < 0.0:
+            raise ValueError("margin must be a non-negative number")
+        names: list[str] = []
+        signatures: list[_IconSignature] = []
+        for key, template in templates.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("icon template keys must be non-empty strings")
+            if not isinstance(template, Image.Image):
+                raise TypeError(f"template {key!r} is not a PIL.Image.Image")
+            if template.width <= 0 or template.height <= 0:
+                raise ValueError(f"template {key!r} has an empty image")
+            names.append(key)
+            signatures.append(_icon_signature(template, int(hash_size), int(thumb_size)))
+        self.hash_size = int(hash_size)
+        self.thumb_size = int(thumb_size)
+        self.max_distance = float(max_distance)
+        self.margin = float(margin)
+        self._names = tuple(names)
+        self._signatures = tuple(signatures)
+        self._bits_len = self.hash_size * self.hash_size
+        self._thumb_len = self.thumb_size * self.thumb_size * 3
+
+    def __len__(self) -> int:
+        return len(self._names)
+
+    def match(self, icon_crop: Image.Image) -> IconMatch:
+        if not isinstance(icon_crop, Image.Image):
+            raise TypeError("icon_crop must be a PIL.Image.Image")
+        if not self._signatures:
+            return IconMatch(None, 1.0, ())
+        if icon_crop.width <= 0 or icon_crop.height <= 0:
+            raise ValueError("icon_crop has an empty image")
+        signature = _icon_signature(icon_crop, self.hash_size, self.thumb_size)
+        distances = [
+            (
+                round(
+                    _icon_distance(signature, other, self._bits_len, self._thumb_len), 6
+                ),
+                idx,
+            )
+            for idx, other in enumerate(self._signatures)
+        ]
+        distances.sort(key=lambda item: (item[0], self._names[item[1]]))
+        alternatives = tuple(
+            (self._names[idx], distance)
+            for distance, idx in distances[:_MAX_ICON_ALTERNATIVES]
+        )
+        best_distance, best_idx = distances[0]
+        if len(distances) > 1:
+            gap = distances[1][0] - best_distance
+            unique = gap > 0.0 and gap >= self.margin
+        else:
+            unique = True
+        confident = best_distance <= self.max_distance and unique
+        return IconMatch(
+            self._names[best_idx] if confident else None,
+            best_distance,
+            alternatives,
+        )
+
+
+def extract_icon_region(
+    cell_crop: Image.Image, fraction: float = ICON_REGION_FRACTION
+) -> Image.Image:
+    """Return the top part of a cell crop (where the item icon is expected)."""
+    if not isinstance(cell_crop, Image.Image):
+        raise TypeError("cell_crop must be a PIL.Image.Image")
+    if not isinstance(fraction, (int, float)) or isinstance(fraction, bool):
+        raise ValueError("fraction must be a number in (0, 1]")
+    if not 0.0 < float(fraction) <= 1.0:
+        raise ValueError("fraction must be in (0, 1]")
+    height = max(1, int(round(cell_crop.height * float(fraction))))
+    return cell_crop.crop((0, 0, cell_crop.width, height))
+
+
+# --------------------------------------------------------------------------- the scan
+def _call_ocr(ocr: Any, crop: Image.Image) -> Any:
+    recognize = getattr(ocr, "recognize", None)
+    if callable(recognize):
+        return recognize(crop, variant="mask")
+    if callable(ocr):
+        return ocr(crop)
+    raise TypeError("ocr must provide recognize(image, variant='mask') or be callable")
+
+
+def _read_ocr_result(value: Any) -> tuple[str, tuple[str, ...]]:
+    if value is None:
+        return "", ()
+    if isinstance(value, str):
+        lines = tuple(_normalized_lines(value))
+        return " ".join(lines), lines
+    if isinstance(value, Mapping):
+        text_attr = value.get("text")
+        raw_lines = value.get("lines")
+        if isinstance(raw_lines, (list, tuple)) and raw_lines:
+            lines = tuple(_normalized_lines({"lines": list(raw_lines)}))
+        elif isinstance(text_attr, str):
+            lines = tuple(_normalized_lines(text_attr))
+        else:
+            lines = ()
+        text = " ".join(lines) if lines else (
+            text_attr.strip() if isinstance(text_attr, str) else ""
+        )
+        return text, lines
+    if hasattr(value, "text") or hasattr(value, "lines"):
+        lines = tuple(_normalized_lines(value))
+        text_attr = getattr(value, "text", "")
+        text = " ".join(lines) if lines else (
+            text_attr.strip() if isinstance(text_attr, str) else ""
+        )
+        return text, lines
+    raise TypeError("OCR result must be a string or an OcrResult-like object")
+
+
+def scan_inventory_stacks(
+    image: Image.Image,
+    *,
+    ocr: Any = None,
+    candidates: Any,
+    grid: Optional[InventoryGridGeometry] = None,
+    icon_index: Optional[IconTemplateIndex] = None,
+) -> InventoryScanResult:
+    """Crop grid cells, OCR them and return read-only stack suggestions.
+
+    ``image`` is never mutated.  Per-cell OCR exceptions become ``error``
+    cells and do not abort the scan.  ``ocr=None`` lazily creates an engine via
+    ``vision.ocr.create_ocr()`` (a setup failure raises
+    :class:`InventoryScanError`); that privately created engine is closed at
+    the end of the call, while a caller-supplied engine is left open.  The
+    caller owns its engine.  ``grid=None`` uses :func:`default_stack_grid`;
+    geometry outside the image simply yields fewer cells.  The function is
+    stateless and does no DB/UI/network access.
+    """
+    if not isinstance(image, Image.Image):
+        raise TypeError("image must be a PIL.Image.Image")
+    if image.width <= 0 or image.height <= 0:
+        raise ValueError("image has an empty size")
+    if grid is None:
+        grid = default_stack_grid(image.width, image.height)
+    elif not isinstance(grid, InventoryGridGeometry):
+        raise TypeError("grid must be an InventoryGridGeometry or None")
+    if icon_index is not None and not isinstance(icon_index, IconTemplateIndex):
+        raise TypeError("icon_index must be an IconTemplateIndex or None")
+    cands = coerce_scan_candidates(candidates)
+    owned_ocr = ocr is None
+    if owned_ocr:
+        try:
+            from .ocr import create_ocr
+
+            ocr = create_ocr()
+        except Exception as exc:  # noqa: BLE001 - report a clear setup failure
+            raise InventoryScanError(
+                f"OCR engine is unavailable: {type(exc).__name__}: {exc}"
+            ) from exc
+    try:
+        return _scan_with_ocr(
+            image, ocr=ocr, cands=cands, grid=grid, icon_index=icon_index
+        )
+    finally:
+        if owned_ocr:
+            close = getattr(ocr, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001 - best-effort private-engine cleanup
+                    pass
+
+
+def _scan_with_ocr(
+    image: Image.Image,
+    *,
+    ocr: Any,
+    cands: tuple[StackCandidate, ...],
+    grid: InventoryGridGeometry,
+    icon_index: Optional[IconTemplateIndex],
+) -> InventoryScanResult:
+    """Body of :func:`scan_inventory_stacks` over an already resolved engine."""
+    entries, exact = _build_name_index(cands)
+    candidate_refs = {cand.ref for cand in cands}
+    candidate_by_ref = {cand.ref: cand for cand in cands}
+    boxes = grid.cell_boxes((image.width, image.height))
+    cells: list[ScannedCell] = []
+    for index, box in boxes:
+        cell_crop = image.crop(box)
+        try:
+            raw = _call_ocr(ocr, cell_crop)
+            text, lines = _read_ocr_result(raw)
+        except Exception as exc:  # noqa: BLE001 - one bad cell must not kill the scan
+            cells.append(
+                ScannedCell(
+                    index=index,
+                    box=box,
+                    status="error",
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+            )
+            continue
+        name, qty = _parse_lines(lines) if lines else ("", None)
+        name_match = (
+            _match_in_index(name, entries, exact, SCAN_ACCEPT_SCORE, SCAN_AMBIGUITY_MARGIN)
+            if name
+            else StackNameMatch("unknown")
+        )
+        final_ref: Optional[str] = None
+        match_via = ""
+        score = 0.0
+        icon_key: Optional[str] = None
+        icon_distance: Optional[float] = None
+        if name_match.status == "matched":
+            final_ref, match_via, score = name_match.ref, "ocr", name_match.score
+        elif icon_index is not None:
+            try:
+                icon_key, icon_distance, _icon_alts = icon_index.match(
+                    extract_icon_region(cell_crop)
+                )
+            except Exception:  # noqa: BLE001 - optional signal, ignore icon failures
+                icon_key, icon_distance = None, None
+            if icon_key is not None and icon_key in candidate_refs:
+                close_alternatives = {
+                    ref
+                    for ref, alt_score in name_match.alternatives
+                    if alt_score >= SCAN_ACCEPT_SCORE
+                    and name_match.score - alt_score < SCAN_AMBIGUITY_MARGIN
+                }
+                if name_match.status == "ambiguous" and icon_key in close_alternatives:
+                    final_ref, match_via = icon_key, "icon"
+                    score = next(
+                        (s for ref, s in name_match.alternatives if ref == icon_key), 0.0
+                    )
+                elif name_match.status == "unknown":
+                    final_ref, match_via = icon_key, "icon"
+                    if icon_distance is not None:
+                        score = round(max(0.0, 1.0 - float(icon_distance)) * 100.0, 2)
+        if final_ref is not None:
+            if isinstance(qty, int) and not isinstance(qty, bool) and qty > 0:
+                cells.append(
+                    ScannedCell(
+                        index=index,
+                        box=box,
+                        status="matched",
+                        text=text,
+                        name=name,
+                        qty=qty,
+                        ref=final_ref,
+                        score=float(score),
+                        alternatives=name_match.alternatives,
+                        match_via=match_via,
+                        icon_key=icon_key,
+                        icon_distance=icon_distance,
+                    )
+                )
+            else:
+                cells.append(
+                    ScannedCell(
+                        index=index,
+                        box=box,
+                        status="no_qty",
+                        text=text,
+                        name=name,
+                        qty=None,
+                        ref=final_ref,
+                        score=float(score),
+                        alternatives=name_match.alternatives,
+                        match_via=match_via,
+                        icon_key=icon_key,
+                        icon_distance=icon_distance,
+                    )
+                )
+            continue
+        if name_match.status == "ambiguous":
+            status = "ambiguous"
+        elif name_match.status == "unknown" and (text or icon_key is not None):
+            status = "unknown"
+        else:
+            status = "empty"
+        cells.append(
+            ScannedCell(
+                index=index,
+                box=box,
+                status=status,
+                text=text,
+                name=name,
+                qty=qty,
+                alternatives=name_match.alternatives,
+                icon_key=icon_key,
+                icon_distance=icon_distance,
+            )
+        )
+
+    counts = {key: 0 for key in SUMMARY_KEYS}
+    counts["scanned"] = len(cells)
+    for cell in cells:
+        if cell.status in counts and cell.status != "scanned":
+            counts[cell.status] += 1
+
+    groups: dict[str, list[ScannedCell]] = {}
+    for cell in cells:
+        if cell.status == "matched" and cell.ref and cell.qty and cell.qty > 0:
+            groups.setdefault(cell.ref, []).append(cell)
+    suggestions: list[ScanSuggestion] = []
+    conflicts: list[str] = []
+    for ref, group in groups.items():
+        quantities = {int(cell.qty or 0) for cell in group}
+        if len(quantities) != 1:
+            conflicts.append(ref)
+            continue
+        qty = next(iter(quantities))
+        if qty <= 0:
+            continue
+        best = max(group, key=lambda cell: (cell.score, -cell.index))
+        candidate = candidate_by_ref.get(ref)
+        via = "ocr" if any(cell.match_via == "ocr" for cell in group) else best.match_via
+        suggestions.append(
+            ScanSuggestion(
+                ref=ref,
+                name=candidate.name if candidate is not None else (best.name or ref),
+                qty=qty,
+                cell_indices=tuple(cell.index for cell in group),
+                score=best.score,
+                ocr_name=best.name,
+                match_via=via,
+            )
+        )
+    return InventoryScanResult(
+        cells=tuple(cells),
+        suggestions=tuple(suggestions),
+        summary=MappingProxyType(counts),
+        conflicts=tuple(conflicts),
+    )
