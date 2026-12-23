@@ -1,0 +1,66 @@
+# Graphify corpus policy for HavvFrame.
+# Gitignore syntax; patterns are evaluated last-match-wins.
+# Scope: source code (src/, tests/, scripts/, tools/) and key root Markdown only.
+#
+# Heavy trees, private data and artifacts come from STATE.md section 6.
+# If you expose a new source tree, do it explicitly here; do not remove the
+# default-deny rule or the hard exclusions below without checking graph size.
+
+# 1. Default-deny: ignore every top-level entry first.
+/*
+
+# 2. Allowlist: only the maintained source trees and root-level docs.
+!/src/
+!/src/**
+!/tests/
+!/tests/**
+!/scripts/
+!/scripts/**
+!/tools/
+!/tools/**
+!/*.md
+
+# 3. Hard exclusions: must never enter the graph (win over the allowlist).
+research/
+.venv/
+venv/
+build/
+dist/
+tests/_tmp/
+live/
+assets/
+docs/
+docs/screenshots/
+docs/dev/
+installer/
+.github/
+.git/
+.claude/
+.agents/
+.dsh/
+.vscode/
+.idea/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.dat
+*.log
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.ico
+*.ttf
+*.woff
+*.woff2
+*.exe
+*.dll
+*.zip
+*.7z
+graphify-out/

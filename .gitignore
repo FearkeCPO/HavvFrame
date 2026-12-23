@@ -71,6 +71,8 @@ desktop.ini
 # --- Local runtime/user data & agent notes (NEVER commit) ------------------
 # User DBs, accounts, snapshots and logs live outside the repo; keep them out
 # even if a dev/tool creates them here. The public catalog asset stays tracked.
+# Graphify's generated graph/cache is local-only (rules: .graphifyignore).
+graphify-out/
 *.sqlite
 *.sqlite3
 *.sqlite-wal
