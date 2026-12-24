@@ -26,14 +26,14 @@ from .core import paths, selfcheck
 from .core.catalog import Catalog
 from .core.config import AppConfig, clamp_hud_offset, load_config, save_config
 from .core.db import Database
-from .core.matching import RewardMatcher
+from .core.matching import RewardMatcher, build_aliases
 from .core.models import InventorySnapshot, RewardCard
 from .game.ee_log import EELogEvent, EELogWatcher, read_recent_screen_state
 from .game.debug_output import DebugOutputWatcher, event_timestamp
 from .game.state_machine import OPEN, READY, RewardStateMachine
 from .inventory.alecaframe import AlecaFrameWatcher, read_alecaframe
 from .inventory.ocr_monitor import FRAME_DIFF_THRESHOLD, InventoryMonitorWorker
-from .inventory.ocr_observations import OcrObservationStore
+from .inventory.ocr_observations import PRESENCE_SOURCE, OcrObservationStore
 from .inventory.ledger import (
     EQUIP_RECONCILE_MAX_QTY,
     FOUNDRY_RECONCILE_MAX_COMPLETION_MS,
@@ -59,6 +59,7 @@ from .market.client import MarketClient
 from .market.wf_order_store import WfOrderStore, sale_total
 from .overlay.hud import HudOverlay, foreground_info, window_rect
 from .vision.inventory_scan import (
+    MAX_SCAN_CANDIDATES,
     InventoryScanResult,
     StackCandidate,
     coerce_scan_candidates,
@@ -513,7 +514,7 @@ class HavvFrameApp(QObject):
         self._ocr_monitor_status: dict[str, Any] = {
             "active": False, "enabled": False, "session_id": "", "token": 0,
             "kind": "", "skipped_count": 0,
-            "total": 0, "changed_count": 0, "conflict_count": 0,
+            "total": 0, "changed_count": 0, "conflict_count": 0, "new_count": 0,
             "last_seen": None, "last_summary": "",
             "last_auto_applied": 0, "last_auto_targets": {},
             "last_auto_revision": None,
@@ -2320,6 +2321,70 @@ class HavvFrameApp(QObject):
         out.sort(key=lambda r: (str(r.get("name") or "").casefold(), str(r.get("ref") or "")))
         return out
 
+    def _stack_new_ocr_items(self, full: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """Dialog prefill rows for provisional OCR new items (absent from book).
+
+        ``full`` is an :meth:`OcrObservationStore.summary` result.  Only rows the
+        store marked provisional are considered; an ordinary absent observation
+        is never offered here.  The suggested target is the placeholder 1 for a
+        presence-only row (or a conflicting measured reading); a clean measured
+        reading keeps its observed qty.  Nothing is written: the returned dicts
+        are only a draft for the dialog and still go through its token/commit.
+        """
+        raw_items = full.get("new_items") or []
+        if isinstance(raw_items, (str, bytes, Mapping)):
+            raw_items = []
+        try:
+            entries = list(raw_items)
+        except TypeError:
+            entries = []
+        pairs: list[tuple[Mapping[str, Any], str]] = []
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                continue
+            ref = str(entry.get("ref") or "").strip()
+            if ref:
+                pairs.append((entry, ref))
+        refs = [ref for _entry, ref in pairs]
+        meta_by_ref: dict[str, dict[str, Any]] = {}
+        if refs:
+            try:
+                for item in self._stack_rows_meta({ref: 1 for ref in refs}):
+                    if isinstance(item, Mapping) and item.get("ref"):
+                        meta_by_ref[str(item["ref"])] = dict(item)
+            except Exception:  # noqa: BLE001 - names are optional; refs still shown
+                meta_by_ref = {}
+        out: list[dict[str, Any]] = []
+        for entry, ref in pairs:
+            try:
+                observed = int(entry.get("qty") or 0)
+            except (TypeError, ValueError):
+                observed = 0
+            if observed <= 0:
+                observed = 1
+            source = str(entry.get("source") or "")
+            placeholder = source == PRESENCE_SOURCE
+            conflict_raw = entry.get("conflict")
+            conflict = (
+                isinstance(conflict_raw, int)
+                and not isinstance(conflict_raw, bool)
+                and conflict_raw == 1
+            )
+            suggested = 1 if (placeholder or conflict) else observed
+            info = meta_by_ref.get(ref) or {}
+            out.append({
+                "ref": ref,
+                "name": str(info.get("name") or entry.get("raw_name") or ref),
+                "en_name": str(info.get("en_name") or ""),
+                "category": str(info.get("category") or ""),
+                "qty": max(1, int(suggested)),
+                "observed_qty": observed,
+                "placeholder": placeholder,
+                "conflict": conflict,
+                "source": source,
+            })
+        return out
+
     def stack_reconcile_open(self) -> Optional[dict[str, Any]]:
         """Start a manual stack reconciliation session; None outside LedgerX mode."""
         if self.inventory_mode() != "ledgerx":
@@ -2351,6 +2416,7 @@ class HavvFrameApp(QObject):
                 "conflict_count": int(full.get("conflict_count") or 0),
                 "unchanged_count": int(full.get("unchanged_count") or 0),
                 "absent_count": int(full.get("absent_count") or 0),
+                "new_count": int(full.get("new_count") or 0),
                 "last_seen": full.get("last_seen"),
             }
             ocr_conflicts = [
@@ -2358,11 +2424,13 @@ class HavvFrameApp(QObject):
                 for row in (full.get("conflicts") or [])
                 if isinstance(row, Mapping) and row.get("ref")
             ]
+            ocr_new_items = self._stack_new_ocr_items(full)
         except Exception:  # noqa: BLE001 - prefill is optional, never break open
             log.debug("stack reconcile OCR prefill failed", exc_info=True)
             ocr_prefill = {}
             ocr_summary = None
             ocr_conflicts = []
+            ocr_new_items = []
         return {
             "ok": True,
             "token": token,
@@ -2371,6 +2439,7 @@ class HavvFrameApp(QObject):
             "ocr_prefill": ocr_prefill,
             "ocr_summary": ocr_summary,
             "ocr_conflicts": ocr_conflicts,
+            "ocr_new_items": ocr_new_items,
             "event_hi": int(token.get("event_hi") or 0),
             "revision": int(token.get("revision") or 0),
         }
@@ -2421,6 +2490,27 @@ class HavvFrameApp(QObject):
                 continue
             confirmed[ref] = target_qty
         return confirmed
+
+    @staticmethod
+    def _stack_declined_new_refs(
+        expected_rows: Mapping[str, Any], targets: Mapping[str, Any]
+    ) -> list[str]:
+        """New draft refs (absent from the token) the user left at 0/removed."""
+        if not isinstance(expected_rows, Mapping) or not isinstance(targets, Mapping):
+            return []
+        out: list[str] = []
+        for raw_ref, raw_qty in targets.items():
+            if not isinstance(raw_ref, str) or not raw_ref or raw_ref in expected_rows:
+                continue
+            if isinstance(raw_qty, bool):
+                continue
+            try:
+                qty = int(raw_qty)
+            except (TypeError, ValueError):
+                continue
+            if qty <= 0:
+                out.append(raw_ref)
+        return out
 
     def _reconcile_stack_apply(
         self, token: Any, targets: Any, *, detail: str
@@ -2531,6 +2621,12 @@ class HavvFrameApp(QObject):
         # ref left at the current value is never marked as applied).
         confirmed_targets = self._stack_changed_targets(expected_rows, targets)
         self._confirm_ocr_monitor_observations(confirmed_targets)
+        # A provisional new-item draft row left at 0 means "not mine": drop that
+        # provisional sighting (only provisional rows) so it does not come back
+        # on every dialog open.  Refs the user applied above were confirmed first.
+        self._dismiss_ocr_new_observations(
+            self._stack_declined_new_refs(expected_rows, targets)
+        )
         return {
             "ok": True,
             "conflict": False,
@@ -2860,6 +2956,25 @@ class HavvFrameApp(QObject):
                 out[ref] = qty
         return out
 
+    def _prime_stack_catalog_rows(self) -> list[dict[str, Any]]:
+        """Read-only catalog rows eligible for new-stack discovery.
+
+        Only ``prime_blueprint`` / ``prime_part`` (the Prime Parts workflow):
+        mods, arcanes, sets, equipment and relics are deliberately excluded.
+        This is a plain read of the local catalog copy in ``self.db`` (the same
+        path ``_stack_rows_meta`` uses); the shipped asset is never opened here.
+        """
+        try:
+            rows = self.db.query(
+                "SELECT game_ref, ru_name, en_name, category, is_blueprint "
+                "FROM items WHERE category IN ('prime_blueprint', 'prime_part') "
+                "AND game_ref IS NOT NULL AND game_ref != '' ORDER BY game_ref"
+            )
+        except Exception as exc:  # noqa: BLE001 - optional discovery pool
+            log.debug("OCR monitor prime catalog read failed: %s", type(exc).__name__)
+            return []
+        return [dict(row) for row in rows or [] if isinstance(row, Mapping)]
+
     def _build_ocr_monitor_candidates(self, token_rows: Mapping[str, Any]) -> tuple[StackCandidate, ...]:
         rows: dict[str, int] = {}
         for ref, raw in token_rows.items():
@@ -2871,18 +2986,19 @@ class HavvFrameApp(QObject):
                 continue
             if isinstance(ref, str) and ref and qty > 0:
                 rows[ref] = qty
-        if not rows:
-            return ()
-        try:
-            meta = self._stack_rows_meta(rows)
-        except Exception:  # noqa: BLE001
-            meta = []
+        meta: Any = []
+        if rows:
+            try:
+                meta = self._stack_rows_meta(rows)
+            except Exception:  # noqa: BLE001
+                meta = []
         by_ref = {
             str(item.get("ref") or ""): item
             for item in meta
             if isinstance(item, Mapping)
         }
         out: list[StackCandidate] = []
+        # Existing positive stack rows keep exactly the old name/EN-alias shape.
         for ref in rows:
             info = by_ref.get(ref) or {}
             name = str(info.get("name") or "").strip() or (
@@ -2896,6 +3012,49 @@ class HavvFrameApp(QObject):
                 )
             except ValueError:
                 continue
+        # Catalog-backed UNSEEN Prime candidates.  Their normalized
+        # ``build_aliases`` keys make e.g. "Чертёж: Вирм Прайм" match
+        # "Вирм Прайм (Чертеж)" uniquely; owned rows always come first and the
+        # hard candidate cap is never exceeded (unseen extras are dropped first).
+        if len(out) < MAX_SCAN_CANDIDATES:
+            seen_refs = {cand.ref for cand in out}
+            for raw in self._prime_stack_catalog_rows():
+                if len(out) >= MAX_SCAN_CANDIDATES:
+                    break
+                ref = str(raw.get("game_ref") or "").strip()
+                if not ref or ref in seen_refs:
+                    continue
+                ru_name = str(raw.get("ru_name") or "").strip()
+                en_name = str(raw.get("en_name") or "").strip()
+                name = ru_name or en_name
+                if not name:
+                    continue
+                aliases: list[str] = []
+                if en_name and en_name != name:
+                    aliases.append(en_name)
+                try:
+                    built_aliases = build_aliases({
+                        "ru_name": ru_name,
+                        "game_ref": ref,
+                        "is_blueprint": raw.get("is_blueprint"),
+                    })
+                except Exception:  # noqa: BLE001 - optional alias enrichment
+                    built_aliases = []
+                for alias in built_aliases:
+                    if alias and alias not in aliases:
+                        aliases.append(alias)
+                try:
+                    candidate = StackCandidate(
+                        ref=ref,
+                        name=name,
+                        aliases=tuple(aliases),
+                        section="stack",
+                        unseen=True,
+                    )
+                except ValueError:
+                    continue
+                out.append(candidate)
+                seen_refs.add(ref)
         try:
             return coerce_scan_candidates(out)
         except ValueError:
@@ -2921,7 +3080,7 @@ class HavvFrameApp(QObject):
         candidates = self._build_ocr_monitor_candidates(token_rows)
         if not candidates:
             self._ocr_monitor_status["last_summary"] = (
-                "OCR-инвентарь: в LedgerX нет положительных строк стеков."
+                "OCR-инвентарь: нет кандидатов для наблюдения."
             )
             self._ocr_monitor_status["kind"] = "stack"
             self._emit_ocr_monitor_changed()
@@ -3217,6 +3376,7 @@ class HavvFrameApp(QObject):
             "total": count("total"),
             "changed_count": count("changed_count"),
             "conflict_count": count("conflict_count"),
+            "new_count": count("new_count"),
             "last_seen": summary.get("last_seen"),
         })
 
@@ -3251,18 +3411,25 @@ class HavvFrameApp(QObject):
 
         changed = count("changed_count")
         conflicts = count("conflict_count")
+        new_count = count("new_count")
         prefix = "OCR-реликвии" if kind == "relic" else "OCR-инвентарь"
         if auto_applied > 0:
             head = f"{prefix}: авто-обновлено {auto_applied} строк"
-            if changed <= 0 and conflicts <= 0:
+            if changed <= 0 and conflicts <= 0 and new_count <= 0:
                 return head + "."
-            return (
-                head
-                + f"; осталось изменений {changed}, спорных {conflicts} — "
-                "«Сверить стеки»."
-            )
-        if changed <= 0 and conflicts <= 0:
+            tail: list[str] = []
+            if changed > 0 or conflicts > 0 or new_count <= 0:
+                tail.append(f"осталось изменений {changed}, спорных {conflicts}")
+            if new_count > 0:
+                tail.append(f"новых позиций: {new_count}")
+            return head + "; " + ", ".join(tail) + " — «Сверить стеки»."
+        if changed <= 0 and conflicts <= 0 and new_count <= 0:
             return f"{prefix}: новых изменений нет."
+        if new_count > 0:
+            return (
+                f"{prefix}: изменений {changed}, спорных {conflicts}, "
+                f"новых позиций: {new_count}. Откройте «Сверить стеки»."
+            )
         return (
             f"{prefix}: изменений {changed}, спорных {conflicts}. "
             "Откройте «Сверить стеки»."
@@ -3292,6 +3459,8 @@ class HavvFrameApp(QObject):
             self._handle_ocr_monitor_relic_frame(token, result)
             return
         observations: list[dict[str, Any]] = []
+        current_rows = self._ocr_current_stack_rows()
+        suggestion_refs: set[str] = set()
         for suggestion in result.suggestions:
             ref = getattr(suggestion, "ref", None)
             qty = getattr(suggestion, "qty", None)
@@ -3304,11 +3473,53 @@ class HavvFrameApp(QObject):
                 continue
             if isinstance(qty, bool) or not isinstance(qty, int) or qty <= 0:
                 continue
-            observations.append({
+            observation: dict[str, Any] = {
                 "section": "stack",
                 "ref": ref,
                 "qty": qty,
                 "raw_name": str(name),
+            }
+            # Suggestions for an unseen catalog candidate are provisional new-item
+            # sightings; a ref that the ledger already owns again (changed
+            # mid-session) is a normal observation.
+            if bool(getattr(suggestion, "provisional", False)) and ref not in current_rows:
+                observation["provisional"] = True
+            observations.append(observation)
+            suggestion_refs.add(ref)
+        # Presence-only evidence (unseen candidate matched without any readable
+        # qty): never for an owned row, never summing duplicate tiles, never for
+        # a ref that already has a quantity suggestion/conflict in this frame.
+        presence_entries: Any = getattr(result, "presence", ()) or ()
+        try:
+            presence_list = list(presence_entries)
+        except TypeError:
+            presence_list = []
+        try:
+            conflict_refs = {str(ref) for ref in (result.conflicts or ())}
+        except (AttributeError, TypeError):
+            conflict_refs = set()
+        seen_presence: set[str] = set()
+        for entry in presence_list:
+            ref = getattr(entry, "ref", None)
+            if not isinstance(ref, str) or not ref:
+                continue
+            if ref in seen_presence or ref in suggestion_refs or ref in conflict_refs:
+                continue
+            if ref in current_rows:
+                continue  # qty=1 is never inferred for an existing/owned row
+            seen_presence.add(ref)
+            name = (
+                getattr(entry, "ocr_name", "")
+                or getattr(entry, "name", "")
+                or ""
+            )
+            observations.append({
+                "section": "stack",
+                "ref": ref,
+                "qty": 1,  # placeholder only; source=ocr_presence marks it
+                "raw_name": str(name),
+                "source": PRESENCE_SOURCE,
+                "provisional": True,
             })
         self._record_ocr_monitor_observations(token, observations)
 
@@ -3472,6 +3683,23 @@ class HavvFrameApp(QObject):
             )
         self._emit_ocr_monitor_changed()
         return int(updated)
+
+    def _dismiss_ocr_new_observations(self, refs: list[str]) -> int:
+        """Drop provisional new-item sightings the user declined (absent + 0)."""
+        if not refs:
+            return 0
+        try:
+            deleted = self.ocr_store.dismiss_provisional(refs, section="stack")
+        except Exception as exc:  # noqa: BLE001 - cleanup must not fail the commit
+            log.warning("OCR new-item dismiss failed: %s", type(exc).__name__)
+            return 0
+        if not deleted:
+            return 0
+        summary = self._compute_ocr_monitor_summary()
+        if summary is not None:
+            self._set_ocr_monitor_summary_status(summary)
+        self._emit_ocr_monitor_changed()
+        return int(deleted)
 
     def _auto_apply_ocr_observations(self, ending_session_id: str) -> int:
         """Apply reliable OCR observations after an announced session end.

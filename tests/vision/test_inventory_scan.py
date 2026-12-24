@@ -27,6 +27,7 @@ from havvframe.vision.inventory_scan import (
     InventoryScanError,
     InventoryScanResult,
     ScanSuggestion,
+    ScanPresence,
     StackCandidate,
     coerce_scan_candidates,
     default_stack_grid,
@@ -321,6 +322,23 @@ def _name_candidates():
         StackCandidate("reactor", "Орокин Реактор", aliases=("Orokin Reactor",)),
         StackCandidate("gallium", "Галлий", aliases=("Gallium",)),
     ]
+
+
+_WYRM_REF = "/Lotus/Types/Recipes/SentinelRecipes/PrimeWyrmSentinelBlueprint"
+
+
+def _wyrm_candidate():
+    return StackCandidate(
+        _WYRM_REF,
+        "Вирм Прайм (Чертеж)",
+        aliases=(
+            "Wyrm Prime Blueprint",
+            "чертеж вирм прайм",
+            "вирм прайм чертеж",
+            "вирм прайм",
+        ),
+        unseen=True,
+    )
 
 
 def test_match_exact_normalized_name_and_alias_wins():
@@ -969,3 +987,224 @@ def test_icon_ambiguous_different_from_ocr_alternatives_does_not_decide():
     assert cell.icon_key == "morphics"
     assert cell.qty == 2
     assert result.suggestions == ()
+
+
+# --------------------------------------------------------------------------- presence-only discovery
+def test_scan_unseen_candidate_without_qty_emits_presence_not_a_suggestion():
+    image = Image.new("RGB", (40, 20))
+    grid = InventoryGridGeometry(2, 1, 0, 0, 20, 20)
+    fake = _FakeOcr([["Чертёж: Вирм Прайм"], ["Морфиды"]])
+    result = scan_inventory_stacks(
+        image,
+        ocr=fake,
+        candidates=_name_candidates() + [_wyrm_candidate()],
+        grid=grid,
+    )
+    assert result.suggestions == () and result.conflicts == ()
+    assert len(result.presence) == 1
+    presence = result.presence[0]
+    assert isinstance(presence, ScanPresence)
+    assert presence.ref == _WYRM_REF and presence.cell_indices == (0,)
+    assert presence.ocr_name == "Чертёж: Вирм Прайм"
+    assert presence.match_via == "ocr"
+    assert result.presence_for(_WYRM_REF) is presence
+    assert result.presence_for("morphics") is None
+    assert [cell.status for cell in result.cells] == ["no_qty", "no_qty"]
+    assert result.cells[0].ref == _WYRM_REF and result.cells[0].qty is None
+    # An owned candidate with no readable qty still only produces no_qty.
+    assert result.cells[1].ref == "morphics" and result.cells[1].qty is None
+    assert result.presence_for("morphics") is None
+    assert dict(result.summary) == {
+        "scanned": 2, "empty": 0, "matched": 0, "ambiguous": 0,
+        "unknown": 0, "no_qty": 2, "error": 0,
+    }
+
+
+def test_scan_unseen_candidate_with_readable_qty_stays_a_provisional_suggestion():
+    image = Image.new("RGB", (20, 20))
+    grid = InventoryGridGeometry(1, 1, 0, 0, 20, 20)
+    candidates = _name_candidates() + [_wyrm_candidate()]
+    result = scan_inventory_stacks(
+        image, ocr=_FakeOcr([["Чертёж: Вирм Прайм", "2"]]), candidates=candidates, grid=grid
+    )
+    assert result.presence == ()
+    assert len(result.suggestions) == 1
+    suggestion = result.suggestions[0]
+    assert (suggestion.ref, suggestion.qty) == (_WYRM_REF, 2)
+    assert suggestion.provisional is True
+
+    # Normal qty2 suggestions for owned rows are byte-for-byte unchanged.
+    owned = scan_inventory_stacks(
+        image,
+        ocr=_FakeOcr([["Морфиды", "2"]]),
+        candidates=candidates,
+        grid=grid,
+    )
+    assert owned.presence == ()
+    assert [(s.ref, s.qty, s.provisional) for s in owned.suggestions] == [
+        ("morphics", 2, False)
+    ]
+
+
+def test_scan_presence_dedupes_tiles_and_never_overrides_qty_or_conflict():
+    candidates = _name_candidates() + [_wyrm_candidate()]
+    image = Image.new("RGB", (60, 20))
+    grid = InventoryGridGeometry(3, 1, 0, 0, 20, 20)
+    duplicate = scan_inventory_stacks(
+        image,
+        ocr=_FakeOcr(
+            [
+                ["Чертёж: Вирм Прайм"],
+                ["Вирм Прайм (Чертеж)"],
+                ["Wyrm Prime Blueprint"],
+            ]
+        ),
+        candidates=candidates,
+        grid=grid,
+    )
+    assert duplicate.suggestions == ()
+    assert len(duplicate.presence) == 1
+    # Duplicate tiles are listed, never summed or turned into a quantity.
+    assert duplicate.presence[0].cell_indices == (0, 1, 2)
+    assert duplicate.summary["matched"] == 0 and duplicate.summary["no_qty"] == 3
+
+    two = Image.new("RGB", (40, 20))
+    two_grid = InventoryGridGeometry(2, 1, 0, 0, 20, 20)
+    mixed = scan_inventory_stacks(
+        two,
+        ocr=_FakeOcr(
+            [["Чертёж: Вирм Прайм", "2"], ["Вирм Прайм (Чертеж)"]]
+        ),
+        candidates=candidates,
+        grid=two_grid,
+    )
+    assert [(s.ref, s.qty, s.provisional) for s in mixed.suggestions] == [
+        (_WYRM_REF, 2, True)
+    ]
+    assert mixed.presence == ()
+
+    conflict = scan_inventory_stacks(
+        two,
+        ocr=_FakeOcr(
+            [["Чертёж: Вирм Прайм", "2"], ["Вирм Прайм (Чертеж)", "3"]]
+        ),
+        candidates=candidates,
+        grid=two_grid,
+    )
+    assert conflict.suggestions == ()
+    assert conflict.conflicts == (_WYRM_REF,)
+    assert conflict.presence == ()
+
+
+def test_unseen_flag_is_coerced_and_validated():
+    default = StackCandidate("r", "Name")
+    assert default.unseen is False
+    coerced = coerce_scan_candidates(
+        [{"ref": "r", "name": "Name", "unseen": True}]
+    )
+    assert coerced[0].unseen is True
+    with pytest.raises(ValueError):
+        coerce_scan_candidates([{"ref": "r", "name": "Name", "unseen": 1}])
+    with pytest.raises(ValueError):
+        StackCandidate("r", "Name", unseen="yes")  # type: ignore[arg-type]
+
+
+# --------------------------------------------------------------------------- owned-first matching
+_LOKI_SYSTEMS = "/Lotus/Types/Recipes/WarframeRecipes/LokiPrimeSystemsBlueprint"
+_LOKI_BLUEPRINT = "/Lotus/Types/Recipes/WarframeRecipes/LokiPrimeBlueprint"
+
+
+def _loki_owned_and_unseen():
+    """Real Loki names: owned component has no build_aliases (app shape)."""
+    owned = StackCandidate(
+        _LOKI_SYSTEMS,
+        "Локи Прайм: Система (Чертеж)",
+        aliases=("Loki Prime Systems Blueprint",),
+    )
+    unseen = StackCandidate(
+        _LOKI_BLUEPRINT,
+        "Локи Прайм (Чертеж)",
+        aliases=(
+            "Loki Prime Blueprint",
+            "чертеж локи прайм",
+            "локи прайм чертеж",
+            "локи прайм",
+        ),
+        unseen=True,
+    )
+    return owned, unseen
+
+
+def test_owned_match_is_never_altered_by_unseen_blueprint_alias_collision():
+    owned, unseen = _loki_owned_and_unseen()
+    queries = [
+        "Чертёж: Локи Прайм: Система",       # 95.0 for the owned component before
+        "Чертёж: Локи Праим: Система",        # OCR й -> и typo (91.2)
+        "Чертёж Локи Прайм Система",          # no separators
+        "Чертёж: Локи Прайм: Систем",          # truncated tail (93.06)
+    ]
+    for query in queries:
+        baseline = match_stack_name(query, [owned])
+        mixed = match_stack_name(query, [owned, unseen])
+        assert baseline.status == "matched" and baseline.ref == _LOKI_SYSTEMS, query
+        assert mixed == baseline, query
+    # In the old shared index the unseen blueprint alias tied at 95.0 and made
+    # these queries ambiguous.  The scan must still suggest the owned component.
+    image = Image.new("RGB", (20, 20))
+    grid = InventoryGridGeometry(1, 1, 0, 0, 20, 20)
+    for query in queries:
+        result = scan_inventory_stacks(
+            image,
+            ocr=_FakeOcr([[query, "2"]]),
+            candidates=[owned, unseen],
+            grid=grid,
+        )
+        assert [(s.ref, s.qty, s.provisional) for s in result.suggestions] == [
+            (_LOKI_SYSTEMS, 2, False)
+        ], query
+        assert result.presence == () and result.conflicts == (), query
+
+
+def test_owned_ambiguity_is_not_resolved_or_rewritten_by_unseen_candidates():
+    owned = _name_candidates()
+    unseen = StackCandidate(
+        "orokin_unseen",
+        "Орокин (Чертеж)",
+        aliases=("чертеж орокин", "орокин чертеж", "орокин"),
+        unseen=True,
+    )
+    baseline = match_stack_name("Орокин", owned)
+    mixed = match_stack_name("Орокин", owned + [unseen])
+    assert baseline.status == "ambiguous" and mixed == baseline
+    assert {ref for ref, _score in mixed.alternatives[:2]} == {"catalyst", "reactor"}
+    image = Image.new("RGB", (20, 20))
+    grid = InventoryGridGeometry(1, 1, 0, 0, 20, 20)
+    result = scan_inventory_stacks(
+        image,
+        ocr=_FakeOcr([["Орокин"]]),
+        candidates=owned + [unseen],
+        grid=grid,
+    )
+    cell = result.cells[0]
+    assert cell.status == "ambiguous" and cell.ref is None
+    assert {ref for ref, _score in cell.alternatives[:2]} == {"catalyst", "reactor"}
+    assert result.suggestions == () and result.presence == ()
+
+
+def test_unseen_candidate_is_still_discovered_when_owned_pool_does_not_match():
+    owned, _unseen_loki = _loki_owned_and_unseen()
+    candidates = [owned, _wyrm_candidate()]  # Wyrm blueprint is zero-owned
+    image = Image.new("RGB", (20, 20))
+    grid = InventoryGridGeometry(1, 1, 0, 0, 20, 20)
+    result = scan_inventory_stacks(
+        image,
+        ocr=_FakeOcr([["Чертёж: Вирм Прайм"]]),
+        candidates=candidates,
+        grid=grid,
+    )
+    assert result.suggestions == ()
+    assert [(presence.ref, presence.cell_indices) for presence in result.presence] == [
+        (_WYRM_REF, (0,))
+    ]
+    match = match_stack_name("Чертёж: Вирм Прайм", candidates)
+    assert match.status == "matched" and match.ref == _WYRM_REF

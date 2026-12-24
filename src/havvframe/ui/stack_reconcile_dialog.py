@@ -60,6 +60,8 @@ _COVERAGE_TEXT = (
     "Ручная сверка только секции стеков LedgerX. Моды, снаряжение, кузница и валюты "
     "не проверяются."
 )
+#: Visible mark of an OCR-discovered new item draft row (still unconfirmed).
+_OCR_NEW_NOTE = "OCR: новая позиция · предварительно"
 
 
 def stack_reconcile_status_text(status: Any) -> str:
@@ -104,6 +106,8 @@ class StackReconcileDialog(QDialog):
         self._base_meta: dict[str, dict[str, Any]] = {}
         #: refs explicitly added from the catalog in this draft (not in the book at open)
         self._draft_added: set[str] = set()
+        #: draft refs that came from a provisional OCR new-item observation
+        self._ocr_new_refs: set[str] = set()
         self._conflict = False
         self._applying = False
         self._closed = False
@@ -445,16 +449,28 @@ class StackReconcileDialog(QDialog):
                 finally:
                     self._scan_prefilling = False
                 applied += 1
-        has_ocr_info = isinstance(prefill, Mapping) or isinstance(summary, Mapping)
-        if applied > 0 or conflict_count > 0:
-            self._set_scan_status(
+        new_added = self._apply_ocr_new_items(payload)
+        has_ocr_info = (
+            isinstance(prefill, Mapping)
+            or isinstance(summary, Mapping)
+            or isinstance(payload.get("ocr_new_items"), (list, tuple))
+        )
+        if applied > 0 or conflict_count > 0 or new_added > 0:
+            text = (
                 f"OCR-наблюдения подставлены: {applied} "
-                f"(спорных {conflict_count} — не подставлены). "
-                "Проверьте и нажмите «Применить»."
+                f"(спорных {conflict_count} — не подставлены)."
             )
+            if new_added > 0:
+                text += (
+                    f" Новых позиций OCR: {new_added} — предварительные "
+                    "количества, проверьте, при необходимости измените или обнулите."
+                )
+            text += " Проверьте и нажмите «Применить»."
+            self._set_scan_status(text)
             self._scan_label.setToolTip(
                 "Количества из автоматического OCR-монитора; спорные значения "
-                "не подставляются. Применяются только после нажатия «Применить»."
+                "не подставляются. Новые позиции подставлены предварительно "
+                "и добавляются только после «Применить»."
             )
             self._update_counters()
         elif has_ocr_info:
@@ -463,11 +479,77 @@ class StackReconcileDialog(QDialog):
             self._set_scan_status("")
             self._scan_label.setToolTip("")
 
+    def _apply_ocr_new_items(self, payload: Mapping[str, Any]) -> int:
+        """Add observed-new refs as new draft rows (current qty 0, provisional).
+
+        Only refs absent from the token rows are accepted; owned rows are
+        handled exclusively by :meth:`_apply_ocr_prefill`.  The prefilled qty
+        (1 for a presence-only observation) is only a proposal: the row is a
+        normal editable draft row (base 0, ``new=True``), never marked dirty
+        and never committed here.  A draft row that already exists keeps its
+        value (e.g. a user edit or a kept refresh draft).
+        """
+        raw = payload.get("ocr_new_items")
+        if isinstance(raw, (str, bytes, Mapping)):
+            return 0
+        try:
+            items = list(raw) if raw is not None else []
+        except TypeError:
+            return 0
+        token = self._token
+        token_rows = token.get("rows") if isinstance(token, Mapping) else None
+        if not isinstance(token_rows, Mapping):
+            token_rows = {}
+        added = 0
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            ref = str(item.get("ref") or "").strip()
+            if not ref or ref in token_rows or ref in self._row_info:
+                continue
+            raw_qty = item.get("qty")
+            if isinstance(raw_qty, bool):
+                continue
+            try:
+                qty = int(raw_qty)
+            except (TypeError, ValueError):
+                continue
+            if qty <= 0 or qty > int(STACK_RECONCILE_MAX_QTY):
+                continue
+            name = str(item.get("name") or ref)
+            en_name = str(item.get("en_name") or "")
+            category = str(item.get("category") or "")
+            self._base_meta[ref] = {
+                "ref": ref,
+                "name": name,
+                "en_name": en_name,
+                "category": category,
+                "qty": 0,
+            }
+            self._draft_added.add(ref)
+            self._ocr_new_refs.add(ref)
+            self._append_row(
+                ref,
+                name,
+                en_name,
+                category,
+                0,
+                qty,
+                new=True,
+                note=_OCR_NEW_NOTE,
+            )
+            added += 1
+        if added:
+            self._apply_filter()
+            self._update_counters()
+        return added
+
     def _rebuild_table(
         self, base: dict[str, dict[str, Any]], keep_targets: dict[str, int]
     ) -> None:
         old_meta = dict(self._base_meta)
         old_added = set(self._draft_added)
+        old_ocr_new = set(self._ocr_new_refs)
         old_dirty = {
             ref: bool(info.get("dirty")) for ref, info in self._row_info.items()
         }
@@ -489,6 +571,7 @@ class StackReconcileDialog(QDialog):
             )
         new_meta = dict(base)
         new_added: set[str] = set()
+        new_ocr_new: set[str] = set()
         for ref, raw_target in keep_targets.items():
             if ref in self._row_info:
                 continue
@@ -506,10 +589,20 @@ class StackReconcileDialog(QDialog):
                 if target == old_qty:
                     continue  # unchanged row that disappeared from the book
             info = old if old is not None else {}
+            was_ocr_new = ref in old_ocr_new
             name = str(info.get("name") or str(ref).rsplit("/", 1)[-1] or "Неизвестный предмет")
             en_name = str(info.get("en_name") or "")
             category = str(info.get("category") or "")
-            self._append_row(ref, name, en_name, category, 0, target, new=True)
+            self._append_row(
+                ref,
+                name,
+                en_name,
+                category,
+                0,
+                target,
+                new=True,
+                note=_OCR_NEW_NOTE if was_ocr_new else "",
+            )
             new_meta[ref] = {
                 "ref": ref,
                 "name": name,
@@ -519,8 +612,11 @@ class StackReconcileDialog(QDialog):
             }
             if was_added:
                 new_added.add(ref)
+            if was_ocr_new and was_added:
+                new_ocr_new.add(ref)
         self._base_meta = new_meta
         self._draft_added = new_added
+        self._ocr_new_refs = new_ocr_new
         # An explicit refresh rebases the numbers but keeps manual-edit marks:
         # a later OCR scan must not silently overwrite quantities the user typed.
         for ref, info in self._row_info.items():
@@ -538,15 +634,20 @@ class StackReconcileDialog(QDialog):
         target: int,
         *,
         new: bool,
+        note: str = "",
     ) -> None:
         row = self._table.rowCount()
         self._table.insertRow(row)
         name_item = QTableWidgetItem(str(name or ref or "Неизвестный предмет"))
+        if note:
+            name_item.setText(f"{name_item.text()} · {note}")
         tip = ref
         if en_name and en_name != name:
             tip += f" · {en_name}"
         if category:
             tip += f" · {category}"
+        if note:
+            tip += f"\n{note}"
         name_item.setToolTip(tip)
         self._table.setItem(row, self._COL_NAME, name_item)
         cat_item = QTableWidgetItem(str(category or "—"))
@@ -613,6 +714,7 @@ class StackReconcileDialog(QDialog):
             "name_item": name_item,
             "tooltip_base": tip,
             "dirty": False,
+            "ocr_note": note,
         }
         self._update_row_delta(ref)
 

@@ -1612,8 +1612,15 @@ class InventoryPage(QWidget):
     @staticmethod
     def _ocr_monitor_label_text(status: dict[str, Any]) -> str:
         prefix = "OCR-реликвии" if str(status.get("kind") or "") == "relic" else "OCR-инвентарь"
+        try:
+            new_count = int(status.get("new_count") or 0)
+        except (TypeError, ValueError):
+            new_count = 0
         if bool(status.get("active")):
-            return f"{prefix}: идёт наблюдение…"
+            text = f"{prefix}: идёт наблюдение…"
+            if new_count > 0:
+                text += f"; новых позиций: {new_count}"
+            return text
         try:
             changed = int(status.get("changed_count") or 0)
             conflicts = int(status.get("conflict_count") or 0)
@@ -1622,7 +1629,10 @@ class InventoryPage(QWidget):
         last = str(status.get("last_summary") or "")
         low = last.casefold()
         if last and (
-            "остановлен" in low or "не удалось" in low or "нет положительных строк" in low
+            "остановлен" in low
+            or "не удалось" in low
+            or "нет положительных строк" in low
+            or "нет кандидатов" in low
         ):
             return last
         raw_auto = status.get("last_auto_applied")
@@ -1633,17 +1643,21 @@ class InventoryPage(QWidget):
         )
         if auto_applied > 0:
             text = f"{prefix}: авто-обновлено {auto_applied} строк"
-            if changed > 0 or conflicts > 0:
-                text += (
-                    f"; осталось изменений {changed}, спорных {conflicts} — "
-                    "«Сверить стеки»"
-                )
+            if changed > 0 or conflicts > 0 or new_count > 0:
+                tail: list[str] = []
+                if changed > 0 or conflicts > 0:
+                    tail.append(f"осталось изменений {changed}, спорных {conflicts}")
+                if new_count > 0:
+                    tail.append(f"новых позиций: {new_count}")
+                text += "; " + ", ".join(tail) + " — «Сверить стеки»"
             return text
-        if changed > 0 or conflicts > 0:
-            return (
-                f"{prefix}: изменений {changed}, спорных {conflicts} — "
-                "«Сверить стеки»"
-            )
+        if changed > 0 or conflicts > 0 or new_count > 0:
+            tail = []
+            if changed > 0 or conflicts > 0:
+                tail.append(f"изменений {changed}, спорных {conflicts}")
+            if new_count > 0:
+                tail.append(f"новых позиций: {new_count}")
+            return f"{prefix}: " + ", ".join(tail) + " — «Сверить стеки»"
         if last:
             return f"{prefix}: новых изменений нет"
         if bool(status.get("enabled")):
@@ -1677,13 +1691,15 @@ class InventoryPage(QWidget):
                     "OCR-монитор копит наблюдения в отдельной таблице. Надёжные "
                     "наблюдения (две разные сессии, правдоподобное количество) "
                     "применяются к LedgerX автоматически после закрытия экрана; "
-                    "спорные и неоднозначные подтвердите в «Сверить стеки»."
+                    "спорные и неоднозначные подтвердите в «Сверить стеки». "
+                    "Новые позиции без количества не добавляются автоматически — "
+                    "они ждут ручного подтверждения."
                 )
             else:
                 label.setToolTip(
                     "OCR-монитор только копит наблюдения в отдельной таблице и ничего "
                     "не меняет в LedgerX автоматически. Подтвердите количества в "
-                    "«Сверить стеки»."
+                    "«Сверить стеки»; новые позиции тоже подтверждаются только вручную."
                 )
 
     def _disconnect_ocr_monitor_signal(self) -> None:

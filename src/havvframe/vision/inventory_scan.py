@@ -48,6 +48,12 @@ best score must reach :data:`SCAN_ACCEPT_SCORE` and beat the runner-up by
 :data:`SCAN_AMBIGUITY_MARGIN`.  Otherwise the cell is ``ambiguous`` (a close
 runner-up exists) or ``unknown``.
 
+Owned candidates (``unseen=False``) are matched in their own index first and
+their result is authoritative: a matched or ambiguous owned name is never
+changed by discovery candidates.  Only an ``unknown`` owned result falls back
+to the separate ``unseen`` index (so a new Prime blueprint can still be found
+when no owned row is close).
+
 Icons (optional, uncalibrated)
 ------------------------------
 :class:`IconTemplateIndex` is a lightweight average-hash + thumbnail distance
@@ -64,6 +70,21 @@ Cells that resolve to the same ref with the same positive quantity collapse
 into one suggestion carrying all ``cell_indices``.  If two cells disagree about
 the quantity, the ref is excluded from ``suggestions`` and listed in
 ``conflicts`` (the cells stay ``matched`` for transparency).
+
+Presence-only discovery
+-----------------------
+A candidate may be flagged ``unseen=True`` (a catalog-backed item that is not
+in the current LedgerX stack rows).  Unseen candidates never change how a
+quantity is read: a positive quantity is still a normal suggestion (marked
+``provisional``).  When a matched unseen candidate has no readable quantity
+(cell status ``no_qty``) the scan additionally reports one :class:`ScanPresence`
+per ref in :attr:`InventoryScanResult.presence`.  A presence entry only proves
+that the name was seen: it carries cell indices, never a measured quantity (the
+persistence layer records a provisional qty=1 placeholder for it).  Presence is
+never emitted for an owned/regular candidate, nor for a ref that already has a
+suggestion or a quantity conflict in the same scan; duplicate tiles collapse
+into one entry and are never summed.  Regular candidates behave exactly as
+before.
 """
 from __future__ import annotations
 
@@ -101,6 +122,7 @@ __all__ = [
     "StackNameMatch",
     "ScannedCell",
     "ScanSuggestion",
+    "ScanPresence",
     "InventoryScanResult",
     "normalize_scan_text",
     "parse_stack_cell_text",
@@ -301,12 +323,19 @@ def grid_from_env(
 # --------------------------------------------------------------------------- candidates / results
 @dataclass(frozen=True)
 class StackCandidate:
-    """One positive LedgerX stack row the scanner may propose a quantity for."""
+    """One stack candidate the scanner may match.
+
+    ``unseen=True`` marks a catalog-backed candidate that is not in the current
+    LedgerX stack rows: only such candidates may produce presence-only evidence
+    (and suggestions flagged ``provisional``).  The default ``False`` keeps the
+    existing owned-row behaviour.
+    """
 
     ref: str
     name: str
     aliases: tuple[str, ...] = ()
     section: str = "stack"
+    unseen: bool = False
 
     def __post_init__(self) -> None:
         ref = self.ref.strip() if isinstance(self.ref, str) else ""
@@ -334,6 +363,8 @@ class StackCandidate:
         section = self.section.strip() if isinstance(self.section, str) else ""
         if not section:
             raise ValueError("StackCandidate.section must be a non-empty string")
+        if not isinstance(self.unseen, bool):
+            raise ValueError("StackCandidate.unseen must be a bool")
         object.__setattr__(self, "ref", ref)
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "aliases", tuple(clean_aliases))
@@ -370,6 +401,7 @@ def coerce_scan_candidates(
                     name=item.get("name"),  # type: ignore[arg-type]
                     aliases=item.get("aliases") or (),
                     section=item.get("section") or "stack",
+                    unseen=item.get("unseen", False),
                 )
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"candidates[{i}]: {exc}") from None
@@ -407,11 +439,34 @@ class ScannedCell:
 
 @dataclass(frozen=True)
 class ScanSuggestion:
-    """A unique positive quantity proposed for one existing stack ref."""
+    """A unique positive quantity proposed for one stack candidate.
+
+    ``provisional`` is True only when the ref came from an ``unseen``
+    catalog candidate (a new-item sighting that still needs manual review); the
+    default keeps regular owned-row suggestions unchanged.
+    """
 
     ref: str
     name: str
     qty: int
+    cell_indices: tuple[int, ...] = ()
+    score: float = 0.0
+    ocr_name: str = ""
+    match_via: str = ""
+    provisional: bool = False
+
+
+@dataclass(frozen=True)
+class ScanPresence:
+    """Presence-only evidence for one matched ``unseen`` candidate.
+
+    There is deliberately no ``qty``: the scanner only proves that the name was
+    seen in these cells.  The caller/persistence layer may record a provisional
+    placeholder, but the scanner never guesses, sums or infers a quantity.
+    """
+
+    ref: str
+    name: str
     cell_indices: tuple[int, ...] = ()
     score: float = 0.0
     ocr_name: str = ""
@@ -426,11 +481,18 @@ class InventoryScanResult:
     suggestions: tuple[ScanSuggestion, ...] = ()
     summary: Mapping[str, int] = field(default_factory=dict)
     conflicts: tuple[str, ...] = ()
+    presence: tuple[ScanPresence, ...] = ()
 
     def suggestion_for(self, ref: str) -> Optional[ScanSuggestion]:
         for suggestion in self.suggestions:
             if suggestion.ref == ref:
                 return suggestion
+        return None
+
+    def presence_for(self, ref: str) -> Optional[ScanPresence]:
+        for presence in self.presence:
+            if presence.ref == ref:
+                return presence
         return None
 
 
@@ -634,6 +696,47 @@ def _match_in_index(
     return StackNameMatch("ambiguous", None, round(best_score, 2), alternatives)
 
 
+def _build_split_name_index(
+    candidates: tuple[StackCandidate, ...],
+) -> tuple[
+    tuple[tuple[StackCandidate, tuple[str, ...]], ...],
+    dict[str, tuple[int, ...]],
+    tuple[tuple[StackCandidate, tuple[str, ...]], ...],
+    dict[str, tuple[int, ...]],
+]:
+    """Build separate owned and unseen (discovery) indexes."""
+    owned = tuple(candidate for candidate in candidates if not candidate.unseen)
+    unseen = tuple(candidate for candidate in candidates if candidate.unseen)
+    owned_entries, owned_exact = _build_name_index(owned)
+    unseen_entries, unseen_exact = _build_name_index(unseen)
+    return owned_entries, owned_exact, unseen_entries, unseen_exact
+
+
+def _match_in_split_index(
+    text: Any,
+    owned_entries: tuple[tuple[StackCandidate, tuple[str, ...]], ...],
+    owned_exact: Mapping[str, tuple[int, ...]],
+    unseen_entries: tuple[tuple[StackCandidate, tuple[str, ...]], ...],
+    unseen_exact: Mapping[str, tuple[int, ...]],
+    accept: float,
+    margin: float,
+) -> StackNameMatch:
+    """Match owned candidates first; discovery candidates must never alter them.
+
+    An owned ``matched``/``ambiguous``/``unknown`` result is returned as-is
+    unless it is ``unknown``.  Only then is the separate unseen-candidate index
+    consulted, so an unseen ``build_aliases`` key (e.g. the core name of a
+    blueprint) can never turn an owned match into an ambiguity or outscore an
+    owned component.  An owned match is never reinterpreted as a new item.
+    """
+    owned_match = _match_in_index(
+        text, owned_entries, owned_exact, accept, margin
+    )
+    if owned_match.status != "unknown" or not unseen_entries:
+        return owned_match
+    return _match_in_index(text, unseen_entries, unseen_exact, accept, margin)
+
+
 def match_stack_name(
     text: Any,
     candidates: Any,
@@ -646,14 +749,29 @@ def match_stack_name(
     Exact normalized matches win; fuzzy matches need ``accept`` and a lead of
     at least ``margin`` over the runner-up.  Close runner-ups -> ``ambiguous``
     with ``alternatives``; low scores -> ``unknown``.
+
+    Owned candidates (``unseen=False``) are matched first: their result is
+    authoritative and only an ``unknown`` owned result falls back to the
+    separate ``unseen`` discovery index.  This keeps the owned-row behaviour
+    (and fuzzy costs) unchanged when discovery candidates share the pool.
     """
     if not isinstance(accept, (int, float)) or isinstance(accept, bool):
         raise ValueError("accept must be a number")
     if not isinstance(margin, (int, float)) or isinstance(margin, bool) or margin < 0:
         raise ValueError("margin must be a non-negative number")
     cands = coerce_scan_candidates(candidates)
-    entries, exact = _build_name_index(cands)
-    return _match_in_index(text, entries, exact, float(accept), float(margin))
+    owned_entries, owned_exact, unseen_entries, unseen_exact = (
+        _build_split_name_index(cands)
+    )
+    return _match_in_split_index(
+        text,
+        owned_entries,
+        owned_exact,
+        unseen_entries,
+        unseen_exact,
+        float(accept),
+        float(margin),
+    )
 
 
 # --------------------------------------------------------------------------- icon matching
@@ -943,7 +1061,12 @@ def _scan_with_ocr(
     badge_ocr: Any = None,
 ) -> InventoryScanResult:
     """Body of :func:`scan_inventory_stacks` over an already resolved engine."""
-    entries, exact = _build_name_index(cands)
+    (
+        owned_entries,
+        owned_exact,
+        unseen_entries,
+        unseen_exact,
+    ) = _build_split_name_index(cands)
     candidate_refs = {cand.ref for cand in cands}
     candidate_by_ref = {cand.ref: cand for cand in cands}
     boxes = grid.cell_boxes((image.width, image.height))
@@ -965,7 +1088,15 @@ def _scan_with_ocr(
             continue
         name, qty = _parse_lines(lines) if lines else ("", None)
         name_match = (
-            _match_in_index(name, entries, exact, SCAN_ACCEPT_SCORE, SCAN_AMBIGUITY_MARGIN)
+            _match_in_split_index(
+                name,
+                owned_entries,
+                owned_exact,
+                unseen_entries,
+                unseen_exact,
+                SCAN_ACCEPT_SCORE,
+                SCAN_AMBIGUITY_MARGIN,
+            )
             if name
             else StackNameMatch("unknown")
         )
@@ -1101,6 +1232,41 @@ def _scan_with_ocr(
                 score=best.score,
                 ocr_name=best.name,
                 match_via=via,
+                provisional=bool(candidate is not None and candidate.unseen),
+            )
+        )
+
+    # Presence-only discovery for UNSEEN candidates: a unique-name `no_qty` cell
+    # is not dropped for them.  This is additive only: a ref that already has a
+    # quantity suggestion (or a quantity conflict) is never also reported as
+    # presence, and an owned/no_qty cell keeps its old behaviour.  Duplicate
+    # tiles for one ref collapse into a single entry whose cell_indices list
+    # every matching cell -- quantities are never summed or guessed.
+    suggested_refs = {suggestion.ref for suggestion in suggestions}
+    conflict_refs = set(conflicts)
+    presence_groups: dict[str, list[ScannedCell]] = {}
+    for cell in cells:
+        if cell.status != "no_qty" or not cell.ref:
+            continue
+        candidate = candidate_by_ref.get(cell.ref)
+        if candidate is None or not candidate.unseen:
+            continue
+        if cell.ref in suggested_refs or cell.ref in conflict_refs:
+            continue
+        presence_groups.setdefault(cell.ref, []).append(cell)
+    presence: list[ScanPresence] = []
+    for ref, group in presence_groups.items():
+        best = max(group, key=lambda cell: (cell.score, -cell.index))
+        candidate = candidate_by_ref[ref]
+        via = "ocr" if any(cell.match_via == "ocr" for cell in group) else best.match_via
+        presence.append(
+            ScanPresence(
+                ref=ref,
+                name=candidate.name,
+                cell_indices=tuple(cell.index for cell in group),
+                score=float(best.score),
+                ocr_name=best.name,
+                match_via=via,
             )
         )
     return InventoryScanResult(
@@ -1108,4 +1274,5 @@ def _scan_with_ocr(
         suggestions=tuple(suggestions),
         summary=MappingProxyType(counts),
         conflicts=tuple(conflicts),
+        presence=tuple(presence),
     )

@@ -45,6 +45,23 @@ just repeated frames) and must be plausible against the current ledger
 quantity.  Conflict rows are never auto-applied: row-level ``last_session``
 cannot prove which of their values was observed in the ending session.  The
 method is read-only and never changes the summary/prefill/confirm semantics.
+
+Provisional new-item observations
+---------------------------------
+An observation may be flagged ``provisional=True``.  This is not a measured
+quantity: it marks a sighting of a ref that was *not* in the LedgerX stack
+rows (the monitor only emits it for catalog-backed ``prime_blueprint`` /
+``prime_part`` candidates).  When no quantity/badge was readable the row is
+recorded with ``qty=1`` and ``source=PRESENCE_SOURCE`` (a placeholder, never a
+claim that the stack is one).  ``summary()["new_items"]`` lists such provisional
+rows whose ref is absent from ``current_rows`` (and ``new_count`` is its
+length); ``prefill_targets`` / ``auto_apply_targets`` never include them and
+``changed`` / ``conflicts`` / ``unchanged_count`` stay quantity-only.  A
+provisional row is quantity-neutral while flagged: a real quantity observation
+(non-provisional) replaces it, and :meth:`confirm_applied` (the user manually
+added the ref via the stack reconcile) sets the applied qty, resets the
+counters and clears the flag.  That makes a confirmed new ref an ordinary
+observation and prevents re-prompt loops.
 """
 from __future__ import annotations
 
@@ -55,6 +72,8 @@ from typing import Any, Callable, NamedTuple, Optional
 
 _TABLE = "ocr_observations"
 _INDEX = "ocr_observations_section_last_seen"
+#: ``source`` marker of a presence-only observation (qty=1 is a placeholder).
+PRESENCE_SOURCE = "ocr_presence"
 _MAX_QTY = 2_147_483_647
 _MAX_RANK = 2**63 - 1
 _NO_RANK = -1
@@ -74,6 +93,7 @@ _COLUMNS = (
     "last_session",
     "raw_name",
     "source",
+    "provisional",
 )
 _SELECT = ", ".join(_COLUMNS)
 _CREATE_TABLE = """
@@ -93,6 +113,7 @@ CREATE TABLE IF NOT EXISTS ocr_observations (
     last_session TEXT NOT NULL DEFAULT '',
     raw_name TEXT NOT NULL DEFAULT '',
     source TEXT NOT NULL DEFAULT 'ocr',
+    provisional INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (section, ref, rank)
 )
 """
@@ -115,13 +136,23 @@ _UPDATE = (
 )
 _CONFIRM_WITH_TS = (
     "UPDATE ocr_observations SET qty=?, seen_count=1, seen_sessions=1, "
-    "alt_qty=NULL, alt_count=0, alt_sessions=0, conflict=0, last_session='', "
-    "last_seen=? WHERE section=? AND ref=?"
+    "alt_qty=NULL, alt_count=0, alt_sessions=0, conflict=0, provisional=0, "
+    "last_session='', last_seen=? WHERE section=? AND ref=?"
 )
 _CONFIRM_KEEP_TS = (
     "UPDATE ocr_observations SET qty=?, seen_count=1, seen_sessions=1, "
-    "alt_qty=NULL, alt_count=0, alt_sessions=0, conflict=0, last_session='' "
-    "WHERE section=? AND ref=?"
+    "alt_qty=NULL, alt_count=0, alt_sessions=0, conflict=0, provisional=0, "
+    "last_session='' WHERE section=? AND ref=?"
+)
+# Replace a provisional placeholder with new evidence, resetting its history.
+_REPLACE_PROVISIONAL = (
+    "UPDATE ocr_observations SET qty=?, seen_count=1, seen_sessions=1, "
+    "alt_qty=NULL, alt_count=0, alt_sessions=0, conflict=0, provisional=?, "
+    "last_seen=?, last_session=?, raw_name=?, source=? "
+    "WHERE section=? AND ref=? AND rank=?"
+)
+_DELETE_PROVISIONAL = (
+    "DELETE FROM ocr_observations WHERE section=? AND ref=? AND provisional=1"
 )
 
 
@@ -134,6 +165,7 @@ class _Record(NamedTuple):
     rank: int
     raw_name: str
     source: str
+    provisional: bool
 
 
 def _require_nonempty_str(value: Any, name: str) -> str:
@@ -157,6 +189,21 @@ def _require_qty(value: Any, name: str = "qty") -> int:
     ):
         raise ValueError("%s: expected an integer in 1..%d" % (name, _MAX_QTY))
     return int(value)
+
+
+def _resolve_provisional(
+    qty: int, source: str, value: Any, name: str = "provisional"
+) -> bool:
+    """Validate the provisional flag; PRESENCE_SOURCE implies it (qty=1 only)."""
+    if not isinstance(value, bool):
+        raise ValueError("%s: expected a bool" % name)
+    if source == PRESENCE_SOURCE:
+        if qty != 1:
+            raise ValueError(
+                "%s: source %r is presence-only and requires qty=1" % (name, PRESENCE_SOURCE)
+            )
+        return True
+    return value
 
 
 def _require_rank(value: Any, name: str = "rank") -> int:
@@ -216,6 +263,18 @@ class OcrObservationStore:
         with self.db.transaction():
             self.db.execute(_CREATE_TABLE)
             self.db.execute(_CREATE_INDEX)
+            # Older tables predate the provisional-new-item column: add it in
+            # place (existing rows become ordinary, non-provisional evidence).
+            columns = {
+                str(row.get("name") or "")
+                for row in self.db.query("PRAGMA table_info(ocr_observations)")
+                if isinstance(row, Mapping)
+            }
+            if "provisional" not in columns:
+                self.db.execute(
+                    "ALTER TABLE ocr_observations ADD COLUMN "
+                    "provisional INTEGER NOT NULL DEFAULT 0"
+                )
 
     # ------------------------------------------------------------------ helpers
     def _resolve_ts(self, ts: Any) -> float:
@@ -223,25 +282,36 @@ class OcrObservationStore:
         return _require_ts(raw, "ts" if ts is not None else "clock()")
 
     @staticmethod
-    def _clean_batch_item(obs: Any, index: int, default_source: str) -> _Record:
+    def _clean_batch_item(
+        obs: Any, index: int, default_source: str, default_provisional: bool
+    ) -> _Record:
         if not isinstance(obs, Mapping):
             raise ValueError("observations[%d]: expected a mapping" % index)
         for key in ("section", "ref", "qty"):
             if key not in obs:
                 raise ValueError("observations[%d]: missing %r" % (index, key))
+        qty = _require_qty(obs["qty"], "observations[%d].qty" % index)
+        source = _require_str(
+            obs.get("source", default_source), "observations[%d].source" % index
+        )
+        provisional = _resolve_provisional(
+            qty,
+            source,
+            obs.get("provisional", default_provisional),
+            "observations[%d].provisional" % index,
+        )
         return _Record(
             section=_require_nonempty_str(
                 obs["section"], "observations[%d].section" % index
             ),
             ref=_require_nonempty_str(obs["ref"], "observations[%d].ref" % index),
-            qty=_require_qty(obs["qty"], "observations[%d].qty" % index),
+            qty=qty,
             rank=_require_rank(obs.get("rank"), "observations[%d].rank" % index),
             raw_name=_require_str(
                 obs.get("raw_name", ""), "observations[%d].raw_name" % index
             ),
-            source=_require_str(
-                obs.get("source", default_source), "observations[%d].source" % index
-            ),
+            source=source,
+            provisional=provisional,
         )
 
     def _apply_observation(
@@ -271,6 +341,7 @@ class OcrObservationStore:
                     session_id,
                     record.raw_name,
                     record.source,
+                    1 if record.provisional else 0,
                 ),
             )
             return
@@ -282,6 +353,59 @@ class OcrObservationStore:
         alt_count = int(row["alt_count"])
         alt_sessions = int(row["alt_sessions"])
         conflict = int(row["conflict"])
+        provisional = int(row["provisional"] or 0)
+        # A presence-only row carries a qty placeholder, not a measurement.
+        existing_placeholder = provisional == 1 and row["source"] == PRESENCE_SOURCE
+        record_placeholder = record.source == PRESENCE_SOURCE
+        if record.provisional:
+            if provisional == 0:
+                if record_placeholder:
+                    # Presence adds no quantity evidence to an ordinary row: do
+                    # not touch qty, alternates, counts or timestamps.
+                    return
+                # A measured new-item observation on a normal row follows the
+                # ordinary accumulation rules (it does not become provisional).
+            elif existing_placeholder and record_placeholder:
+                pass  # placeholder seen again: only count frames/sessions
+            elif existing_placeholder and not record_placeholder:
+                self.db.execute(
+                    _REPLACE_PROVISIONAL,
+                    (
+                        record.qty,
+                        1,
+                        ts,
+                        session_id,
+                        record.raw_name,
+                        record.source,
+                        record.section,
+                        record.ref,
+                        record.rank,
+                    ),
+                )
+                return
+            elif record_placeholder and not existing_placeholder:
+                # A measured provisional reading is stronger than a later
+                # no-quantity sighting; never downgrade it to the placeholder.
+                return
+        elif provisional == 1:
+            # The ref is observed as an owned row now: this real quantity
+            # observation replaces the provisional new-item evidence.
+            self.db.execute(
+                _REPLACE_PROVISIONAL,
+                (
+                    record.qty,
+                    0,
+                    ts,
+                    session_id,
+                    record.raw_name,
+                    record.source,
+                    record.section,
+                    record.ref,
+                    record.rank,
+                ),
+            )
+            return
+
         new_session = session_id != "" and session_id != row["last_session"]
 
         if record.qty == primary:
@@ -338,20 +462,28 @@ class OcrObservationStore:
         session_id: str = "",
         raw_name: str = "",
         source: str = "ocr",
+        provisional: bool = False,
     ) -> dict[str, Any]:
         """Upsert/accumulate one observation and return its decoded row.
 
         ``ts`` defaults to the injected clock; explicit timestamps must be
         finite positive numbers.  Validation happens before the write; all
         other arguments follow the accumulation rules in the module docstring.
+        ``provisional=True`` flags a new-item sighting (not a measured qty);
+        ``source=PRESENCE_SOURCE`` is presence-only and implies
+        ``provisional=True`` with the placeholder ``qty=1`` (other qty values
+        are rejected).
         """
+        qty_value = _require_qty(qty, "qty")
+        source_value = _require_str(source, "source")
         record = _Record(
             _require_nonempty_str(section, "section"),
             _require_nonempty_str(ref, "ref"),
-            _require_qty(qty, "qty"),
+            qty_value,
             _require_rank(rank, "rank"),
             _require_str(raw_name, "raw_name"),
-            _require_str(source, "source"),
+            source_value,
+            _resolve_provisional(qty_value, source_value, provisional, "provisional"),
         )
         session_id = _require_str(session_id, "session_id")
         timestamp = self._resolve_ts(ts)
@@ -371,6 +503,7 @@ class OcrObservationStore:
         ts: Any = None,
         session_id: str = "",
         source: str = "ocr",
+        provisional: bool = False,
     ) -> int:
         """Eventually upsert many observations in ONE transaction; return count.
 
@@ -379,16 +512,21 @@ class OcrObservationStore:
         (default: this call's ``source`` argument).  Extra keys are ignored.
         Every item is validated before the transaction starts; later items with
         the same key accumulate on top of earlier ones in the same batch.
+        ``provisional`` (default: this call's argument) flags a provisional
+        new-item sighting; a ``PRESENCE_SOURCE`` item is always provisional and
+        must carry the placeholder ``qty=1``.
         """
         _require_str(session_id, "session_id")
         _require_str(source, "source")
+        if not isinstance(provisional, bool):
+            raise ValueError("provisional: expected a bool")
         timestamp = self._resolve_ts(ts)
         try:
             items = list(observations)
         except TypeError:
             raise ValueError("observations: expected an iterable of mappings") from None
         clean = [
-            self._clean_batch_item(obs, index, source)
+            self._clean_batch_item(obs, index, source, provisional)
             for index, obs in enumerate(items)
         ]
         if not clean:
@@ -411,9 +549,13 @@ class OcrObservationStore:
         qty).  All input is validated first; unknown refs are ignored.  In one
         transaction every observation row of each target ref in ``section``
         (all ranks of that ref) gets the applied primary qty, its seen/alt
-        counters reset (seen=1/1, alt=None/0/0), conflict=0, last_session="",
-        and last_seen=ts only when ``ts`` is provided.  first_seen, raw_name and
-        source are kept as observation history.  Returns the updated row count.
+        counters reset (seen=1/1, alt=None/0/0), conflict=0, ``provisional=0``,
+        last_session="", and last_seen=ts only when ``ts`` is provided.
+        first_seen, raw_name and source are kept as observation history.  For a
+        new ref this is the manual confirmation step: a provisional qty=1
+        placeholder (or any provisional new-item row) becomes an ordinary
+        observation with the qty the user actually applied.  Returns the
+        updated row count.
         """
         section = _require_nonempty_str(section, "section")
         if not isinstance(targets, Mapping):
@@ -441,6 +583,39 @@ class OcrObservationStore:
                         _CONFIRM_WITH_TS, (qty, timestamp, section, ref)
                     )
         return updated
+
+    def dismiss_provisional(
+        self, refs: Iterable[str], *, section: str = "stack"
+    ) -> int:
+        """Drop provisional new-item sightings the user explicitly declined.
+
+        Used after a successful manual stack reconcile when a new draft row was
+        left at 0 / removed: the provisional observation is deleted so the same
+        new-item suggestion does not return on every dialog open.  Only
+        ``provisional=1`` rows of ``section`` are touched; ordinary quantity
+        observations (including absent/conflict rows) are never deleted.
+        Invalid input raises before any write; one transaction; returns the
+        number of deleted rows.
+        """
+        section = _require_nonempty_str(section, "section")
+        if isinstance(refs, (str, bytes, Mapping)):
+            raise ValueError("refs: expected an iterable of ref strings")
+        try:
+            items = list(refs)
+        except TypeError:
+            raise ValueError("refs: expected an iterable of ref strings") from None
+        clean: list[str] = []
+        for index, ref in enumerate(items):
+            clean.append(_require_nonempty_str(ref, "refs[%d]" % index))
+        if not clean:
+            return 0
+        deleted = 0
+        with self.db.transaction():
+            for ref in clean:
+                deleted += self.db.execute(
+                    _DELETE_PROVISIONAL, (section, ref)
+                )
+        return deleted
 
     def clear(self, section: Optional[str] = None) -> int:
         """Delete observations (all, or one section); test/reset helper only.
@@ -495,6 +670,14 @@ class OcrObservationStore:
         stable list of observed refs missing from current_rows (including
         conflict rows); ``unchanged_count`` counts non-conflict rows that
         match.  ``last_seen`` is the max timestamp of the section or None.
+
+        Provisional rows (new-item sightings) are quantity-neutral: they are
+        never in ``changed`` / ``conflicts`` / ``unchanged_count`` (so they
+        cannot reach ``prefill_targets``).  A provisional row whose ref is
+        missing from ``current_rows`` is listed in ``new_items`` (same decoded
+        row, plus ``observed_qty`` and ``current_qty=None``; one entry per ref,
+        first in ``(ref, rank)`` order); ``new_count`` is its length.  With
+        ``current_rows=None`` new_items/new_count are empty, like absent.
         """
         section = _require_nonempty_str(section, "section")
         rows = self.observations(section)
@@ -516,6 +699,8 @@ class OcrObservationStore:
         conflicts: list[dict[str, Any]] = []
         absent: list[str] = []
         absent_seen: set[str] = set()
+        new_items: list[dict[str, Any]] = []
+        new_seen: set[str] = set()
         unchanged_count = 0
         last_seen: Optional[float] = None
         for row in rows:
@@ -534,6 +719,17 @@ class OcrObservationStore:
             entry = dict(row)
             entry["observed_qty"] = row["qty"]
             entry["current_qty"] = current_qty
+            if row["provisional"] == 1:
+                if (
+                    current is not None
+                    and not has_current
+                    and row["ref"] not in new_seen
+                ):
+                    new_seen.add(row["ref"])
+                    new_items.append(entry)
+                # Never quantity evidence while provisional: no changed /
+                # conflicts / unchanged contribution.
+                continue
             if row["conflict"] == 1:
                 conflicts.append(entry)
                 continue
@@ -553,6 +749,8 @@ class OcrObservationStore:
             "unchanged_count": unchanged_count,
             "absent_count": len(absent),
             "absent": absent,
+            "new_count": len(new_items),
+            "new_items": new_items,
             "last_seen": last_seen,
         }
 
@@ -629,6 +827,9 @@ class OcrObservationStore:
         only; a valid positive current quantity may be larger.  One target per
         ref is returned in deterministic ref order; several ranks of the same
         ref are merged and skipped if they disagree on the candidate value.
+        Provisional new-item rows (``provisional == 1``) are never consulted:
+        a qty=1 presence placeholder must never lower or add a stack row
+        without the user's manual confirmation.
         """
         section = _require_nonempty_str(section, "section")
         session_id = _require_nonempty_str(session_id, "session_id")
@@ -682,6 +883,8 @@ class OcrObservationStore:
             existing = current[ref]
             conflict = row.get("conflict")
             if isinstance(conflict, bool) or conflict != 0:
+                continue
+            if row.get("provisional") == 1:
                 continue
             if row.get("last_session") != session_id:
                 continue

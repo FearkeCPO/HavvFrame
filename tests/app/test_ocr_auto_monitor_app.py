@@ -16,7 +16,9 @@ from havvframe.core.models import InventorySnapshot
 from havvframe.game.ee_log import EELogEvent
 from havvframe.inventory.ledger import StackReconcileConflict
 from havvframe.vision.inventory_scan import (
+    MAX_SCAN_CANDIDATES,
     InventoryScanResult,
+    ScanPresence,
     ScanSuggestion,
     ScannedCell,
     StackCandidate,
@@ -27,6 +29,7 @@ REF_A = "/Lotus/Types/Items/MiscItems/OcrMonA"
 REF_B = "/Lotus/Types/Items/MiscItems/OcrMonB"
 REF_C = "/Lotus/Types/Items/MiscItems/OcrMonC"
 REF_ABSENT = "/Lotus/Types/Items/MiscItems/OcrMonAbsent"
+REF_WYRM = "/Lotus/Types/Recipes/SentinelRecipes/PrimeWyrmSentinelBlueprint"
 _STACK_OPEN_LINE = "10501.000 Script [Info]: InventoryTest.lua: DBG: HudVis 1"
 _STACK_CLOSE_LINE = "10502.000 Script [Info]: InventoryTest.lua: DBG: HudVis 0"
 _RELIC_OPEN_LINE = "10520.000 Script [Info]: ThemedProjectionManager.lua: PopulateInventoryGrid"
@@ -92,6 +95,30 @@ def _result(ref: str, qty: int, *, ocr_name: str | None = None) -> InventoryScan
         summary={"scanned": 1, "empty": 0, "matched": 1, "ambiguous": 0,
                  "unknown": 0, "no_qty": 0, "error": 0},
         conflicts=(),
+    )
+
+
+def _presence_result(
+    ref: str = REF_WYRM,
+    *,
+    name: str = "Вирм Прайм (Чертеж)",
+    ocr_name: str = "Чертёж: Вирм Прайм",
+) -> InventoryScanResult:
+    cell = ScannedCell(
+        index=0, box=(0, 0, 10, 10), status="no_qty", name=ocr_name, qty=None,
+        ref=ref, score=100.0, match_via="ocr",
+    )
+    presence = ScanPresence(
+        ref=ref, name=name, cell_indices=(0,), score=100.0, ocr_name=ocr_name,
+        match_via="ocr",
+    )
+    return InventoryScanResult(
+        cells=(cell,),
+        suggestions=(),
+        summary={"scanned": 1, "empty": 0, "matched": 0, "ambiguous": 0,
+                 "unknown": 0, "no_qty": 1, "error": 0},
+        conflicts=(),
+        presence=(presence,),
     )
 
 
@@ -257,8 +284,13 @@ def test_monitor_session_records_suggestions_for_changed_frames_only(
         candidates = state["scan_candidates"]
         assert isinstance(candidates, tuple)
         assert all(isinstance(c, StackCandidate) and c.section == "stack" for c in candidates)
-        assert {c.ref for c in candidates} == {REF_A, REF_B}
-        assert {c.name for c in candidates} == {"OcrMonA", "OcrMonB"}
+        # Owned positive stack rows keep their old candidates; the pool also
+        # carries the catalog-backed unseen Prime discovery candidates.
+        by_ref = {c.ref: c for c in candidates}
+        assert set(by_ref) >= {REF_A, REF_B}
+        assert {by_ref[ref].name for ref in (REF_A, REF_B)} == {"OcrMonA", "OcrMonB"}
+        assert by_ref[REF_A].unseen is False and by_ref[REF_B].unseen is False
+        assert all(c.unseen is True for ref, c in by_ref.items() if ref not in (REF_A, REF_B))
         assert state["grid"] == default_stack_grid(160, 90)
         assert state["scan_ocr"] is state["engines"][0]
         assert state["scan_badge"] is state["badges"][0]
@@ -866,6 +898,333 @@ def test_settings_ocr_auto_monitor_toggle_persists_syncs_and_is_ledgerx_only(
         widget.hide()
         widget.deleteLater()
         qapp.processEvents()
+        app.shutdown()
+
+
+# --------------------------------------------------------------------------- unseen Prime discovery
+def test_monitor_candidates_include_unseen_wyrm_prime_blueprint(temp_data_dir, qapp):
+    from havvframe.vision.inventory_scan import match_stack_name
+
+    app = _app(temp_data_dir, monitor=False)
+    _seed(app, {REF_A: 2})
+    try:
+        candidates = app._build_ocr_monitor_candidates({REF_A: 2})
+        by_ref = {c.ref: c for c in candidates}
+        assert len(by_ref) == len(candidates) <= MAX_SCAN_CANDIDATES
+        wyrm = by_ref[REF_WYRM]
+        assert wyrm.unseen is True
+        assert wyrm.name == "Вирм Прайм (Чертеж)"
+        assert "Wyrm Prime Blueprint" in wyrm.aliases
+        assert "чертеж вирм прайм" in wyrm.aliases
+        match = match_stack_name("Чертёж: Вирм Прайм", candidates)
+        assert match.status == "matched" and match.ref == REF_WYRM
+        # Existing owned candidate keeps its old name/aliases/unseen=False.
+        owned = by_ref[REF_A]
+        assert owned.unseen is False and owned.aliases == () and owned.name == "OcrMonA"
+        # The extra pool is restricted to the two Prime categories only.
+        unseen_refs = [c.ref for c in candidates if c.unseen]
+        assert REF_WYRM in unseen_refs and unseen_refs
+        assert REF_A not in unseen_refs
+        for start in range(0, len(unseen_refs), 400):
+            chunk = unseen_refs[start:start + 400]
+            marks = ",".join("?" * len(chunk))
+            rows = app.db.query(
+                "SELECT game_ref, category FROM items "
+                f"WHERE game_ref IN ({marks})",
+                tuple(chunk),
+            )
+            assert len(rows) == len(chunk)
+            assert {str(row["category"]) for row in rows} <= {
+                "prime_blueprint", "prime_part"
+            }
+        excluded = app.db.query_one(
+            "SELECT game_ref FROM items WHERE category NOT IN "
+            "('prime_blueprint', 'prime_part') AND game_ref IS NOT NULL "
+            "AND game_ref != '' LIMIT 1"
+        )
+        assert excluded and excluded["game_ref"] not in unseen_refs
+    finally:
+        app.shutdown()
+
+
+def test_monitor_records_provisional_new_item_and_never_auto_applies(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    _install_idle_worker(monkeypatch)
+    notices: list[str] = []
+    summaries: list[dict] = []
+    app.notice.connect(notices.append)
+    app.ocr_monitor_summary.connect(summaries.append)
+    try:
+        for _session in range(2):
+            _open_monitor(app)
+            status = app.ocr_monitor_status()
+            token = status["token"]
+            session_id = status["session_id"]
+            assert token and session_id
+            app._handle_ocr_monitor_frame(token, _presence_result())
+            qapp.processEvents()
+            row = {
+                r["ref"]: r for r in app.ocr_store.observations("stack")
+            }[REF_WYRM]
+            assert row["qty"] == 1 and row["provisional"] == 1
+            assert row["source"] == "ocr_presence"
+            assert row["raw_name"] == "Чертёж: Вирм Прайм"
+            assert row["last_session"] == session_id
+            live = app.ocr_monitor_status()
+            assert live["active"] is True and live["new_count"] == 1
+            assert "новых позиций: 1" in live["last_summary"]
+            _close_monitor(app)
+            qapp.processEvents()
+            assert app.ledger.state()["stack"] == {REF_A: 2}
+            closed = app.ocr_monitor_status()
+            assert closed["last_auto_applied"] == 0
+            assert closed["last_auto_targets"] == {}
+            assert closed["new_count"] == 1
+            assert "новых позиций: 1" in closed["last_summary"]
+            assert notices[-1] == closed["last_summary"]
+            assert summaries[-1]["new_count"] == 1
+            assert [r["ref"] for r in summaries[-1]["new_items"]] == [REF_WYRM]
+
+        row = {
+            r["ref"]: r for r in app.ocr_store.observations("stack")
+        }[REF_WYRM]
+        assert row["seen_count"] == 2 and row["seen_sessions"] == 2
+        assert row["provisional"] == 1 and app.ledger.state()["stack"] == {REF_A: 2}
+        opened = app.stack_reconcile_open()
+        assert opened["ok"] is True
+        assert opened["ocr_prefill"] == {}
+        assert opened["ocr_conflicts"] == []
+        assert opened["ocr_summary"]["new_count"] == 1
+        assert opened["token"]["rows"] == {REF_A: 2}
+        entries = opened["ocr_new_items"]
+        assert len(entries) == 1
+        entry = entries[0]
+        assert entry["ref"] == REF_WYRM and entry["qty"] == 1
+        assert entry["observed_qty"] == 1 and entry["placeholder"] is True
+        assert entry["name"] == "Вирм Прайм (Чертеж)"
+        assert entry["en_name"] == "Wyrm Prime Blueprint"
+        assert entry["category"] == "prime_blueprint"
+        app.stack_reconcile_close(opened["session_id"])
+    finally:
+        app.shutdown()
+
+
+def test_dialog_ocr_new_item_prefill_commit_adds_ref_with_manual_event(
+    temp_data_dir, qapp
+):
+    from havvframe.ui.stack_reconcile_dialog import StackReconcileDialog
+
+    app = _app(temp_data_dir, monitor=False)
+    _seed(app, {REF_A: 2})
+    app.ocr_store.record_observation(
+        "stack", REF_WYRM, 1, ts=100.0, session_id="s1",
+        raw_name="Чертёж: Вирм Прайм", source="ocr_presence",
+    )
+    dlg = StackReconcileDialog(app)
+    try:
+        info = dlg._row_info[REF_WYRM]
+        assert info["base"] == 0 and info["new"] is True and info["dirty"] is False
+        assert info["spin"].value() == 1
+        label = info["name_item"].text()
+        assert "Вирм Прайм (Чертеж)" in label
+        assert "OCR" in label and "предвар" in label
+        assert "Новых: 1" in dlg._counters_label.text()
+        assert "Новых позиций OCR: 1" in dlg._scan_label.text()
+        assert dlg._draft_added == {REF_WYRM}
+        assert dlg._targets() == {REF_A: 2, REF_WYRM: 1}
+        # The user can adjust the provisional qty; that marks the row dirty.
+        info["spin"].setValue(3)
+        assert info["dirty"] is True and dlg._targets()[REF_WYRM] == 3
+        dlg._submit()
+        qapp.processEvents()
+        assert dlg._result is not None and dlg._result["ok"] is True
+        assert app.ledger.state()["stack"] == {REF_A: 2, REF_WYRM: 3}
+        event = app.db.query_one(
+            "SELECT * FROM ledger_events WHERE section='stack' AND ref=? "
+            "ORDER BY id DESC LIMIT 1",
+            (REF_WYRM,),
+        )
+        assert event["delta"] == 3 and event["reason"] == "manual"
+        assert event["source"] == "manual_reconcile"
+        assert event["detail"] == "ручная сверка стеков"
+        assert event["resolved"] == 1
+        row = {
+            r["ref"]: r for r in app.ocr_store.observations("stack")
+        }[REF_WYRM]
+        assert row["qty"] == 3 and row["provisional"] == 0
+        assert row["conflict"] == 0 and row["alt_qty"] is None
+        assert row["seen_count"] == 1 and row["seen_sessions"] == 1
+        assert row["last_session"] == ""
+        reopened = app.stack_reconcile_open()
+        assert reopened["token"]["rows"] == {REF_A: 2, REF_WYRM: 3}
+        assert reopened["ocr_prefill"] == {}
+        assert reopened["ocr_new_items"] == []
+        assert reopened["ocr_summary"]["new_count"] == 0
+        app.stack_reconcile_close(reopened["session_id"])
+    finally:
+        dlg.deleteLater()
+        qapp.processEvents()
+        app.shutdown()
+
+
+def test_dialog_removed_ocr_new_item_is_dismissed_and_not_readded(temp_data_dir, qapp):
+    from havvframe.ui.stack_reconcile_dialog import StackReconcileDialog
+
+    app = _app(temp_data_dir, monitor=False)
+    _seed(app, {REF_A: 2})
+    app.ocr_store.record_observation(
+        "stack", REF_WYRM, 1, ts=100.0, session_id="s1",
+        raw_name="Чертёж: Вирм Прайм", source="ocr_presence",
+    )
+    dlg = StackReconcileDialog(app)
+    try:
+        assert REF_WYRM in dlg._row_info
+        dlg._row_info[REF_WYRM]["spin"].setValue(0)  # remove the new draft row
+        dlg._submit()
+        qapp.processEvents()
+        assert dlg._result is not None and dlg._result["ok"] is True
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        assert app.ocr_store.observations("stack") == []
+        reopened = app.stack_reconcile_open()
+        assert reopened["ocr_new_items"] == []
+        assert reopened["ocr_summary"]["new_count"] == 0
+        app.stack_reconcile_close(reopened["session_id"])
+    finally:
+        dlg.deleteLater()
+        qapp.processEvents()
+        app.shutdown()
+
+
+def test_dialog_new_item_conflict_keeps_draft_and_observation_then_retry(
+    temp_data_dir, qapp
+):
+    from havvframe.ui.stack_reconcile_dialog import StackReconcileDialog
+
+    app = _app(temp_data_dir, monitor=False)
+    _seed(app, {REF_A: 2})
+    app.ocr_store.record_observation(
+        "stack", REF_WYRM, 1, ts=100.0, session_id="s1",
+        raw_name="Чертёж: Вирм Прайм", source="ocr_presence",
+    )
+    dlg = StackReconcileDialog(app)
+    try:
+        dlg._row_info[REF_WYRM]["spin"].setValue(2)
+        # A concurrent ledger event invalidates the token while the dialog is open.
+        assert app.ledger.add_event("stack", REF_B, 1, "reward", "ee_log") is True
+        dlg._submit()
+        qapp.processEvents()
+        assert dlg._result is None and dlg._conflict is True
+        assert app.ledger.state()["stack"] == {REF_A: 2, REF_B: 1}
+        row = {
+            r["ref"]: r for r in app.ocr_store.observations("stack")
+        }[REF_WYRM]
+        assert row["qty"] == 1 and row["provisional"] == 1  # rolled back / not confirmed
+        assert dlg._row_info[REF_WYRM]["spin"].value() == 2
+        assert dlg._row_info[REF_WYRM]["dirty"] is True
+        assert dlg._error_label.text()
+        dlg._refresh_current_token()
+        qapp.processEvents()
+        assert dlg._conflict is False
+        assert dlg._row_info[REF_WYRM]["spin"].value() == 2
+        assert "OCR" in dlg._row_info[REF_WYRM]["name_item"].text()
+        dlg._submit()
+        qapp.processEvents()
+        assert dlg._result is not None and dlg._result["ok"] is True
+        assert app.ledger.state()["stack"] == {REF_A: 2, REF_B: 1, REF_WYRM: 2}
+        row = {
+            r["ref"]: r for r in app.ocr_store.observations("stack")
+        }[REF_WYRM]
+        assert row["qty"] == 2 and row["provisional"] == 0
+    finally:
+        dlg.deleteLater()
+        qapp.processEvents()
+        app.shutdown()
+
+
+def test_inventory_page_label_shows_provisional_new_count(temp_data_dir, qapp):
+    from havvframe.ui.pages_inventory import InventoryPage
+
+    app = _app(temp_data_dir, monitor=False, mode="ledgerx")
+    _seed(app, {REF_A: 2})
+    page = InventoryPage(app)
+    page.show()
+    qapp.processEvents()
+    try:
+        label = page._ocr_monitor_label
+        app._ocr_monitor_status.update({
+            "active": False, "enabled": True, "changed_count": 0,
+            "conflict_count": 0, "new_count": 2,
+            "last_summary": (
+                "OCR-инвентарь: изменений 0, спорных 0, новых позиций: 2. "
+                "Откройте «Сверить стеки»."
+            ),
+        })
+        app.ocr_monitor_changed.emit()
+        qapp.processEvents()
+        assert "новых позиций: 2" in label.text()
+        assert "Сверить стеки" in label.text()
+        app._ocr_monitor_status.update({"active": True})
+        app.ocr_monitor_changed.emit()
+        qapp.processEvents()
+        assert "новых позиций: 2" in label.text()
+        app._ocr_monitor_status.update({"active": False, "new_count": 0})
+        app.ocr_monitor_changed.emit()
+        qapp.processEvents()
+        assert "новых позиций" not in label.text()
+    finally:
+        try:
+            page._timer.stop()
+            page.hide()
+            page.deleteLater()
+            qapp.processEvents()
+        except Exception:  # noqa: BLE001
+            pass
+        app.shutdown()
+
+
+def test_monitor_never_records_presence_for_owned_or_already_suggested_refs(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    _install_idle_worker(monkeypatch)
+    try:
+        _open_monitor(app)
+        token = app.ocr_monitor_status()["token"]
+        # Defensive: even a forged presence entry for an owned ref is ignored;
+        # qty=1 is never inferred for an existing row.
+        app._handle_ocr_monitor_frame(
+            token, _presence_result(ref=REF_A, name="OcrMonA", ocr_name="OcrMonA")
+        )
+        qapp.processEvents()
+        assert app.ocr_store.observations("stack") == []
+        # A presence entry for a ref that also has a quantity suggestion in the
+        # same frame is superseded by that suggestion (qty 2, not qty 1).
+        suggestion = ScanSuggestion(
+            ref=REF_WYRM, name="Вирм Прайм (Чертеж)", qty=2, cell_indices=(0,),
+            score=100.0, ocr_name="Чертёж: Вирм Прайм", match_via="ocr",
+            provisional=True,
+        )
+        presence_result = _presence_result()
+        mixed = InventoryScanResult(
+            cells=presence_result.cells,
+            suggestions=(suggestion,),
+            summary=presence_result.summary,
+            conflicts=(),
+            presence=presence_result.presence,
+        )
+        app._handle_ocr_monitor_frame(token, mixed)
+        qapp.processEvents()
+        rows = app.ocr_store.observations("stack")
+        assert len(rows) == 1 and rows[0]["ref"] == REF_WYRM
+        assert rows[0]["qty"] == 2 and rows[0]["provisional"] == 1
+        assert rows[0]["source"] == "ocr"
+        _close_monitor(app)
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+    finally:
         app.shutdown()
 
 

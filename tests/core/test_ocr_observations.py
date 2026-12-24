@@ -10,7 +10,7 @@ import pytest
 from havvframe.core.db import Database, DatabaseError
 from havvframe.core.models import InventorySnapshot
 from havvframe.inventory.ledger import InventoryLedger
-from havvframe.inventory.ocr_observations import OcrObservationStore
+from havvframe.inventory.ocr_observations import PRESENCE_SOURCE, OcrObservationStore
 
 A = "/Lotus/Types/Items/MiscItems/Kuva"
 B = "/Lotus/Types/Items/MiscItems/Credits"
@@ -39,6 +39,7 @@ EXPECTED_COLUMNS = [
     "last_session",
     "raw_name",
     "source",
+    "provisional",
 ]
 
 
@@ -119,6 +120,7 @@ def test_schema_columns_primary_key_index_and_idempotency(db):
     assert defaults["last_session"] == "''"
     assert defaults["raw_name"] == "''"
     assert defaults["source"] == "'ocr'"
+    assert defaults["provisional"] == "0"
     notnull = {col["name"]: col["notnull"] for col in info}
     assert notnull["alt_qty"] == 0
     for name in (
@@ -136,6 +138,7 @@ def test_schema_columns_primary_key_index_and_idempotency(db):
         "last_session",
         "raw_name",
         "source",
+        "provisional",
     ):
         assert notnull[name] == 1, name
 
@@ -413,6 +416,7 @@ def test_record_observation_accepts_bounds_and_rank_sentinels(db):
         "last_session": "s",
         "raw_name": "Kuva",
         "source": "ocr",
+        "provisional": 0,
     }
     assert _raw_row(db, "stack", A)["rank"] == -1
     assert _raw_row(db, "stack", A)["alt_qty"] is None
@@ -604,6 +608,7 @@ def test_unseen_rows_are_never_modified_or_deleted(db):
         "last_session": "s1",
         "raw_name": "B",
         "source": "ocr",
+        "provisional": 0,
     }
     assert observed[A]["seen_count"] == 2 and observed[A]["seen_sessions"] == 2
     summary = store.summary({A: 5})
@@ -713,6 +718,8 @@ def test_summary_empty_store_and_none_current_rows(db):
         "unchanged_count": 0,
         "absent_count": 0,
         "absent": [],
+        "new_count": 0,
+        "new_items": [],
         "last_seen": None,
     }
     assert store.prefill_targets({}) == {}
@@ -1306,3 +1313,236 @@ def test_concurrent_record_observation_is_serialized(db):
     assert row["seen_sessions"] == 1
     assert row["conflict"] == 0 and row["alt_qty"] is None
     assert row["first_seen"] == 100.0 and row["last_seen"] == 124.0
+
+
+# --------------------------------------------------------------------------- provisional new items
+W = "/Lotus/Types/Recipes/SentinelRecipes/PrimeWyrmSentinelBlueprint"
+
+
+def test_provisional_presence_is_a_new_item_but_never_changed_prefill_or_auto(db):
+    store = _store(db)
+    row = store.record_observation(
+        "stack",
+        W,
+        1,
+        ts=100.0,
+        session_id="s1",
+        raw_name="Чертёж: Вирм Прайм",
+        source=PRESENCE_SOURCE,
+    )
+    assert row["provisional"] == 1 and row["source"] == PRESENCE_SOURCE
+    assert row["qty"] == 1 and row["seen_count"] == 1
+    summary = store.summary({A: 5})
+    assert summary["new_count"] == 1
+    assert [r["ref"] for r in summary["new_items"]] == [W]
+    new = summary["new_items"][0]
+    assert new["ref"] == W and new["qty"] == 1 and new["observed_qty"] == 1
+    assert new["current_qty"] is None and new["provisional"] == 1
+    assert new["source"] == PRESENCE_SOURCE
+    assert summary["changed"] == [] and summary["changed_count"] == 0
+    assert summary["conflicts"] == [] and summary["conflict_count"] == 0
+    assert summary["unchanged_count"] == 0
+    assert summary["absent"] == [W] and summary["absent_count"] == 1
+    assert store.prefill_targets({A: 5}) == {}
+    assert store.auto_apply_targets({A: 5}, session_id="s1") == {}
+    assert store.summary(None)["new_count"] == 0 and store.summary(None)["new_items"] == []
+    assert "new_count" in summary and "new_items" in summary
+
+    # A second session repeats the placeholder: still a new item, still never
+    # auto-applied even though the ref is now in current_rows and would pass
+    # every ordinary auto-apply gate (fresh session, two sessions, plausible).
+    again = store.record_observation(
+        "stack", W, 1, ts=200.0, session_id="s2", source=PRESENCE_SOURCE
+    )
+    assert again["seen_count"] == 2 and again["seen_sessions"] == 2
+    assert store.auto_apply_targets({W: 2}, session_id="s2") == {}
+    assert store.prefill_targets({W: 2}) == {}
+    assert store.summary({W: 2})["changed_count"] == 0
+    assert store.summary({W: 2})["new_count"] == 0
+    assert store.summary({W: 2})["unchanged_count"] == 0
+    # It stays a new item while the ref is absent from the ledger.
+    assert store.summary({})["new_count"] == 1
+
+
+def test_provisional_is_quantity_neutral_and_presence_never_downgrades_measured(db):
+    store = _store(db)
+    store.record_observation(
+        "stack", W, 1, ts=100.0, session_id="s1", source=PRESENCE_SOURCE
+    )
+    # A real measured observation for the (now owned) ref replaces the
+    # placeholder instead of becoming an alternate/conflict.
+    measured = store.record_observation(
+        "stack", W, 4, ts=200.0, session_id="s2", raw_name="ocr", source="ocr"
+    )
+    assert measured["qty"] == 4 and measured["provisional"] == 0
+    assert measured["seen_count"] == 1 and measured["seen_sessions"] == 1
+    assert measured["alt_qty"] is None and measured["conflict"] == 0
+    assert store.summary({W: 2})["changed"][0]["qty"] == 4
+    assert store.prefill_targets({W: 2}) == {W: 4}
+    # A presence-only sighting of an ordinary measured row changes nothing.
+    before = store.observations("stack")[0]
+    noop = store.record_observation(
+        "stack", W, 1, ts=300.0, session_id="s3", source=PRESENCE_SOURCE
+    )
+    assert noop == before
+
+    # Measured provisional reading replaces a placeholder and stays provisional.
+    store.record_observation(
+        "stack", B, 1, ts=100.0, session_id="s1", source=PRESENCE_SOURCE
+    )
+    upgrade = store.record_observation(
+        "stack", B, 2, ts=200.0, session_id="s2", provisional=True
+    )
+    assert upgrade["qty"] == 2 and upgrade["provisional"] == 1
+    assert upgrade["seen_count"] == 1 and upgrade["seen_sessions"] == 1
+    # A later placeholder must not downgrade the measured provisional reading.
+    ignored = store.record_observation(
+        "stack", B, 1, ts=300.0, session_id="s3", source=PRESENCE_SOURCE
+    )
+    assert ignored["qty"] == 2 and ignored["provisional"] == 1
+    assert ignored["seen_count"] == 1 and ignored["last_session"] == "s2"
+    assert [r["ref"] for r in store.summary({})["new_items"]] == [B]
+
+
+def test_provisional_conflict_is_kept_out_of_quantity_conflicts_and_auto_apply(db):
+    store = _store(db)
+    store.record_observation(
+        "stack", C, 1, ts=100.0, session_id="s1", source=PRESENCE_SOURCE
+    )
+    store.record_observation(
+        "stack", C, 1, ts=110.0, session_id="s1", source=PRESENCE_SOURCE
+    )
+    row = store.observations("stack")[0]
+    assert row["seen_count"] == 2 and row["seen_sessions"] == 1
+    store.record_observation(
+        "stack", C, 2, ts=120.0, session_id="s2", provisional=True
+    )
+    store.record_observation(
+        "stack", C, 3, ts=130.0, session_id="s3", provisional=True
+    )
+    row = store.observations("stack")[0]
+    assert row["provisional"] == 1 and row["conflict"] == 1
+    assert row["qty"] == 2 and row["alt_qty"] == 3
+    summary = store.summary({})
+    assert summary["conflicts"] == [] and summary["conflict_count"] == 0
+    assert summary["changed"] == [] and summary["changed_count"] == 0
+    assert summary["new_count"] == 1
+    new = summary["new_items"][0]
+    assert new["ref"] == C and new["provisional"] == 1 and new["conflict"] == 1
+    assert new["observed_qty"] == 2 and new["current_qty"] is None
+    assert store.prefill_targets({}) == {}
+    # Present in the ledger => still never auto-applied while provisional.
+    assert store.auto_apply_targets({C: 5}, session_id="s3") == {}
+
+
+def test_confirm_applied_promotes_a_provisional_new_ref_to_a_normal_row(db):
+    store = _store(db)
+    store.record_observation(
+        "stack", W, 1, ts=100.0, session_id="s1", source=PRESENCE_SOURCE
+    )
+    assert store.summary({}).get("new_count") == 1
+    updated = store.confirm_applied({W: 3}, ts=500.0)
+    assert updated == 1
+    row = store.observations("stack")[0]
+    assert row["qty"] == 3 and row["provisional"] == 0
+    assert row["seen_count"] == 1 and row["seen_sessions"] == 1
+    assert row["conflict"] == 0 and row["alt_qty"] is None
+    assert row["last_session"] == "" and row["last_seen"] == 500.0
+    assert row["source"] == PRESENCE_SOURCE  # history kept
+    # Normal summary behavior resumes: the applied qty is no longer "changed"
+    # and the ref is not a new item; no re-prompt loop.
+    summary = store.summary({W: 3})
+    assert summary["new_count"] == 0 and summary["new_items"] == []
+    assert summary["changed"] == [] and summary["unchanged_count"] == 1
+    assert summary["absent"] == [] and summary["absent_count"] == 0
+    assert store.prefill_targets({W: 3}) == {}
+    # A later presence-only sighting of the confirmed row changes nothing.
+    before = store.observations("stack")[0]
+    assert store.record_observation(
+        "stack", W, 1, ts=600.0, session_id="s2", source=PRESENCE_SOURCE
+    ) == before
+    # If the user later removes the row, the promoted observation is an
+    # ordinary absent row (not a new-item suggestion again).
+    gone = store.summary({})
+    assert gone["absent"] == [W] and gone["new_count"] == 0
+
+
+def test_dismiss_provisional_deletes_only_declined_provisional_rows(db):
+    store = _store(db)
+    store.record_observation(
+        "stack", W, 1, ts=100.0, session_id="s1", source=PRESENCE_SOURCE
+    )
+    store.record_observation(
+        "stack", B, 5, ts=100.0, session_id="s1", raw_name="old absent"
+    )
+    store.record_observation(
+        "equip", W, 1, ts=100.0, session_id="s1", source=PRESENCE_SOURCE
+    )
+    assert store.dismiss_provisional([W, B]) == 1
+    rows = store.observations()
+    assert [(r["section"], r["ref"]) for r in rows] == [("equip", W), ("stack", B)]
+    assert store.dismiss_provisional([W, B]) == 0
+    assert store.dismiss_provisional([]) == 0
+    for bad in ("not a list", W, {W: 1}, 5):
+        with pytest.raises(ValueError):
+            store.dismiss_provisional(bad)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        store.dismiss_provisional([W, ""])
+
+
+def test_provisional_flag_validation_and_batch_override(db):
+    store = _store(db)
+    with pytest.raises(ValueError):
+        store.record_observation("stack", W, 2, source=PRESENCE_SOURCE)
+    with pytest.raises(ValueError):
+        store.record_observation("stack", W, 1, provisional=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        store.record_observations(
+            [{"section": "stack", "ref": W, "qty": 2, "source": PRESENCE_SOURCE}]
+        )
+    with pytest.raises(ValueError):
+        store.record_observations(
+            [{"section": "stack", "ref": W, "qty": 1}], provisional="yes"  # type: ignore[arg-type]
+        )
+    assert store.observations() == []
+    count = store.record_observations(
+        [
+            {"section": "stack", "ref": W, "qty": 1, "source": PRESENCE_SOURCE},
+            {"section": "stack", "ref": B, "qty": 5, "provisional": True},
+        ],
+        ts=100.0,
+        session_id="s1",
+    )
+    assert count == 2
+    rows = {r["ref"]: r for r in store.observations("stack")}
+    assert rows[W]["provisional"] == 1 and rows[W]["source"] == PRESENCE_SOURCE
+    assert rows[B]["provisional"] == 1 and rows[B]["source"] == "ocr" and rows[B]["qty"] == 5
+    summary = store.summary({})
+    assert [r["ref"] for r in summary["new_items"]] == [B, W]
+    assert summary["new_count"] == 2
+
+
+def test_old_observation_table_is_migrated_with_provisional_default_zero(db):
+    db.execute(
+        "CREATE TABLE ocr_observations ("
+        "section TEXT NOT NULL, ref TEXT NOT NULL, rank INTEGER NOT NULL DEFAULT -1, "
+        "qty INTEGER NOT NULL, seen_count INTEGER NOT NULL DEFAULT 1, "
+        "seen_sessions INTEGER NOT NULL DEFAULT 1, alt_qty INTEGER, "
+        "alt_count INTEGER NOT NULL DEFAULT 0, alt_sessions INTEGER NOT NULL DEFAULT 0, "
+        "conflict INTEGER NOT NULL DEFAULT 0, first_seen REAL NOT NULL, "
+        "last_seen REAL NOT NULL, last_session TEXT NOT NULL DEFAULT '', "
+        "raw_name TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'ocr', "
+        "PRIMARY KEY (section, ref, rank))"
+    )
+    db.execute(
+        "INSERT INTO ocr_observations (section, ref, qty, first_seen, last_seen) "
+        "VALUES ('stack', ?, 5, 10.0, 10.0)",
+        (A,),
+    )
+    store = _store(db)
+    columns = [c["name"] for c in db.query("PRAGMA table_info(ocr_observations)")]
+    assert "provisional" in columns
+    rows = store.observations("stack")
+    assert len(rows) == 1 and rows[0]["provisional"] == 0 and rows[0]["qty"] == 5
+    # The migrated row keeps working as ordinary quantity evidence.
+    assert store.summary({A: 3})["changed_count"] == 1
