@@ -70,6 +70,10 @@ from .vision.screen import ScreenLayout, capture_screen
 
 log = logging.getLogger("havvframe.app")
 
+#: Worker-thread pause after the dialog hides its windows and before the screen
+#: grab, so the compositor has time to remove the app from the monitor image.
+SCAN_CAPTURE_DELAY_S = 0.5
+
 
 def _create_badge_ocr() -> Optional[Any]:
     """Best-effort Tesseract engine (PSM 10) for top-left quantity badges.
@@ -2333,8 +2337,16 @@ class HavvFrameApp(QObject):
         The main OCR reads names; an optional Tesseract ``psm="10"`` engine
         reads the tiny top-left quantity badges.  Both engines are created and
         closed in this worker; a badge-engine failure only drops the badge
-        evidence (``badge_ocr=None``), never the scan.
+        evidence (``badge_ocr=None``), never the scan.  The worker sleeps
+        :data:`SCAN_CAPTURE_DELAY_S` before grabbing the screen so the
+        compositor can remove the hidden dialog/main window from the capture.
         """
+        try:
+            delay = float(SCAN_CAPTURE_DELAY_S)
+        except (TypeError, ValueError):
+            delay = 0.5
+        if delay > 0.0:
+            time.sleep(delay)
         image = capture_screen()
         ocr = create_ocr()
         try:

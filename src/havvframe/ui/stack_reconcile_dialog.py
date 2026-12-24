@@ -120,6 +120,9 @@ class StackReconcileDialog(QDialog):
         #: controller scan signals we connected to (disconnected on close/done)
         self._scan_signal_done: Any = None
         self._scan_signal_failed: Any = None
+        #: windows hidden for the screen capture: (widget, was_maximized,
+        #: was_visible, was_minimized); restored on result/failure/cancel
+        self._scan_hidden_windows: list[tuple[Any, bool, bool, bool]] = []
         #: controller signal we connected to (disconnected on close/done)
         self._inv_signal: Any = None
         self.setWindowTitle("Сверить стеки")
@@ -829,6 +832,10 @@ class StackReconcileDialog(QDialog):
         }
         self._set_scan_status("Сканирую экран…")
         self._update_scan_controls()
+        # The screen grab would otherwise OCR our own dialog/main window, which
+        # is necessarily in front of the game.  Hide them before the controller
+        # starts its worker; every exit path below restores them again.
+        self._hide_scan_windows()
         start_error = ""
         try:
             raw_token = fn(candidates)
@@ -842,10 +849,16 @@ class StackReconcileDialog(QDialog):
         except (TypeError, ValueError):
             token = 0
         if self._closed:
+            self._restore_scan_windows(show_dialog=False)
+            self._scan_inflight = False
+            self._scan_token = None
+            self._scan_early.clear()
+            self._scan_request_values = {}
             if token > 0:
                 self._cancel_scan_at_controller(token)
             return
         if token <= 0:
+            self._restore_scan_windows()
             self._scan_inflight = False
             self._scan_token = None
             self._scan_early.clear()
@@ -863,6 +876,62 @@ class StackReconcileDialog(QDialog):
         if early is not None:
             self._accept_scan_signal(early[0], token, early[1])
 
+    def _hide_scan_windows(self) -> None:
+        """Temporarily hide this dialog and its main window before a screen grab."""
+        self._restore_scan_windows(show_dialog=True)  # defensive: nothing stays hidden
+        windows: list[Any] = [self]
+        try:
+            parent = self.parentWidget()
+            main = parent.window() if parent is not None else None
+        except Exception:  # noqa: BLE001 - no parent/main window is fine
+            main = None
+        if main is not None and main is not self and main not in windows:
+            windows.append(main)
+        hidden: list[tuple[Any, bool, bool, bool]] = []
+        for widget in windows:
+            try:
+                if not widget.isVisible():
+                    continue
+                was_maximized = bool(widget.isMaximized())
+                was_minimized = bool(widget.isMinimized())
+                widget.hide()
+                hidden.append((widget, was_maximized, True, was_minimized))
+            except Exception:  # noqa: BLE001 - hiding is best effort; never crash
+                continue
+        self._scan_hidden_windows = hidden
+
+    def _restore_scan_windows(self, *, show_dialog: bool = True) -> None:
+        """Undo :meth:`_hide_scan_windows`; the main window is restored first.
+
+        ``show_dialog=False`` is used when the dialog is being rejected/closed
+        (the main window still comes back).  The stored list is always cleared.
+        """
+        hidden = self._scan_hidden_windows
+        self._scan_hidden_windows = []
+        # Restore in reverse hide order: main window before its dialog child.
+        for widget, was_maximized, was_visible, was_minimized in reversed(hidden):
+            if not was_visible:
+                continue
+            try:
+                if widget is self:
+                    if not show_dialog or self._closed:
+                        continue
+                    self.show()
+                    self.raise_()
+                    self.activateWindow()
+                    continue
+                if was_minimized:
+                    widget.showMinimized()
+                    continue
+                if was_maximized:
+                    widget.showMaximized()
+                else:
+                    widget.show()
+                widget.raise_()
+                widget.activateWindow()
+            except Exception:  # noqa: BLE001 - keep restoring the other windows
+                continue
+
     def _cancel_scan_at_controller(self, token: int) -> None:
         fn = getattr(self._controller, "cancel_inventory_stack_scan", None)
         if callable(fn):
@@ -871,13 +940,14 @@ class StackReconcileDialog(QDialog):
             except Exception:  # noqa: BLE001
                 pass
 
-    def _cancel_scan(self) -> None:
+    def _cancel_scan(self, *, restore_dialog: bool = True) -> None:
         token = self._scan_token
         had_work = self._scan_inflight or token is not None
         self._scan_token = None
         self._scan_inflight = False
         self._scan_early.clear()
         self._scan_request_values = {}
+        self._restore_scan_windows(show_dialog=restore_dialog)
         if token is not None:
             self._cancel_scan_at_controller(token)
         elif had_work:
@@ -920,6 +990,7 @@ class StackReconcileDialog(QDialog):
         self._scan_token = None
         self._scan_inflight = False
         self._scan_early.clear()
+        self._restore_scan_windows()
         try:
             try:
                 if kind == "done":
@@ -1186,12 +1257,12 @@ class StackReconcileDialog(QDialog):
 
     def _cleanup(self) -> None:
         self._closed = True
-        self._cancel_scan()
+        self._cancel_scan(restore_dialog=False)
         self._invalidate_token()
         self._disconnect_controller()
 
     def reject(self) -> None:  # noqa: D401 - QDialog API
-        self._cancel_scan()
+        self._cancel_scan(restore_dialog=False)
         self._invalidate_token()
         super().reject()
 

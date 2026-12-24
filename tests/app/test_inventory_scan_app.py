@@ -154,6 +154,7 @@ def test_worker_job_captures_builds_ocr_scans_with_default_or_env_grid(
 ):
     app = _app()
     try:
+        monkeypatch.setattr(app_module, "SCAN_CAPTURE_DELAY_S", 0.0)
         calls: dict = {}
         image = Image.new("RGB", (128, 128), (1, 2, 3))
         engine = _FakeEngine()
@@ -267,6 +268,7 @@ def test_worker_job_tolerates_missing_badge_engine_and_closes_both_on_error(
 ):
     app = _app()
     try:
+        monkeypatch.setattr(app_module, "SCAN_CAPTURE_DELAY_S", 0.0)
         image = Image.new("RGB", (64, 64))
         engine = _FakeEngine()
         badge_engine = _FakeEngine()
@@ -327,6 +329,63 @@ def test_worker_job_tolerates_missing_badge_engine_and_closes_both_on_error(
         assert failures[0][0] == token3 and "RuntimeError: scan boom" in failures[0][1]
         assert engine.closed is True and badge_engine.closed is True
     finally:
+        app.shutdown()
+
+
+def test_worker_sleeps_before_capture_off_the_ui_thread(temp_data_dir, qapp, monkeypatch):
+    import time as real_time
+
+    app = _app()
+    entered = threading.Event()
+    gate = threading.Event()
+    try:
+        assert app_module.SCAN_CAPTURE_DELAY_S == pytest.approx(0.5)
+        calls: list[str] = []
+        sleep_calls: list[float] = []
+        image = Image.new("RGB", (64, 64))
+        engine = _FakeEngine()
+
+        class _BlockingTime:
+            def sleep(self, seconds):
+                sleep_calls.append(seconds)
+                calls.append("sleep")
+                entered.set()
+                assert gate.wait(10.0)
+
+            def __getattr__(self, name):
+                return getattr(real_time, name)
+
+        monkeypatch.setattr(app_module, "time", _BlockingTime())
+        monkeypatch.setattr(app_module, "SCAN_CAPTURE_DELAY_S", 0.5)
+        monkeypatch.setattr(app_module, "_create_badge_ocr", lambda: None)
+
+        def fake_capture():
+            calls.append("capture")
+            return image
+
+        def fake_scan(*_args, **_kwargs):
+            calls.append("scan")
+            return _scan_result()
+
+        monkeypatch.setattr(app_module, "capture_screen", fake_capture)
+        monkeypatch.setattr(app_module, "create_ocr", lambda: engine)
+        monkeypatch.setattr(app_module, "scan_inventory_stacks", fake_scan)
+        results: list[int] = []
+        app.inventory_scan_done.connect(lambda token, result: results.append(token))
+
+        started = real_time.monotonic()
+        token = app.start_inventory_stack_scan(_candidates())
+        # The UI thread returned while the worker is still blocked in the sleep.
+        assert token > 0 and real_time.monotonic() - started < 2.0
+        assert entered.wait(5.0)
+        assert calls == ["sleep"] and sleep_calls == [0.5]
+        assert results == []
+        gate.set()
+        assert _wait_until(qapp, lambda: results == [token])
+        assert calls == ["sleep", "capture", "scan"]
+        assert engine.closed is True
+    finally:
+        gate.set()
         app.shutdown()
 
 
@@ -457,6 +516,7 @@ def test_capture_failure_is_reported_via_signal_not_raised(
     temp_data_dir, qapp, monkeypatch
 ):
     app = _app()
+    monkeypatch.setattr(app_module, "SCAN_CAPTURE_DELAY_S", 0.0)
     failures: list[tuple[int, str]] = []
     done: list[int] = []
     app.inventory_scan_failed.connect(lambda token, msg: failures.append((token, msg)))
@@ -1078,3 +1138,262 @@ def test_invalid_scan_payload_keeps_draft_and_re_enables(qapp):
         assert controller.commit_calls == []
     finally:
         _close_dialog(qapp, dlg)
+
+
+# --------------------------------------------------------------------------- auto-hide for screen capture
+def _windowed_dialog(qapp, controller, *, maximized: bool = False):
+    from PySide6.QtWidgets import QMainWindow
+
+    from havvframe.ui.stack_reconcile_dialog import StackReconcileDialog
+
+    main = QMainWindow()
+    main.resize(640, 480)
+    if maximized:
+        main.showMaximized()
+    else:
+        main.show()
+    dlg = StackReconcileDialog(controller, main)
+    dlg.show()
+    qapp.processEvents()
+    return main, dlg
+
+
+def _close_windowed(qapp, main, dlg) -> None:
+    try:
+        _close_dialog(qapp, dlg)
+    finally:
+        try:
+            main.close()
+        except Exception:  # noqa: BLE001
+            pass
+        main.deleteLater()
+        qapp.processEvents()
+
+
+def test_dialog_hides_dialog_and_parent_window_before_start_then_restores_on_done(qapp):
+    controller = _ScanController()
+    main, dlg = _windowed_dialog(qapp, controller)
+    try:
+        assert dlg.isVisible() is True and main.isVisible() is True
+        original_start = controller.start_inventory_stack_scan
+        visibility_during_start: list[tuple[bool, bool]] = []
+
+        def start_spy(candidates):
+            # The hide must already have happened when controller.start is called.
+            visibility_during_start.append((dlg.isVisible(), main.isVisible()))
+            return original_start(candidates)
+
+        controller.start_inventory_stack_scan = start_spy
+        dlg._btn_scan.click()
+        token = dlg._scan_token
+        assert token is not None and dlg._scan_inflight is True
+        assert visibility_during_start == [(False, False)]
+        assert dlg.isVisible() is False and main.isVisible() is False
+        assert len(dlg._scan_hidden_windows) == 2
+        hidden = dlg._scan_hidden_windows
+        assert [entry[0] for entry in hidden] == [dlg, main]  # dialog, then main
+        assert all(entry[1] is False and entry[2] is True for entry in hidden)
+
+        controller.inventory_scan_done.emit(
+            token, _ui_result([_sug("ref:a", 9, ocr_name="Морфиды")])
+        )
+        qapp.processEvents()
+        assert dlg.isVisible() is True and main.isVisible() is True
+        assert dlg._scan_hidden_windows == []
+        assert dlg._row_info["ref:a"]["spin"].value() == 9
+        assert controller.commit_calls == []
+    finally:
+        _close_windowed(qapp, main, dlg)
+
+
+def test_dialog_hides_until_failure_then_restores_both_windows(qapp):
+    controller = _ScanController()
+    main, dlg = _windowed_dialog(qapp, controller)
+    try:
+        dlg._btn_scan.click()
+        token = dlg._scan_token
+        assert dlg.isVisible() is False and main.isVisible() is False
+        controller.inventory_scan_failed.emit(token, "OCR boom")
+        qapp.processEvents()
+        assert dlg.isVisible() is True and main.isVisible() is True
+        assert dlg._scan_hidden_windows == []
+        assert "Не удалось просканировать экран: OCR boom" in dlg._scan_label.text()
+        assert dlg._btn_scan.isEnabled() is True
+    finally:
+        _close_windowed(qapp, main, dlg)
+
+
+def test_dialog_restores_immediately_when_start_is_refused_or_raises(qapp):
+    controller = _ScanController()
+    main, dlg = _windowed_dialog(qapp, controller)
+    try:
+        original_start = controller.start_inventory_stack_scan
+        controller.start_inventory_stack_scan = lambda candidates: 0
+        dlg._btn_scan.click()
+        qapp.processEvents()
+        assert dlg.isVisible() is True and main.isVisible() is True
+        assert dlg._scan_hidden_windows == []
+        assert dlg._scan_inflight is False and dlg._scan_token is None
+        assert "Не удалось запустить сканирование" in dlg._scan_label.text()
+
+        def boom(candidates):
+            raise RuntimeError("boom")
+
+        controller.start_inventory_stack_scan = boom
+        dlg._btn_scan.click()
+        qapp.processEvents()
+        assert dlg.isVisible() is True and main.isVisible() is True
+        assert dlg._scan_hidden_windows == []
+        assert dlg._scan_inflight is False
+        assert "RuntimeError: boom" in dlg._scan_label.text()
+        controller.start_inventory_stack_scan = original_start
+    finally:
+        _close_windowed(qapp, main, dlg)
+
+
+def test_dialog_restores_right_away_for_an_immediate_in_process_result(qapp):
+    class _ImmediateController(_ScanController):
+        def start_inventory_stack_scan(self, candidates):
+            self.scan_calls.append(list(candidates))
+            self._token_seq += 1
+            token = self._token_seq
+            self.inventory_scan_done.emit(
+                token, _ui_result([_sug("ref:a", 8, ocr_name="Морфиды")])
+            )
+            return token
+
+    controller = _ImmediateController()
+    main, dlg = _windowed_dialog(qapp, controller)
+    try:
+        dlg._btn_scan.click()
+        qapp.processEvents()
+        assert dlg._row_info["ref:a"]["spin"].value() == 8
+        assert dlg.isVisible() is True and main.isVisible() is True
+        assert dlg._scan_hidden_windows == []
+        assert dlg._scan_inflight is False and dlg._btn_scan.isEnabled() is True
+    finally:
+        _close_windowed(qapp, main, dlg)
+
+
+def test_dialog_reject_while_hidden_restores_main_but_not_the_closed_dialog(qapp):
+    controller = _ScanController()
+    main, dlg = _windowed_dialog(qapp, controller)
+    try:
+        dlg._btn_scan.click()
+        token = dlg._scan_token
+        assert dlg.isVisible() is False and main.isVisible() is False
+        assert token is not None
+        dlg.reject()
+        qapp.processEvents()
+        assert main.isVisible() is True
+        assert dlg.isVisible() is False and dlg._closed is True
+        assert dlg._scan_hidden_windows == []
+        assert token in controller.cancel_calls
+    finally:
+        _close_windowed(qapp, main, dlg)
+
+
+def test_dialog_close_event_while_hidden_restores_main_window(qapp):
+    controller = _ScanController()
+    main, dlg = _windowed_dialog(qapp, controller)
+    try:
+        dlg._btn_scan.click()
+        assert dlg.isVisible() is False and main.isVisible() is False
+        dlg.close()
+        qapp.processEvents()
+        assert main.isVisible() is True
+        assert dlg.isVisible() is False
+        assert dlg._scan_hidden_windows == []
+    finally:
+        _close_windowed(qapp, main, dlg)
+
+
+def test_dialog_refresh_while_hidden_restores_dialog_and_main_window(qapp):
+    controller = _ScanController()
+    main, dlg = _windowed_dialog(qapp, controller)
+    try:
+        dlg._btn_scan.click()
+        token = dlg._scan_token
+        assert dlg.isVisible() is False and main.isVisible() is False
+        dlg._refresh_current_token()
+        qapp.processEvents()
+        assert dlg.isVisible() is True and main.isVisible() is True
+        assert dlg._scan_hidden_windows == []
+        assert dlg._scan_inflight is False and dlg._scan_token is None
+        assert token in controller.cancel_calls
+    finally:
+        _close_windowed(qapp, main, dlg)
+
+
+def test_dialog_mode_switch_while_hidden_restores_main_window(qapp):
+    controller = _ScanController()
+    main, dlg = _windowed_dialog(qapp, controller)
+    try:
+        dlg._btn_scan.click()
+        token = dlg._scan_token
+        assert main.isVisible() is False
+        controller.mode = "alecaframe"
+        controller.inventory_changed.emit(None)
+        qapp.processEvents()
+        assert dlg._closed is True and dlg.isVisible() is False
+        assert main.isVisible() is True
+        assert dlg._scan_hidden_windows == []
+        assert token in controller.cancel_calls
+    finally:
+        _close_windowed(qapp, main, dlg)
+
+
+def test_dialog_restores_a_maximized_main_window_after_scan(qapp):
+    controller = _ScanController()
+    main, dlg = _windowed_dialog(qapp, controller, maximized=True)
+    try:
+        assert main.isMaximized() is True
+        dlg._btn_scan.click()
+        token = dlg._scan_token
+        assert main.isVisible() is False and dlg.isVisible() is False
+        main_entry = [entry for entry in dlg._scan_hidden_windows if entry[0] is main]
+        assert len(main_entry) == 1 and main_entry[0][1] is True  # was_maximized
+        controller.inventory_scan_done.emit(token, _ui_result([]))
+        qapp.processEvents()
+        assert main.isVisible() is True and main.isMaximized() is True
+        assert dlg.isVisible() is True
+        assert dlg._scan_hidden_windows == []
+    finally:
+        _close_windowed(qapp, main, dlg)
+
+
+def test_dialog_does_not_hide_windows_when_scan_is_unsupported(qapp):
+    controller = _OldController(_ui_rows())
+    main, dlg = _windowed_dialog(qapp, controller)
+    try:
+        assert dlg._scan_supported is False
+        dlg._btn_scan.click()  # disabled
+        dlg._on_scan_clicked()  # explicit no-op guard
+        qapp.processEvents()
+        assert dlg.isVisible() is True and main.isVisible() is True
+        assert dlg._scan_hidden_windows == []
+        assert dlg._scan_token is None and dlg._scan_inflight is False
+    finally:
+        _close_windowed(qapp, main, dlg)
+
+
+def test_dialog_restores_a_minimized_main_window_after_scan(qapp):
+    controller = _ScanController()
+    main, dlg = _windowed_dialog(qapp, controller)
+    try:
+        main.showMinimized()
+        dlg.show()
+        qapp.processEvents()
+        assert main.isMinimized() is True and dlg.isVisible() is True
+        dlg._btn_scan.click()
+        token = dlg._scan_token
+        assert main.isVisible() is False and dlg.isVisible() is False
+        main_entry = [entry for entry in dlg._scan_hidden_windows if entry[0] is main]
+        assert len(main_entry) == 1 and main_entry[0][3] is True  # was_minimized
+        controller.inventory_scan_done.emit(token, _ui_result([]))
+        qapp.processEvents()
+        assert main.isVisible() is True and main.isMinimized() is True
+        assert dlg.isVisible() is True
+        assert dlg._scan_hidden_windows == []
+    finally:
+        _close_windowed(qapp, main, dlg)
