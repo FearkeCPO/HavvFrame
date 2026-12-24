@@ -593,6 +593,7 @@ def test_inventory_profile_button_enabled_only_in_ledgerx(qapp, app):
     try:
         assert page._btn_profile_reconcile.text() == "Сверить валюты и профиль"
         assert page._btn_profile_reconcile.isEnabled() is True
+        assert page._btn_profile_reconcile.isHidden() is False
         assert "platinum/credits/ducats/endo/player_level" in page._btn_profile_reconcile.toolTip()
         assert "mastery_xp" in page._btn_profile_reconcile.toolTip()
         page._btn_profile_reconcile.click()
@@ -623,12 +624,14 @@ def test_inventory_profile_button_enabled_only_in_ledgerx(qapp, app):
         app.set_inventory_mode("alecaframe")
         page.reload()
         assert page._btn_profile_reconcile.isEnabled() is False
+        assert page._btn_profile_reconcile.isHidden() is True
         assert "LedgerX" in page._btn_profile_reconcile.toolTip()
         page._btn_profile_reconcile.click()
         assert page._profile_dialog is None
         app.set_inventory_mode("ledgerx")
         page.reload()
         assert page._btn_profile_reconcile.isEnabled() is True
+        assert page._btn_profile_reconcile.isHidden() is False
     finally:
         try:
             page._timer.stop()

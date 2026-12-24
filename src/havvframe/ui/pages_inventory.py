@@ -501,6 +501,7 @@ class InventoryPage(QWidget):
         title = QLabel(theme.caps("Инвентарь"))
         title.setObjectName("pageTitle")
         titles.addWidget(title)
+        self._title_label = title
         titles.addSpacing(1)
         self._sub_label = QLabel("")
         # NB: no objectName "pageSub" — test_page_subtitles_removed (0.4.9) forbids it on
@@ -518,36 +519,6 @@ class InventoryPage(QWidget):
         self._btn_refresh.setToolTip("Обновить инвентарь из игры")
         self._btn_refresh.clicked.connect(self._on_refresh)
         head.addWidget(self._btn_refresh, 0, Qt.AlignmentFlag.AlignVCenter)
-        # Stage 8: manual stack reconciliation — enabled only in LedgerX mode (see
-        # _update_stack_reconcile_button); never offered on top of the AlecaFrame source.
-        self._btn_stack_reconcile = QPushButton("Сверить стеки")
-        self._btn_stack_reconcile.setObjectName("ghost")
-        self._btn_stack_reconcile.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_stack_reconcile.clicked.connect(self._on_stack_reconcile)
-        head.addWidget(self._btn_stack_reconcile, 0, Qt.AlignmentFlag.AlignVCenter)
-        # Stage 9: manual upgrade/ranks reconciliation — LedgerX only (same gate).
-        self._btn_upgrade_reconcile = QPushButton("Сверить моды и ранги")
-        self._btn_upgrade_reconcile.setObjectName("ghost")
-        self._btn_upgrade_reconcile.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_upgrade_reconcile.clicked.connect(self._on_upgrade_reconcile)
-        head.addWidget(self._btn_upgrade_reconcile, 0, Qt.AlignmentFlag.AlignVCenter)
-        # Stage 10: manual equipment-count reconciliation — LedgerX only (same gate).
-        self._btn_equip_reconcile = QPushButton("Сверить оборудование")
-        self._btn_equip_reconcile.setObjectName("ghost")
-        self._btn_equip_reconcile.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_equip_reconcile.clicked.connect(self._on_equip_reconcile)
-        head.addWidget(self._btn_equip_reconcile, 0, Qt.AlignmentFlag.AlignVCenter)
-        self._btn_profile_reconcile = QPushButton("Сверить валюты и профиль")
-        self._btn_profile_reconcile.setObjectName("ghost")
-        self._btn_profile_reconcile.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_profile_reconcile.clicked.connect(self._on_profile_reconcile)
-        head.addWidget(self._btn_profile_reconcile, 0, Qt.AlignmentFlag.AlignVCenter)
-        # Stage 12: manual foundry/pending reconciliation — LedgerX only (same gate).
-        self._btn_foundry_reconcile = QPushButton("Сверить кузницу")
-        self._btn_foundry_reconcile.setObjectName("ghost")
-        self._btn_foundry_reconcile.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_foundry_reconcile.clicked.connect(self._on_foundry_reconcile)
-        head.addWidget(self._btn_foundry_reconcile, 0, Qt.AlignmentFlag.AlignVCenter)
         # 0.4.1: Warframe.Market orders — ALWAYS visible; opens the Market page
         # (login if needed, then the «Мои ордера» tab).  The count is added when
         # logged in (sync_account).  .text() stays sentence-case (tests), displayed CAPS.
@@ -561,6 +532,57 @@ class InventoryPage(QWidget):
         self._btn_my_orders.clicked.connect(self.my_orders_requested.emit)
         head.addWidget(self._btn_my_orders, 0, Qt.AlignmentFlag.AlignVCenter)
         root.addLayout(head)
+
+        # LedgerX-only reconcile actions: the five ghost buttons do not fit beside
+        # the title at 1000x660, so they live in their own two-row area (3+2) below
+        # the header instead of squeezing the title/subtitle.  The container itself
+        # is hidden in AlecaFrame (see _set_reconcile_actions_visible), so the empty
+        # area adds no gap above the rule there.
+        self._reconcile_actions = QWidget()
+        actions = QVBoxLayout(self._reconcile_actions)
+        actions.setContentsMargins(0, 6, 0, 0)
+        actions.setSpacing(6)
+        actions_row1 = QHBoxLayout()
+        actions_row1.setContentsMargins(0, 0, 0, 0)
+        actions_row1.setSpacing(12)
+        actions_row2 = QHBoxLayout()
+        actions_row2.setContentsMargins(0, 0, 0, 0)
+        actions_row2.setSpacing(12)
+        # Stage 8: manual stack reconciliation — enabled only in LedgerX mode (see
+        # _update_stack_reconcile_button); never offered on top of the AlecaFrame source.
+        self._btn_stack_reconcile = QPushButton("Сверить стеки")
+        self._btn_stack_reconcile.setObjectName("ghost")
+        self._btn_stack_reconcile.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_stack_reconcile.clicked.connect(self._on_stack_reconcile)
+        actions_row1.addWidget(self._btn_stack_reconcile)
+        # Stage 9: manual upgrade/ranks reconciliation — LedgerX only (same gate).
+        self._btn_upgrade_reconcile = QPushButton("Сверить моды и ранги")
+        self._btn_upgrade_reconcile.setObjectName("ghost")
+        self._btn_upgrade_reconcile.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_upgrade_reconcile.clicked.connect(self._on_upgrade_reconcile)
+        actions_row1.addWidget(self._btn_upgrade_reconcile)
+        # Stage 10: manual equipment-count reconciliation — LedgerX only (same gate).
+        self._btn_equip_reconcile = QPushButton("Сверить оборудование")
+        self._btn_equip_reconcile.setObjectName("ghost")
+        self._btn_equip_reconcile.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_equip_reconcile.clicked.connect(self._on_equip_reconcile)
+        actions_row1.addWidget(self._btn_equip_reconcile)
+        actions_row1.addStretch(1)
+        self._btn_profile_reconcile = QPushButton("Сверить валюты и профиль")
+        self._btn_profile_reconcile.setObjectName("ghost")
+        self._btn_profile_reconcile.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_profile_reconcile.clicked.connect(self._on_profile_reconcile)
+        actions_row2.addWidget(self._btn_profile_reconcile)
+        # Stage 12: manual foundry/pending reconciliation — LedgerX only (same gate).
+        self._btn_foundry_reconcile = QPushButton("Сверить кузницу")
+        self._btn_foundry_reconcile.setObjectName("ghost")
+        self._btn_foundry_reconcile.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_foundry_reconcile.clicked.connect(self._on_foundry_reconcile)
+        actions_row2.addWidget(self._btn_foundry_reconcile)
+        actions_row2.addStretch(1)
+        actions.addLayout(actions_row1)
+        actions.addLayout(actions_row2)
+        root.addWidget(self._reconcile_actions)
 
         # Stage 19B: persistent automatic OCR monitor indicator (LedgerX only).
         self._ocr_monitor_label = QLabel("")
@@ -1596,6 +1618,11 @@ class InventoryPage(QWidget):
         super().closeEvent(event)
 
     # ------------------------------------------------------------------ stack reconcile (stage 8)
+    def _set_reconcile_actions_visible(self, visible: bool) -> None:
+        box = getattr(self, "_reconcile_actions", None)
+        if box is not None:
+            box.setVisible(visible)
+
     def _update_stack_reconcile_button(self) -> None:
         btn = getattr(self, "_btn_stack_reconcile", None)
         if btn is None:
@@ -1607,6 +1634,8 @@ class InventoryPage(QWidget):
             mode = "alecaframe"
         ledgerx = mode == "ledgerx"
         btn.setEnabled(ledgerx)
+        btn.setVisible(ledgerx)
+        self._set_reconcile_actions_visible(ledgerx)
         btn.setToolTip(
             "Ручная сверка стеков LedgerX: только стеки; моды, снаряжение, кузница и "
             "валюты не проверяются"
@@ -1667,6 +1696,8 @@ class InventoryPage(QWidget):
             mode = "alecaframe"
         ledgerx = mode == "ledgerx"
         btn.setEnabled(ledgerx)
+        btn.setVisible(ledgerx)
+        self._set_reconcile_actions_visible(ledgerx)
         btn.setToolTip(
             "Ручная сверка рангов модов и аркан LedgerX: только upgrade-ранги (без ривенов); "
             "стеки, снаряжение, кузница и валюты не проверяются"
@@ -1727,6 +1758,8 @@ class InventoryPage(QWidget):
             mode = "alecaframe"
         ledgerx = mode == "ledgerx"
         btn.setEnabled(ledgerx)
+        btn.setVisible(ledgerx)
+        self._set_reconcile_actions_visible(ledgerx)
         btn.setToolTip(
             "Ручная сверка количества собранных экземпляров LedgerX: только агрегатные "
             "equip-counts (без XP/инстансов/модов/кузницы); стеки, ранги и валюты не "
@@ -1786,6 +1819,8 @@ class InventoryPage(QWidget):
             mode = "alecaframe"
         ledgerx = mode == "ledgerx"
         btn.setEnabled(ledgerx)
+        btn.setVisible(ledgerx)
+        self._set_reconcile_actions_visible(ledgerx)
         btn.setToolTip(
             "Ручная сверка пяти полей LedgerX: platinum/credits/ducats/endo/player_level "
             "на момент; mastery_xp, аватар, лоадаут, кузница и инвентарь не проверяются"
@@ -1844,6 +1879,8 @@ class InventoryPage(QWidget):
             mode = "alecaframe"
         ledgerx = mode == "ledgerx"
         btn.setEnabled(ledgerx)
+        btn.setVisible(ledgerx)
+        self._set_reconcile_actions_visible(ledgerx)
         btn.setToolTip(
             "Ручная сверка кузницы LedgerX: только заказы по чертежам (число заказов и "
             "время только для одного заказа; без job-id/ItemId); ингредиенты/результаты, "

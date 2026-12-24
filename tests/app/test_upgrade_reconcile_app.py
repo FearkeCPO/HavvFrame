@@ -975,6 +975,7 @@ def test_inventory_upgrade_button_enabled_only_in_ledgerx(qapp, app):
     page = InventoryPage(app)
     try:
         assert page._btn_upgrade_reconcile.isEnabled() is True
+        assert page._btn_upgrade_reconcile.isHidden() is False
         assert "только upgrade-ранги" in page._btn_upgrade_reconcile.toolTip()
         assert page._btn_stack_reconcile.isEnabled() is True  # old button still there
         page._btn_upgrade_reconcile.click()
@@ -987,7 +988,9 @@ def test_inventory_upgrade_button_enabled_only_in_ledgerx(qapp, app):
         app.set_inventory_mode("alecaframe")
         page.reload()
         assert page._btn_upgrade_reconcile.isEnabled() is False
+        assert page._btn_upgrade_reconcile.isHidden() is True
         assert page._btn_stack_reconcile.isEnabled() is False
+        assert page._btn_stack_reconcile.isHidden() is True
         assert "LedgerX" in page._btn_upgrade_reconcile.toolTip()
         page._btn_upgrade_reconcile.click()
         assert page._upgrade_dialog is None
@@ -996,6 +999,7 @@ def test_inventory_upgrade_button_enabled_only_in_ledgerx(qapp, app):
         app.set_inventory_mode("ledgerx")
         page.reload()
         assert page._btn_upgrade_reconcile.isEnabled() is True
+        assert page._btn_upgrade_reconcile.isHidden() is False
     finally:
         try:
             page._timer.stop()

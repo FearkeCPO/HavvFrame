@@ -2542,6 +2542,68 @@ def test_inventory_large_grid_fits_viewport_after_resize(new_window):
     assert page._cols == 3
 
 
+def test_inventory_reconcile_actions_fit_header_at_1000x660(new_window):
+    """0.9.x: LedgerX reconcile actions live in a separate 3+2 area below the header."""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QPushButton
+
+    w = new_window
+    w.resize(1000, 660)
+    w.show()
+    w.show_page("inventory")
+    page = w._inventory_page
+    reconcile = (
+        page._btn_stack_reconcile,
+        page._btn_upgrade_reconcile,
+        page._btn_equip_reconcile,
+        page._btn_profile_reconcile,
+        page._btn_foundry_reconcile,
+    )
+    ghosts = page.findChildren(QPushButton)
+    inner_right = page.width() - page.layout().contentsMargins().right()
+
+    def _assert_fit(mode: str) -> None:
+        for label in (page._title_label, page._sub_label):
+            assert label.width() >= label.sizeHint().width(), (mode, label.text())
+        assert page._btn_refresh.isVisible() is True, mode
+        assert page._btn_my_orders.isVisible() is True, mode
+        for btn in ghosts:
+            if btn.objectName() != "ghost" or not btn.isVisible():
+                continue
+            assert btn.width() >= btn.sizeHint().width(), (mode, btn.text())
+            right = btn.mapTo(page, QPoint(btn.width() - 1, 0)).x()
+            assert right <= inner_right, (mode, btn.text(), right, inner_right)
+
+    w._controller.set_inventory_mode("ledgerx")
+    page.reload()
+    QTest.qWait(50)
+    _assert_fit("ledgerx")
+    assert all(btn.isVisible() and btn.isHidden() is False for btn in reconcile)
+    assert all(btn.parentWidget() is page._reconcile_actions for btn in reconcile)
+    assert page._btn_refresh.parentWidget() is page
+    assert page._reconcile_actions.isVisible() is True
+    sub_bottom = page._sub_label.mapTo(page, QPoint(0, page._sub_label.height())).y()
+    assert min(btn.mapTo(page, QPoint(0, 0)).y() for btn in reconcile) >= sub_bottom
+    tabs_ledgerx = next(iter(page._tab_buttons.values())).mapTo(page, QPoint(0, 0)).y()
+
+    w._controller.set_inventory_mode("alecaframe")
+    page.reload()
+    QTest.qWait(50)
+    _assert_fit("alecaframe")
+    assert all(btn.isHidden() is True and btn.isVisible() is False for btn in reconcile)
+    assert page._reconcile_actions.isHidden() is True
+    tabs_alecaframe = next(iter(page._tab_buttons.values())).mapTo(page, QPoint(0, 0)).y()
+    assert tabs_alecaframe < tabs_ledgerx  # the empty action area reserves no height
+
+    w._controller.set_inventory_mode("ledgerx")
+    page.reload()
+    QTest.qWait(50)
+    _assert_fit("ledgerx")
+    assert all(btn.isVisible() and btn.isHidden() is False for btn in reconcile)
+    assert page._reconcile_actions.isVisible() is True
+
+
 def test_sell_dialog_refresh_price(new_window):
     from types import SimpleNamespace
 

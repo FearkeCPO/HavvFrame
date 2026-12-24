@@ -753,6 +753,7 @@ def test_inventory_equip_button_enabled_only_in_ledgerx_and_old_buttons_work(qap
     try:
         assert page._btn_equip_reconcile.text() == "Сверить оборудование"
         assert page._btn_equip_reconcile.isEnabled() is True
+        assert page._btn_equip_reconcile.isHidden() is False
         assert "только агрегатные" in page._btn_equip_reconcile.toolTip()
         assert "XP" in page._btn_equip_reconcile.toolTip()
         assert page._btn_stack_reconcile.isEnabled() is True
@@ -786,14 +787,18 @@ def test_inventory_equip_button_enabled_only_in_ledgerx_and_old_buttons_work(qap
         app.set_inventory_mode("alecaframe")
         page.reload()
         assert page._btn_equip_reconcile.isEnabled() is False
+        assert page._btn_equip_reconcile.isHidden() is True
         assert page._btn_stack_reconcile.isEnabled() is False
+        assert page._btn_stack_reconcile.isHidden() is True
         assert page._btn_upgrade_reconcile.isEnabled() is False
+        assert page._btn_upgrade_reconcile.isHidden() is True
         assert "LedgerX" in page._btn_equip_reconcile.toolTip()
         page._btn_equip_reconcile.click()
         assert page._equip_dialog is None
         app.set_inventory_mode("ledgerx")
         page.reload()
         assert page._btn_equip_reconcile.isEnabled() is True
+        assert page._btn_equip_reconcile.isHidden() is False
     finally:
         try:
             page._timer.stop()

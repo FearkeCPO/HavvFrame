@@ -832,6 +832,7 @@ def test_inventory_foundry_button_enabled_only_in_ledgerx_and_old_buttons_work(q
     try:
         assert page._btn_foundry_reconcile.text() == "Сверить кузницу"
         assert page._btn_foundry_reconcile.isEnabled() is True
+        assert page._btn_foundry_reconcile.isHidden() is False
         tip = page._btn_foundry_reconcile.toolTip()
         assert "job-id" in tip and "снимок может заменить" in tip
         assert page._btn_profile_reconcile.isEnabled() is True
@@ -865,13 +866,16 @@ def test_inventory_foundry_button_enabled_only_in_ledgerx_and_old_buttons_work(q
         app.set_inventory_mode("alecaframe")
         page.reload()
         assert page._btn_foundry_reconcile.isEnabled() is False
+        assert page._btn_foundry_reconcile.isHidden() is True
         assert page._btn_profile_reconcile.isEnabled() is False
+        assert page._btn_profile_reconcile.isHidden() is True
         assert "LedgerX" in page._btn_foundry_reconcile.toolTip()
         page._btn_foundry_reconcile.click()
         assert page._foundry_dialog is None
         app.set_inventory_mode("ledgerx")
         page.reload()
         assert page._btn_foundry_reconcile.isEnabled() is True
+        assert page._btn_foundry_reconcile.isHidden() is False
     finally:
         try:
             page._timer.stop()

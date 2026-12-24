@@ -216,6 +216,7 @@ def test_inventory_button_enabled_only_in_ledgerx(qapp, app):
     page = InventoryPage(app)
     try:
         assert page._btn_stack_reconcile.isEnabled() is True
+        assert page._btn_stack_reconcile.isHidden() is False
         assert "только стеки" in page._btn_stack_reconcile.toolTip()
         page._btn_stack_reconcile.click()
         assert isinstance(page._stack_dialog, StackReconcileDialog)
@@ -226,6 +227,7 @@ def test_inventory_button_enabled_only_in_ledgerx(qapp, app):
         app.set_inventory_mode("alecaframe")
         page.reload()
         assert page._btn_stack_reconcile.isEnabled() is False
+        assert page._btn_stack_reconcile.isHidden() is True
         assert "LedgerX" in page._btn_stack_reconcile.toolTip()
         page._btn_stack_reconcile.click()
         assert page._stack_dialog is None
@@ -233,12 +235,55 @@ def test_inventory_button_enabled_only_in_ledgerx(qapp, app):
         app.set_inventory_mode("ledgerx")
         page.reload()
         assert page._btn_stack_reconcile.isEnabled() is True
+        assert page._btn_stack_reconcile.isHidden() is False
     finally:
         try:
             page._timer.stop()
             if page._stack_dialog is not None:
                 page._stack_dialog.reject()
             page.deleteLater()
+            qapp.processEvents()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def test_inventory_reconcile_visibility_follows_real_mode_switch(qapp, app):
+    """The real signal path: set_inventory_mode -> inventory_changed -> MainWindow reload."""
+    from PySide6.QtTest import QTest
+
+    from havvframe.ui.main_window import MainWindow
+
+    window = MainWindow(app)
+    try:
+        window.resize(1000, 660)
+        window.show()
+        window.show_page("inventory")
+        QTest.qWait(50)
+        page = window._inventory_page
+        reconcile = (
+            page._btn_stack_reconcile,
+            page._btn_upgrade_reconcile,
+            page._btn_equip_reconcile,
+            page._btn_profile_reconcile,
+            page._btn_foundry_reconcile,
+        )
+        assert all(btn.isVisible() for btn in reconcile)
+
+        app.set_inventory_mode("alecaframe")
+        QTest.qWait(100)
+        assert all(btn.isHidden() and not btn.isVisible() for btn in reconcile)
+        assert page._reconcile_actions.isHidden() is True
+        assert page._btn_refresh.isVisible() and page._btn_my_orders.isVisible()
+
+        app.set_inventory_mode("ledgerx")
+        QTest.qWait(100)
+        assert all(btn.isVisible() for btn in reconcile)
+        assert page._reconcile_actions.isVisible() is True
+    finally:
+        try:
+            window._refresh_timer.stop()
+            window.hide()
+            window.deleteLater()
             qapp.processEvents()
         except Exception:  # noqa: BLE001
             pass
