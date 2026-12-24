@@ -79,6 +79,8 @@ class FakeController:
             # Assisted OCR/icon stack scan finished/failed (token, payload).
             inventory_scan_done = Signal(int, object)
             inventory_scan_failed = Signal(int, str)
+            # LedgerX inventory view changed (mode switch / live book update).
+            inventory_changed = Signal(object)
 
         self._qobject = _Signals()
         self._signals = self._qobject
@@ -89,6 +91,7 @@ class FakeController:
         self.selfcheck_calls = 0
         self.inventory_scan_token = 0
         self.inventory_scan_candidates: list[Any] = []
+        self.ledger_details_calls = 0
 
     # -- signals forwarded to the window/dialog --------------------------------
     @property
@@ -122,6 +125,10 @@ class FakeController:
     @property
     def inventory_scan_failed(self):
         return self._signals.inventory_scan_failed
+
+    @property
+    def inventory_changed(self):
+        return self._signals.inventory_changed
 
     # -- controller API used by MainWindow -----------------------------------
     def status(self) -> dict[str, Any]:
@@ -220,6 +227,22 @@ class FakeController:
         }
         base.update(st)
         return base
+
+    def ledger_details(self, limit: int = 200) -> dict[str, Any]:
+        self.ledger_details_calls += 1
+        data = getattr(self, "ledger_details_data", None)
+        if not isinstance(data, dict):
+            return {"operations": [], "jobs": [], "instances": []}
+        operations = list(data.get("operations") or [])
+        try:
+            limited = max(1, min(200, int(limit)))
+        except (TypeError, ValueError):
+            limited = 200
+        return {
+            "operations": operations[:limited],
+            "jobs": list(data.get("jobs") or []),
+            "instances": list(data.get("instances") or []),
+        }
 
     def reconcile_list(self, limit: int = 12) -> list[dict[str, Any]]:
         return list(getattr(self, "reconcile_items", None) or [])[:limit]

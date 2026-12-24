@@ -49,6 +49,7 @@ from .equip_reconcile_dialog import equip_reconcile_status_text
 from .profile_reconcile_dialog import profile_reconcile_status_text
 from .foundry_reconcile_dialog import foundry_reconcile_status_text
 from .retention_dialog import LedgerRetentionDialog, history_retention_status_text
+from .ledger_details_dialog import LedgerDetailsDialog
 from .theme import fmt_compact, fmt_int
 
 #: Human descriptions of the wallet_v1 conflict reasons (shared with the report page).
@@ -755,6 +756,8 @@ class SettingsPage(QWidget):
         self._retention_dialog: Optional[Any] = None
         self._retention_busy = False
         self._retention_error = ""
+        # Stage 14: read-only LedgerX data dialog (operations/jobs/instances).
+        self._ledger_details_dialog: Optional[Any] = None
         # 0.8.2: скроллится ТОЛЬКО тело вкладки (см. _build), а шапка, табы и футер —
         # фиксированная рамка страницы: табы не уезжают за скроллом и не сжимаются.
         self._build()
@@ -780,6 +783,12 @@ class SettingsPage(QWidget):
             sig = getattr(controller, "ledger_retention_preview_done", None)
             if sig is not None:
                 sig.connect(self._on_ledger_retention_preview_done)
+        except Exception:
+            pass
+        try:
+            sig = getattr(controller, "inventory_changed", None)
+            if sig is not None:
+                sig.connect(self._on_controller_inventory_changed)
         except Exception:
             pass
         self.sync_from_config()
@@ -1284,6 +1293,7 @@ class SettingsPage(QWidget):
             return
         self._reset_ledger_clear_confirm()
         self._close_retention_dialog()
+        self._close_ledger_details_dialog()
         self._tab = key
         for k, panel in self._panels.items():
             panel.setVisible(k == key)
@@ -1589,6 +1599,20 @@ class SettingsPage(QWidget):
         self._ledger_events_label.setWordWrap(False)  # таблица сама тянется на 100% ширины
         jl.addWidget(self._ledger_events_label)
         l3.addWidget(self._journal_box)
+        data_row = QHBoxLayout()
+        data_row.setContentsMargins(0, 0, 0, 0)
+        self._btn_ledger_data = _caps(QPushButton("Данные LedgerX…"))
+        self._btn_ledger_data.setObjectName("ghost")
+        self._btn_ledger_data.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_ledger_data.setToolTip(
+            "Операции, заказы кузницы и экземпляры оборудования LedgerX — только чтение"
+        )
+        self._btn_ledger_data.setVisible(False)
+        self._btn_ledger_data.setEnabled(False)
+        self._btn_ledger_data.clicked.connect(self._open_ledger_details)
+        data_row.addWidget(self._btn_ledger_data)
+        data_row.addStretch(1)
+        l3.addLayout(data_row)
         pl.addWidget(c3)
 
         # 0.7.0: «Сверка» — необъяснённые расхождения с инвентарём
@@ -1821,6 +1845,74 @@ class SettingsPage(QWidget):
         except Exception:  # noqa: BLE001
             pass
 
+    # ---- Stage 14: read-only LedgerX data dialog ----------------------------
+    def _on_controller_inventory_changed(self, *_args: Any) -> None:
+        """Only the mode gate updates here; the dialog reads its own data."""
+        try:
+            self._sync_ledger_details_button()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _sync_ledger_details_button(self) -> bool:
+        """Show the data button only in LedgerX mode (never by shadow-ledger rows)."""
+        mode_fn = getattr(self._controller, "inventory_mode", None)
+        try:
+            mode = str(mode_fn() if callable(mode_fn) else "alecaframe")
+        except Exception:  # noqa: BLE001
+            mode = "alecaframe"
+        ledgerx = mode == "ledgerx"
+        btn = getattr(self, "_btn_ledger_data", None)
+        if btn is not None:
+            try:
+                btn.setVisible(ledgerx)
+                btn.setEnabled(ledgerx)
+            except Exception:  # noqa: BLE001
+                pass
+        if not ledgerx:
+            self._close_ledger_details_dialog()
+        return ledgerx
+
+    def _open_ledger_details(self) -> None:
+        if not self._sync_ledger_details_button():
+            return
+        existing = getattr(self, "_ledger_details_dialog", None)
+        if existing is not None:
+            try:
+                if existing.isVisible():
+                    existing.raise_()
+                    existing.activateWindow()
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+            self._close_ledger_details_dialog()
+        dialog = LedgerDetailsDialog(self._controller, self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self._ledger_details_dialog = dialog
+        dialog.finished.connect(self._on_ledger_details_dialog_finished)
+        dialog.show()
+
+    def _on_ledger_details_dialog_finished(self, _result: int = 0) -> None:
+        dialog = self.sender()
+        if dialog is None:
+            dialog = getattr(self, "_ledger_details_dialog", None)
+        if getattr(self, "_ledger_details_dialog", None) is dialog:
+            self._ledger_details_dialog = None
+        if dialog is not None:
+            try:
+                dialog.deleteLater()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _close_ledger_details_dialog(self) -> None:
+        dialog = getattr(self, "_ledger_details_dialog", None)
+        if dialog is None:
+            return
+        self._ledger_details_dialog = None
+        try:
+            dialog.reject()
+        except Exception:  # noqa: BLE001
+            pass
+
     def _set_retention_status(self, text: str, ok: Optional[bool] = None) -> None:
         try:
             self._retention_label.setText(str(text))
@@ -1888,6 +1980,7 @@ class SettingsPage(QWidget):
     def hideEvent(self, event: Any) -> None:  # noqa: N802
         self._reset_ledger_clear_confirm()
         self._close_retention_dialog()
+        self._close_ledger_details_dialog()
         super().hideEvent(event)
 
     @staticmethod
@@ -1906,6 +1999,10 @@ class SettingsPage(QWidget):
 
     def _refresh_ledger_status(self) -> None:
         # 0.8.0 round 2: режим учёта мог измениться — обновить и панель «СОСТОЯНИЕ».
+        try:
+            self._sync_ledger_details_button()
+        except Exception:  # noqa: BLE001
+            pass
         try:
             self._refresh_state_panel()
         except Exception:  # noqa: BLE001

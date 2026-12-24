@@ -1372,6 +1372,27 @@ class HavvFrameApp(QObject):
             st["last_retention"] = None
         return st
 
+    def ledger_details(self, limit: int = 200) -> dict[str, Any]:
+        """Read-only LedgerX data with no other UI: operations, foundry jobs, instances.
+
+        Same safe defaults as ``ledger_status``: one failed read becomes an empty
+        list instead of breaking the dialog.  Nothing here writes to the ledger.
+        """
+        data: dict[str, Any] = {"operations": [], "jobs": [], "instances": []}
+        try:
+            data["operations"] = list(self.ledger.operations(limit=limit) or [])
+        except Exception:  # noqa: BLE001
+            log.debug("ledger operations read failed", exc_info=True)
+        try:
+            data["jobs"] = list(self.ledger.foundry_jobs() or [])
+        except Exception:  # noqa: BLE001
+            log.debug("ledger foundry jobs read failed", exc_info=True)
+        try:
+            data["instances"] = list(self.ledger.equipment_instances() or [])
+        except Exception:  # noqa: BLE001
+            log.debug("ledger equipment instances read failed", exc_info=True)
+        return data
+
     def platinum_report(self) -> dict[str, Any]:
         """0.6.6: сводка по платине для страницы «Отчётность» (день/неделя/месяц)."""
         try:
