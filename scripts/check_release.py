@@ -48,7 +48,7 @@ REQUIRED = (
     "assets/fixtures/inventory_real_snapshot.json", "assets/fixtures/reward_user_0324.png",
     "assets/fixtures/reward_live_R1.jpg", "assets/fixtures/reward_live_R2.jpg",
     "assets/fixtures/ocr_live_ref_cells.json",
-    "assets/havvframe_catalog.sqlite", "assets/havvframe.ico",
+    "assets/havvframe_catalog.sqlite", "assets/havvframe_game_items.json.gz", "assets/havvframe.ico",
     "requirements.txt", "requirements-dev.txt", "pyproject.toml", "HavvFrame.spec", "build.ps1",
     "scripts/release.ps1", "scripts/sanitize_fixtures.py", "scripts/check_release.py",
     "scripts/install.ps1", "scripts/license_report.py", "installer/HavvFrame.iss",
@@ -57,7 +57,7 @@ REQUIRED = (
 
 TEXT_EXTS = {".md", ".txt", ".py", ".ps1", ".iss", ".yml", ".yaml", ".cmd", ".toml", ".json",
              ".spec", ".cfg", ".ini", ".bat", ".sh", ".gitignore", ".gitattributes"}
-BINARY_EXTS = {".png", ".jpg", ".jpeg", ".ico", ".sqlite", ".exe", ".dll", ".pyd", ".zip", ".whl"}
+BINARY_EXTS = {".png", ".jpg", ".jpeg", ".ico", ".sqlite", ".exe", ".dll", ".pyd", ".zip", ".whl", ".gz"}
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+" + "@" + r"[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 WINDOWS_USER_RE = re.compile(r"[A-Za-z]:\\Users\\" + r"[^\\\s\"']+")
@@ -228,6 +228,7 @@ def audit_stage(stage: Path, errors: list[str], warnings: list[str]) -> None:
     embedded = {
         "_internal/assets/fixtures/reward_user_0324.png": "assets/fixtures/reward_user_0324.png",
         "_internal/assets/havvframe_catalog.sqlite": "assets/havvframe_catalog.sqlite",
+        "_internal/assets/havvframe_game_items.json.gz": "assets/havvframe_game_items.json.gz",
     }
     # 0.3.6: original currency icons (Platinum/Credits/Ducats/Endo) are bundled.
     for _cur in ("platinum", "credits", "ducats", "endo"):

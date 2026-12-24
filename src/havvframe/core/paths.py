@@ -38,6 +38,11 @@ def catalog_asset_path() -> Path:
     return assets_dir() / "havvframe_catalog.sqlite"
 
 
+def game_items_asset_path() -> Path:
+    """Offline full-game item registry (gzip JSON, built from WFCD warframe-items)."""
+    return assets_dir() / "havvframe_game_items.json.gz"
+
+
 def fixtures_dir() -> Path:
     return assets_dir() / "fixtures"
 

@@ -183,6 +183,7 @@ try {
     $EmbeddedAssets = Join-Path $Stage '_internal\assets'
     if (Test-Path -LiteralPath $EmbeddedAssets) {
         Copy-Item -LiteralPath (Join-Path $Root 'assets\havvframe_catalog.sqlite') -Destination (Join-Path $EmbeddedAssets 'havvframe_catalog.sqlite') -Force
+        Copy-Item -LiteralPath (Join-Path $Root 'assets\havvframe_game_items.json.gz') -Destination (Join-Path $EmbeddedAssets 'havvframe_game_items.json.gz') -Force
         $EmbeddedFixtures = Join-Path $EmbeddedAssets 'fixtures'
         if (-not (Test-Path -LiteralPath $EmbeddedFixtures)) { New-Item -ItemType Directory -Force -Path $EmbeddedFixtures | Out-Null }
         Copy-Item -LiteralPath (Join-Path $Root 'assets\fixtures\reward_user_0324.png') -Destination (Join-Path $EmbeddedFixtures 'reward_user_0324.png') -Force
