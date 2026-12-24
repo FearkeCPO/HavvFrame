@@ -112,6 +112,19 @@ def preprocess_card(
     raise ValueError(f"unknown OCR preprocessing variant: {variant!r}")
 
 
+def _cleanup_ocr_temp(temp_path: Path, temp_dir: Path, owns_dir: bool) -> None:
+    """Best-effort removal of the engine PNG and its private temp directory."""
+    try:
+        temp_path.unlink(missing_ok=True)
+    except Exception:  # noqa: BLE001 - cleanup must not mask the caller's work
+        pass
+    if owns_dir:
+        try:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        except Exception:  # noqa: BLE001 - cleanup must not make close() raise
+            pass
+
+
 class WindowsOcr:
     """Synchronous wrapper around the WinRT ru-RU OCR engine.
 
@@ -132,6 +145,7 @@ class WindowsOcr:
     ) -> None:
         self.lang = lang
         self.threshold = threshold
+        self._owns_temp_dir = not temp_dir
         self._temp_dir = Path(temp_dir) if temp_dir else Path(tempfile.mkdtemp(prefix="havvframe_ocr_"))
         self._temp_dir.mkdir(parents=True, exist_ok=True)
         self._temp_path = self._temp_dir / f"ocr_{id(self):x}.png"
@@ -255,10 +269,7 @@ class WindowsOcr:
             raise OcrError(f"Windows OCR failed: {type(exc).__name__}: {exc}") from exc
 
     def close(self) -> None:
-        try:
-            self._temp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        _cleanup_ocr_temp(self._temp_path, self._temp_dir, self._owns_temp_dir)
         try:
             self._engine = None
         except Exception:  # noqa: BLE001
@@ -336,6 +347,7 @@ class TesseractOcr:
         self.timeout = float(timeout)
         self.lang = self.LANG
         self.last_error: Optional[str] = None
+        self._owns_temp_dir = not temp_dir
         self._temp_dir = Path(temp_dir) if temp_dir else Path(tempfile.mkdtemp(prefix="havvframe_tess_"))
         self._temp_dir.mkdir(parents=True, exist_ok=True)
         self._temp_path = self._temp_dir / f"tess_{id(self):x}.png"
@@ -444,10 +456,7 @@ class TesseractOcr:
         return self.recognize(image, variant).text
 
     def close(self) -> None:
-        try:
-            self._temp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        _cleanup_ocr_temp(self._temp_path, self._temp_dir, self._owns_temp_dir)
 
     def __enter__(self) -> "TesseractOcr":
         return self

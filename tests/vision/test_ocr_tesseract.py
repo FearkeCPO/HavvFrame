@@ -8,6 +8,8 @@ skip in a clean clone / CI.
 """
 from __future__ import annotations
 
+import shutil
+
 import pytest
 from PIL import Image
 
@@ -25,6 +27,14 @@ def _fixture(name: str = U) -> Image.Image:
     return Image.open(FIXTURES_DIR / name).convert("RGB")
 
 
+def _windows_ocr(tmp_path, **kwargs):
+    return WindowsOcr(**kwargs)
+
+
+def _tesseract_ocr(tmp_path, **kwargs):
+    return TesseractOcr(exe=tmp_path / "nope.exe", tessdata_dir=tmp_path, **kwargs)
+
+
 def test_create_ocr_forced_engines():
     tess = create_ocr(engine="tesseract")
     try:
@@ -32,13 +42,81 @@ def test_create_ocr_forced_engines():
     finally:
         tess.close()
     win = create_ocr(engine="windows")
-    assert isinstance(win, WindowsOcr)
+    try:
+        assert isinstance(win, WindowsOcr)
+    finally:
+        win.close()
+
+
+@pytest.mark.parametrize(
+    "make_ocr", [_windows_ocr, _tesseract_ocr], ids=["windows", "tesseract"]
+)
+def test_close_removes_owned_temp_dir_and_is_idempotent(make_ocr, tmp_path):
+    ocr = make_ocr(tmp_path)
+    temp_dir = ocr._temp_dir
+    try:
+        assert temp_dir.is_dir()
+        ocr._temp_path.write_bytes(b"generated")
+        (temp_dir / "leftover.tmp").write_bytes(b"owned")
+    finally:
+        ocr.close()
+    assert not temp_dir.exists()
+    ocr.close()
+
+
+@pytest.mark.parametrize(
+    "make_ocr", [_windows_ocr, _tesseract_ocr], ids=["windows", "tesseract"]
+)
+def test_close_preserves_caller_temp_dir(make_ocr, tmp_path):
+    caller_dir = tmp_path / "caller_ocr"
+    caller_dir.mkdir()
+    sentinel = caller_dir / "keep.txt"
+    sentinel.write_bytes(b"caller data")
+    ocr = make_ocr(tmp_path, temp_dir=caller_dir)
+    try:
+        assert ocr._temp_dir == caller_dir
+        ocr._temp_path.write_bytes(b"generated")
+    finally:
+        ocr.close()
+    assert not ocr._temp_path.exists()
+    assert caller_dir.is_dir()
+    assert sentinel.read_bytes() == b"caller data"
+
+
+@pytest.mark.parametrize(
+    "make_ocr", [_windows_ocr, _tesseract_ocr], ids=["windows", "tesseract"]
+)
+def test_close_is_best_effort_when_cleanup_fails(make_ocr, tmp_path, monkeypatch):
+    ocr = make_ocr(tmp_path)
+    temp_dir = ocr._temp_dir
+
+    def broken_cleanup(*args, **kwargs):
+        raise OSError("cleanup failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(ocr._temp_path), "unlink", broken_cleanup)
+        patch.setattr(shutil, "rmtree", broken_cleanup)
+        ocr.close()
+    shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def test_windows_ocr_engine_setup_stays_lazy(monkeypatch):
+    def unexpected_setup():
+        raise AssertionError("OCR engine must be created only by recognize()")
+
+    monkeypatch.setattr(WindowsOcr, "_get_engine", unexpected_setup)
+    ocr = WindowsOcr()
+    ocr.close()
+    assert ocr._engine is None
 
 
 def test_tesseract_missing_binary_raises_ocr_error(tmp_path):
     ocr = TesseractOcr(exe=tmp_path / "nope.exe", tessdata_dir=tmp_path)
-    with pytest.raises(OcrError):
-        ocr.recognize(Image.new("RGB", (80, 40), (0, 0, 0)))
+    try:
+        with pytest.raises(OcrError):
+            ocr.recognize(Image.new("RGB", (80, 40), (0, 0, 0)))
+    finally:
+        ocr.close()
 
 
 @pytest.mark.skipif(not HAS_TESS, reason="bundled Tesseract not present (git-ignored assets/tesseract)")
