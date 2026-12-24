@@ -3056,6 +3056,7 @@ class HavvFrameApp(QObject):
         """
         was_active = self._ocr_monitor_active
         stop_event = self._ocr_monitor_stop
+        ending_session_id = self._ocr_monitor_session_id
         self._ocr_monitor_active = False
         self._ocr_monitor_stop = None
         self._ocr_monitor_token += 1
@@ -3102,7 +3103,7 @@ class HavvFrameApp(QObject):
             and not self._stack_reconcile_session
             and not self._ocr_monitor_active
         ):
-            auto_applied = self._auto_apply_ocr_observations()
+            auto_applied = self._auto_apply_ocr_observations(ending_session_id)
             if auto_applied:
                 refreshed = self._compute_ocr_monitor_summary()
                 if refreshed is not None:
@@ -3397,11 +3398,13 @@ class HavvFrameApp(QObject):
         self._emit_ocr_monitor_changed()
         return int(updated)
 
-    def _auto_apply_ocr_observations(self) -> int:
+    def _auto_apply_ocr_observations(self, ending_session_id: str) -> int:
         """Apply reliable OCR observations after an announced session end.
 
         Main-thread only.  Reads a fresh read-only stack token, selects targets
-        with :meth:`OcrObservationStore.auto_apply_targets` and commits them
+        for the just-ended session (``ending_session_id``, captured before the
+        monitor clears its session id) with
+        :meth:`OcrObservationStore.auto_apply_targets` and commits them
         through the same optimistic-concurrency path as the manual dialog
         (`expected_rows`/`event_hi`/`revision`/`epoch` are checked by
         ``ledger.reconcile_stack``).  It never touches
@@ -3441,7 +3444,9 @@ class HavvFrameApp(QObject):
         if not isinstance(rows, Mapping):
             return 0
         try:
-            targets = self.ocr_store.auto_apply_targets(rows, section="stack")
+            targets = self.ocr_store.auto_apply_targets(
+                rows, session_id=ending_session_id, section="stack"
+            )
         except Exception as exc:  # noqa: BLE001
             log.warning("OCR auto-apply target selection failed: %s", type(exc).__name__)
             return 0

@@ -936,7 +936,7 @@ def test_auto_apply_skips_ambiguous_conflict_and_implausible_outlier(
     _seed(app, {REF_A: 3, REF_B: 2})
     _install_idle_worker(monkeypatch)
     try:
-        # Both A values have two distinct sessions each -> ambiguous conflict.
+        # Both A values have two old sessions each -> ambiguous conflict.
         app.ocr_store.record_observation("stack", REF_A, 5, session_id="seed-s1")
         app.ocr_store.record_observation("stack", REF_A, 5, session_id="seed-s2")
         app.ocr_store.record_observation("stack", REF_A, 7, session_id="seed-s1")
@@ -950,8 +950,14 @@ def test_auto_apply_skips_ambiguous_conflict_and_implausible_outlier(
         assert row_a["conflict"] == 1
         assert row_a["seen_sessions"] == 2 and row_a["alt_sessions"] == 2
 
-        # A normal announced session end triggers the automatic selection pass.
-        _record_session(app, {})
+        # The ending session observes A's primary again (row-level last_session
+        # is fresh, but the row stays a conflict) and B again (so B is clean
+        # and fresh, while its 2 -> 201 outlier is still implausible).
+        _open_monitor(app)
+        ending_sid = str(app.ocr_monitor_status()["session_id"])
+        app.ocr_store.record_observation("stack", REF_A, 5, session_id=ending_sid)
+        app.ocr_store.record_observation("stack", REF_B, 201, session_id=ending_sid)
+        _close_monitor(app)
 
         assert app.ledger.state()["stack"] == {REF_A: 3, REF_B: 2}
         status = app.ocr_monitor_status()
@@ -962,9 +968,127 @@ def test_auto_apply_skips_ambiguous_conflict_and_implausible_outlier(
         rows = {r["ref"]: r for r in app.ocr_store.observations("stack")}
         assert rows[REF_A]["conflict"] == 1
         assert rows[REF_A]["qty"] == 5 and rows[REF_A]["alt_qty"] == 7
-        assert rows[REF_A]["seen_sessions"] == 2 and rows[REF_A]["alt_sessions"] == 2
-        assert rows[REF_B]["conflict"] == 0 and rows[REF_B]["seen_sessions"] == 2
+        assert rows[REF_A]["seen_sessions"] == 3 and rows[REF_A]["alt_sessions"] == 2
+        assert rows[REF_A]["last_session"] == ending_sid
+        assert rows[REF_B]["conflict"] == 0 and rows[REF_B]["seen_sessions"] == 3
+        assert rows[REF_B]["last_session"] == ending_sid
         assert rows[REF_B]["qty"] == 201
+    finally:
+        app.shutdown()
+
+
+def test_auto_apply_ignores_old_two_session_row_on_fresh_unrelated_close(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    _install_idle_worker(monkeypatch)
+    try:
+        app.ocr_store.record_observation("stack", REF_A, 9, session_id="seed-s1")
+        app.ocr_store.record_observation("stack", REF_A, 9, session_id="seed-s2")
+        ending_sid = _record_session(app, {})
+        assert ending_sid and ending_sid != "seed-s2"
+
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        assert app.ocr_monitor_status()["last_auto_applied"] == 0
+        row = app.ocr_store.observations("stack")[0]
+        assert row["qty"] == 9 and row["conflict"] == 0
+        assert row["seen_sessions"] == 2 and row["last_session"] == "seed-s2"
+        # Old reliable observations stay available to the manual reconcile flow.
+        opened = app.stack_reconcile_open()
+        assert opened is not None and opened["ok"] is True
+        assert opened["ocr_prefill"] == {REF_A: 9}
+    finally:
+        app.shutdown()
+
+
+def test_auto_apply_applies_fresh_clean_row_observed_in_ending_session(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    _install_idle_worker(monkeypatch)
+    try:
+        first_sid = _record_session(app, {REF_A: 9})
+        assert app.ledger.state()["stack"] == {REF_A: 2}  # one session is not enough
+        assert app.ocr_store.observations("stack")[0]["last_session"] == first_sid
+
+        ending_sid = _record_session(app, {REF_A: 9})
+        assert ending_sid and ending_sid != first_sid
+        assert app.ledger.state()["stack"] == {REF_A: 9}
+        status = app.ocr_monitor_status()
+        assert status["last_auto_applied"] == 1
+        assert status["last_auto_targets"] == {REF_A: 9}
+        row = app.ocr_store.observations("stack")[0]
+        assert row["qty"] == 9 and row["conflict"] == 0
+        assert row["seen_sessions"] == 1 and row["last_session"] == ""
+    finally:
+        app.shutdown()
+
+
+def test_auto_apply_does_not_apply_a_fresh_conflict_row(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 3})
+    _install_idle_worker(monkeypatch)
+    try:
+        # Two old primary sessions make the primary candidate pass the session
+        # threshold; the ending session observes both primary and alternate.
+        app.ocr_store.record_observation("stack", REF_A, 5, session_id="seed-s1")
+        app.ocr_store.record_observation("stack", REF_A, 5, session_id="seed-s2")
+        _open_monitor(app)
+        ending_sid = str(app.ocr_monitor_status()["session_id"])
+        app.ocr_store.record_observation("stack", REF_A, 5, session_id=ending_sid)
+        app.ocr_store.record_observation("stack", REF_A, 7, session_id=ending_sid)
+        _close_monitor(app)
+
+        assert app.ledger.state()["stack"] == {REF_A: 3}
+        assert app.ocr_monitor_status()["last_auto_applied"] == 0
+        row = app.ocr_store.observations("stack")[0]
+        assert row["conflict"] == 1 and row["qty"] == 5 and row["alt_qty"] == 7
+        assert row["seen_sessions"] == 3 and row["alt_sessions"] == 1
+        assert row["last_session"] == ending_sid
+        # The conflict remains visible to and confirmable from manual reconcile.
+        opened = app.stack_reconcile_open()
+        assert opened is not None and opened["ok"] is True
+        assert opened["ocr_prefill"] == {}
+        assert opened["ocr_conflicts"] == [REF_A]
+        result = app.stack_reconcile_commit(opened["token"], {REF_A: 5})
+        assert result["ok"] is True and result["changed_count"] == 1
+        assert app.ledger.state()["stack"] == {REF_A: 5}
+        row = app.ocr_store.observations("stack")[0]
+        assert row["qty"] == 5 and row["conflict"] == 0
+        assert row["alt_qty"] is None and row["last_session"] == ""
+    finally:
+        app.shutdown()
+
+
+def test_auto_apply_ignores_old_primary_refreshed_only_by_current_alt(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 3})
+    _install_idle_worker(monkeypatch)
+    try:
+        app.ocr_store.record_observation("stack", REF_A, 5, session_id="seed-s1")
+        app.ocr_store.record_observation("stack", REF_A, 5, session_id="seed-s2")
+        _open_monitor(app)
+        ending_sid = str(app.ocr_monitor_status()["session_id"])
+        app.ocr_store.record_observation("stack", REF_A, 7, session_id=ending_sid)
+        _close_monitor(app)
+
+        assert app.ledger.state()["stack"] == {REF_A: 3}
+        assert app.ocr_monitor_status()["last_auto_applied"] == 0
+        row = app.ocr_store.observations("stack")[0]
+        assert row["conflict"] == 1 and row["qty"] == 5 and row["alt_qty"] == 7
+        assert row["seen_sessions"] == 2 and row["alt_sessions"] == 1
+        # Row-level last_session is current only because of the alternate.
+        assert row["last_session"] == ending_sid
+        opened = app.stack_reconcile_open()
+        assert opened is not None and opened["ok"] is True
+        assert opened["ocr_prefill"] == {}
+        assert opened["ocr_conflicts"] == [REF_A]
     finally:
         app.shutdown()
 
@@ -1138,8 +1262,9 @@ def test_auto_apply_partial_result_reports_remaining_conflicts(
     notices: list[str] = []
     app.notice.connect(notices.append)
     try:
-        # A is clean and two-session; both B values have two sessions each,
-        # making the B conflict ambiguous (it must stay untouched).
+        # A is clean with old history and a fresh observation in the ending
+        # session; both B values have two old sessions and B's primary is seen
+        # again in the ending session (the fresh conflict must stay untouched).
         app.ocr_store.record_observation("stack", REF_A, 9, session_id="seed-s1")
         app.ocr_store.record_observation("stack", REF_A, 9, session_id="seed-s2")
         app.ocr_store.record_observation("stack", REF_B, 5, session_id="seed-s1")
@@ -1152,7 +1277,11 @@ def test_auto_apply_partial_result_reports_remaining_conflicts(
         assert row_b["conflict"] == 1
         assert row_b["seen_sessions"] == 2 and row_b["alt_sessions"] == 2
 
-        _record_session(app, {})
+        _open_monitor(app)
+        ending_sid = str(app.ocr_monitor_status()["session_id"])
+        app.ocr_store.record_observation("stack", REF_A, 9, session_id=ending_sid)
+        app.ocr_store.record_observation("stack", REF_B, 5, session_id=ending_sid)
+        _close_monitor(app)
 
         assert app.ledger.state()["stack"] == {REF_A: 9, REF_B: 3}
         status = app.ocr_monitor_status()

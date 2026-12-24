@@ -39,9 +39,11 @@ for every frame of an inventory-open session; switching ``last_session`` back
 and forth between ids is counted as a session change by design.
 
 ``auto_apply_targets`` is the separate, conservative selection for automatic
-application: a value needs at least ``min_sessions`` distinct sessions (never
-just repeated frames), must be plausible against the current ledger quantity,
-and a conflicting row may contribute at most one qualifying candidate.  The
+application: only clean rows observed in the just-ended monitor session are
+eligible, their value needs at least ``min_sessions`` distinct sessions (never
+just repeated frames) and must be plausible against the current ledger
+quantity.  Conflict rows are never auto-applied: row-level ``last_session``
+cannot prove which of their values was observed in the ending session.  The
 method is read-only and never changes the summary/prefill/confirm semantics.
 """
 from __future__ import annotations
@@ -592,6 +594,7 @@ class OcrObservationStore:
         self,
         current_rows: Mapping[str, Any],
         *,
+        session_id: str,
         section: str = "stack",
         min_sessions: int = 2,
         max_ratio: float = 3.0,
@@ -606,28 +609,29 @@ class OcrObservationStore:
         strict positive int value (bool/float/str/zero/negative are ignored,
         as is a non-mapping argument) are eligible; absent refs are never added.
 
-        A clean row (``conflict == 0``) contributes its primary ``qty`` when it
-        differs from the current quantity, is a positive int within
-        ``1..max_qty``, and ``seen_sessions >= min_sessions`` (repeated frames of
-        one session are not enough; ``seen_count`` is deliberately ignored).
-        For a conflicting row (``conflict == 1``) the primary qty and
-        ``alt_qty`` are considered separately with the same validity and
-        session threshold (primary via ``seen_sessions``, alternate via
-        ``alt_sessions``); candidates are de-duplicated and the row is used
-        only when exactly one distinct candidate qualifies.  A conflicting row
-        with zero or several qualifying candidates never contributes.
+        Only clean rows (``conflict == 0``) whose ``last_session`` is the
+        required non-empty ending monitor ``session_id`` are eligible: an old
+        row is never applied by a later close.  For a clean row only the
+        primary ``qty`` contributes, when it differs from the current quantity,
+        is a positive int within ``1..max_qty``, and
+        ``seen_sessions >= min_sessions`` (repeated frames of one session are
+        not enough; ``seen_count`` is deliberately ignored).  Conflicts
+        (``conflict == 1``) are never auto-applied or consulted, even when the
+        row's ``last_session`` is current: that column is also refreshed by
+        alternate observations and cannot prove the primary was just seen.
+        Conflicts remain available to manual reconcile flows.
 
         Plausibility guard (inclusive at the boundary): with current ``c`` and
         candidate ``n`` the target is allowed only when
         ``max(n, c) <= max_ratio * min(n, c) + margin``.  The default
         ``3.0`` / ``10`` therefore accepts 2->9, 8->9 and 4998->5000 but rejects
-        outliers such as 2->201 and 100->5.  The same rule applies to primary
-        and alternate candidates.  ``max_qty`` bounds candidates only; a valid
-        positive current quantity may be larger.  One target per ref is
-        returned in deterministic ref order; several ranks of the same ref are
-        merged and skipped if they disagree on the candidate value.
+        outliers such as 2->201 and 100->5.  ``max_qty`` bounds candidates
+        only; a valid positive current quantity may be larger.  One target per
+        ref is returned in deterministic ref order; several ranks of the same
+        ref are merged and skipped if they disagree on the candidate value.
         """
         section = _require_nonempty_str(section, "section")
+        session_id = _require_nonempty_str(session_id, "session_id")
         if (
             isinstance(min_sessions, bool)
             or not isinstance(min_sessions, int)
@@ -677,9 +681,10 @@ class OcrObservationStore:
                 continue
             existing = current[ref]
             conflict = row.get("conflict")
-            if isinstance(conflict, bool) or conflict not in (0, 1):
+            if isinstance(conflict, bool) or conflict != 0:
                 continue
-            row_candidates: set[int] = set()
+            if row.get("last_session") != session_id:
+                continue
             primary = self._auto_qty(row.get("qty"), max_qty)
             primary_sessions = self._auto_sessions(row.get("seen_sessions"))
             if (
@@ -689,21 +694,7 @@ class OcrObservationStore:
                 and primary != existing
                 and plausible(primary, existing)
             ):
-                row_candidates.add(primary)
-            if conflict == 1:
-                alt_raw = row.get("alt_qty")
-                alt = None if alt_raw is None else self._auto_qty(alt_raw, max_qty)
-                alt_sessions = self._auto_sessions(row.get("alt_sessions"))
-                if (
-                    alt is not None
-                    and alt_sessions is not None
-                    and alt_sessions >= min_sessions
-                    and alt != existing
-                    and plausible(alt, existing)
-                ):
-                    row_candidates.add(alt)
-            if row_candidates:
-                candidates_by_ref.setdefault(ref, set()).update(row_candidates)
+                candidates_by_ref.setdefault(ref, set()).add(primary)
 
         out: dict[str, int] = {}
         for ref in sorted(candidates_by_ref):

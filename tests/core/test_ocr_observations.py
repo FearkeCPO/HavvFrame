@@ -833,59 +833,68 @@ def test_summary_invalid_current_values_are_absent_and_never_changed(db):
 
 
 # --------------------------------------------------------------------------- auto_apply_targets
-def test_auto_apply_targets_requires_distinct_sessions_and_ignores_noops(db):
+def test_auto_apply_targets_requires_distinct_sessions_freshness_and_ignores_noops(db):
     store = _store(db)
     store.record_observation("stack", A, 5, ts=100.0, session_id="s1")
     store.record_observation("stack", A, 5, ts=110.0, session_id="s1")
     # Frames alone are not enough: seen_count=2 but only one distinct session.
-    assert store.auto_apply_targets({A: 2}) == {}
+    assert store.auto_apply_targets({A: 2}, session_id="s1") == {}
     store.record_observation("stack", A, 5, ts=120.0, session_id="s2")
-    assert store.auto_apply_targets({A: 2}) == {A: 5}
-    assert store.auto_apply_targets({A: 5}) == {}  # qty == current is a no-op
+    assert store.auto_apply_targets({A: 2}, session_id="s2") == {A: 5}
+    # A row tied to an older session never applies on a later unrelated close.
+    assert store.auto_apply_targets({A: 2}, session_id="s3") == {}
+    assert store.auto_apply_targets({A: 5}, session_id="s2") == {}
     for bad_current in (0, -1, True, False, 1.0, "5", None, [5], {"qty": 1}):
-        assert store.auto_apply_targets({A: bad_current}) == {}
-    assert store.auto_apply_targets({}) == {}
-    assert store.auto_apply_targets(None) == {}
-    assert store.auto_apply_targets({B: 2}) == {}  # absent ledger ref never added
-    assert store.auto_apply_targets("not a mapping") == {}
-    assert store.auto_apply_targets({A: 2, B: 3}) == {A: 5}
+        assert store.auto_apply_targets({A: bad_current}, session_id="s2") == {}
+    assert store.auto_apply_targets({}, session_id="s2") == {}
+    assert store.auto_apply_targets(None, session_id="s2") == {}
+    assert store.auto_apply_targets({B: 2}, session_id="s2") == {}  # absent ref
+    assert store.auto_apply_targets("not a mapping", session_id="s2") == {}
+    assert store.auto_apply_targets({A: 2, B: 3}, session_id="s2") == {A: 5}
+    # The ending session id is mandatory and must be a non-empty string.
+    with pytest.raises(TypeError):
+        store.auto_apply_targets({A: 2})
+    for bad_session in ("", "   ", None, 1, True):
+        with pytest.raises(ValueError):
+            store.auto_apply_targets({A: 2}, session_id=bad_session)
     before = store.observations()
-    assert store.auto_apply_targets({A: 2}) == {A: 5}
+    assert store.auto_apply_targets({A: 2}, session_id="s2") == {A: 5}
     assert store.observations() == before  # the selection is strictly read-only
 
 
-def test_auto_apply_targets_conflict_primary_alt_and_ambiguity(db):
+def test_auto_apply_targets_skips_old_primary_with_current_alt(db):
     store = _store(db)
-    # Primary has two sessions, the alternate only one: primary qualifies.
+    # The primary has two old sessions; the ending session observes only the alt.
     store.record_observation("stack", A, 5, ts=1.0, session_id="s1")
     store.record_observation("stack", A, 5, ts=2.0, session_id="s2")
-    store.record_observation("stack", A, 7, ts=3.0, session_id="s1")
+    store.record_observation("stack", A, 7, ts=3.0, session_id="s3")
     row = store.observations("stack")[0]
     assert row["conflict"] == 1 and row["qty"] == 5 and row["alt_qty"] == 7
     assert row["seen_sessions"] == 2 and row["alt_sessions"] == 1
-    assert store.auto_apply_targets({A: 3}) == {A: 5}
-
-    # The alternate reaches two sessions: both candidates qualify -> ambiguous.
-    store.record_observation("stack", A, 7, ts=4.0, session_id="s2")
+    assert row["last_session"] == "s3"  # refreshed by the alt, not the primary
+    assert store.auto_apply_targets({A: 3}, session_id="s3") == {}
+    assert store.auto_apply_targets({A: 3}, session_id="s2") == {}
+    # Conflicts remain available to the manual reconcile flow only.
+    assert store.prefill_targets({A: 3}) == {}
+    assert [c["ref"] for c in store.summary({A: 3})["conflicts"]] == [A]
+    assert store.confirm_applied({A: 7}) == 1
     row = store.observations("stack")[0]
-    assert row["seen_sessions"] == 2 and row["alt_sessions"] == 2
-    assert store.auto_apply_targets({A: 3}) == {}
-    # qty == current is dropped from the candidate set before the uniqueness check.
-    assert store.auto_apply_targets({A: 5}) == {A: 7}
-    assert store.auto_apply_targets({A: 7}) == {A: 5}
+    assert row["conflict"] == 0 and row["qty"] == 7 and row["alt_qty"] is None
 
 
-def test_auto_apply_targets_uses_alt_when_primary_matches_current(db):
+def test_auto_apply_targets_skips_a_fresh_conflict_even_with_a_qualifying_primary(db):
     store = _store(db)
     store.record_observation("stack", A, 5, ts=1.0, session_id="s1")
     store.record_observation("stack", A, 5, ts=2.0, session_id="s2")
-    store.record_observation("stack", A, 7, ts=3.0, session_id="s1")
-    store.record_observation("stack", A, 7, ts=4.0, session_id="s2")
+    # The ending session sees both values; the primary now has three sessions
+    # and last_session is current, but the row is still a conflict.
+    store.record_observation("stack", A, 5, ts=3.0, session_id="s3")
+    store.record_observation("stack", A, 7, ts=4.0, session_id="s3")
     row = store.observations("stack")[0]
-    assert row["conflict"] == 1 and row["seen_sessions"] == 2
-    assert row["alt_sessions"] == 2
-    assert store.auto_apply_targets({A: 5}) == {A: 7}  # primary no-op, alt unique
-    assert store.auto_apply_targets({A: 8}) == {}  # both qualifying -> ambiguous
+    assert row["conflict"] == 1 and row["last_session"] == "s3"
+    assert row["seen_sessions"] == 3 and row["alt_sessions"] == 1
+    assert store.auto_apply_targets({A: 3}, session_id="s3") == {}
+    assert store.prefill_targets({A: 3}) == {}
 
 
 def test_auto_apply_targets_plausibility_guard_boundaries_and_params(db):
@@ -900,19 +909,21 @@ def test_auto_apply_targets_plausibility_guard_boundaries_and_params(db):
         ref = f"{A}Plaus{i}"
         store.record_observation("stack", ref, candidate, ts=1.0, session_id="s1")
         store.record_observation("stack", ref, candidate, ts=2.0, session_id="s2")
-        targets = store.auto_apply_targets({ref: current})
+        targets = store.auto_apply_targets({ref: current}, session_id="s2")
         assert (targets == {ref: candidate}) is allowed, (current, candidate)
 
     store.record_observation("stack", A, 9, ts=1.0, session_id="s1")
     store.record_observation("stack", A, 9, ts=2.0, session_id="s2")
-    assert store.auto_apply_targets({A: 2}, max_ratio=3.0, margin=2) == {}
-    assert store.auto_apply_targets({A: 2}, max_ratio=3.5, margin=2) == {A: 9}
-    assert store.auto_apply_targets({A: 2}, max_ratio=3, margin=3) == {A: 9}
-    assert store.auto_apply_targets({A: 2}, max_qty=8) == {}
-    assert store.auto_apply_targets({A: 2}, max_qty=9) == {A: 9}
-    assert store.auto_apply_targets({A: 2}, min_sessions=3) == {}
+    assert store.auto_apply_targets({A: 2}, session_id="s2", max_ratio=3.0, margin=2) == {}
+    assert store.auto_apply_targets({A: 2}, session_id="s2", max_ratio=3.5, margin=2) == {A: 9}
+    assert store.auto_apply_targets({A: 2}, session_id="s2", max_ratio=3, margin=3) == {A: 9}
+    assert store.auto_apply_targets({A: 2}, session_id="s2", max_qty=8) == {}
+    assert store.auto_apply_targets({A: 2}, session_id="s2", max_qty=9) == {A: 9}
+    assert store.auto_apply_targets({A: 2}, session_id="s2", min_sessions=3) == {}
     store.record_observation("stack", A, 9, ts=3.0, session_id="s3")
-    assert store.auto_apply_targets({A: 2}, min_sessions=3) == {A: 9}
+    assert store.auto_apply_targets({A: 2}, session_id="s3", min_sessions=3) == {A: 9}
+    # The stale session s2 still fails the freshness check after s3 exists.
+    assert store.auto_apply_targets({A: 2}, session_id="s2", min_sessions=3) == {}
 
     for kwargs in (
         {"section": ""},
@@ -929,7 +940,7 @@ def test_auto_apply_targets_plausibility_guard_boundaries_and_params(db):
         {"max_qty": True},
     ):
         with pytest.raises(ValueError):
-            store.auto_apply_targets({A: 2}, **kwargs)
+            store.auto_apply_targets({A: 2}, session_id="s3", **kwargs)
 
 
 def test_auto_apply_targets_confirm_clears_and_ranks_are_conservative(db):
@@ -939,32 +950,32 @@ def test_auto_apply_targets_confirm_clears_and_ranks_are_conservative(db):
     store.record_observation("stack", B, 7, ts=2.0, session_id="s2")
     store.record_observation("stack", A, 5, ts=1.0, session_id="s1")
     store.record_observation("stack", A, 5, ts=2.0, session_id="s2")
-    targets = store.auto_apply_targets({A: 2, B: 3})
+    targets = store.auto_apply_targets({A: 2, B: 3}, session_id="s2")
     assert targets == {A: 5, B: 7}
     assert list(targets) == sorted(targets)
 
     assert store.confirm_applied({A: 5}) == 1
     row = next(r for r in store.observations("stack") if r["ref"] == A)
     assert row["conflict"] == 0 and row["seen_sessions"] == 1
-    assert store.auto_apply_targets({A: 5, B: 3}) == {B: 7}
+    assert store.auto_apply_targets({A: 5, B: 3}, session_id="s2") == {B: 7}
 
     # Two ranks of C disagree on the candidate -> skipped, never auto-applied.
     store.record_observation("stack", C, 4, rank=0, ts=1.0, session_id="s1")
     store.record_observation("stack", C, 4, rank=0, ts=2.0, session_id="s2")
     store.record_observation("stack", C, 6, rank=None, ts=1.0, session_id="s1")
     store.record_observation("stack", C, 6, rank=None, ts=2.0, session_id="s2")
-    assert store.auto_apply_targets({C: 5}) == {}
+    assert store.auto_apply_targets({C: 5}, session_id="s2") == {}
     # Two agreeing ranks of D collapse to one deterministic target.
     store.record_observation("stack", D, 7, rank=0, ts=1.0, session_id="s1")
     store.record_observation("stack", D, 7, rank=0, ts=2.0, session_id="s2")
     store.record_observation("stack", D, 7, rank=None, ts=1.0, session_id="s1")
     store.record_observation("stack", D, 7, rank=None, ts=2.0, session_id="s2")
-    assert store.auto_apply_targets({D: 2}) == {D: 7}
+    assert store.auto_apply_targets({D: 2}, session_id="s2") == {D: 7}
     # Other sections are never mixed into the stack selection.
     store.record_observation("equip", E, 8, ts=1.0, session_id="s1")
     store.record_observation("equip", E, 8, ts=2.0, session_id="s2")
-    assert E not in store.auto_apply_targets({E: 3})
-    assert store.auto_apply_targets({E: 3}, section="equip") == {E: 8}
+    assert E not in store.auto_apply_targets({E: 3}, session_id="s2")
+    assert store.auto_apply_targets({E: 3}, session_id="s2", section="equip") == {E: 8}
 
 
 # --------------------------------------------------------------------------- confirm_applied

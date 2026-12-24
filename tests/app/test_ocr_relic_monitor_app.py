@@ -692,3 +692,38 @@ def test_relic_single_tier_auto_applies_after_two_sessions_multi_tier_stays_skip
         assert opened["ocr_prefill"] == {} and opened["ocr_conflicts"] == []
     finally:
         app.shutdown()
+
+
+def test_relic_fresh_close_does_not_auto_apply_old_two_session_rows(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir)
+    _seed(app, {T9_BRONZE: 3})
+    created = _install_fake_worker(monkeypatch)
+    try:
+        app.ocr_store.record_observation(
+            "stack", T9_BRONZE, 12, session_id="seed-s1"
+        )
+        app.ocr_store.record_observation(
+            "stack", T9_BRONZE, 12, session_id="seed-s2"
+        )
+        app._handle_ocr_monitor_ee_event(EELogEvent("relic_open", ""))
+        assert _wait_until(qapp, lambda: len(created) >= 1)
+        ending_sid = app._ocr_monitor_session_id
+        assert ending_sid and ending_sid != "seed-s2"
+        # This relic session records no observation: the old row must not apply.
+        app._handle_ocr_monitor_ee_event(EELogEvent("relic_close", ""))
+
+        assert app.ledger.state()["stack"][T9_BRONZE] == 3
+        status = app.ocr_monitor_status()
+        assert status["kind"] == "relic" and status["active"] is False
+        assert status["last_auto_applied"] == 0
+        assert status["last_auto_targets"] == {}
+        row = app.ocr_store.observations("stack")[0]
+        assert row["qty"] == 12 and row["conflict"] == 0
+        assert row["seen_sessions"] == 2 and row["last_session"] == "seed-s2"
+        opened = app.stack_reconcile_open()
+        assert opened is not None and opened["ok"] is True
+        assert opened["ocr_prefill"] == {T9_BRONZE: 12}
+    finally:
+        app.shutdown()
