@@ -777,11 +777,12 @@ def test_inventory_arcanes_sort_options_and_rank_badge(new_window):
     texts = [lab.text() for lab in holder.findChildren(QLabel)]
     assert "макс. · 5 ур." in texts and "4 ур." in texts
 
-    # switching to another tab drops the arcane rank sort (not valid there)
+    # switching to mods: both rank and rarity sorts are available now
     page.set_tab("mods")
     mods_keys = [page._sort_box.itemData(i) for i in range(page._sort_box.count())]
-    assert mods_keys == ["count", "price", "ratio", "name"]
-    assert page._sort == "count"
+    # mods have ranks + rarity tags, no ducats: rank is still valid, rarity is new
+    assert mods_keys == ["count", "price", "rank", "rarity", "name"]
+    assert page._sort == "rank"
 
 
 # --------------------------------------------------------------------------- 0.4.1: Warframe.Market page, WFM marks

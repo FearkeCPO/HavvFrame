@@ -99,6 +99,47 @@ def _rows(app: HavvFrameApp, tab: str = "arcanes") -> dict[str, dict]:
     return {r["id"]: r for r in inventory_rows(app.db, tab, mode="ledgerx")}
 
 
+def _seed_mod(app: HavvFrameApp, levels: dict, total: int | None = None) -> dict:
+    """LedgerX mod seed with exact rank buckets (same mechanism as ``_seed_arcane``)."""
+    mod = app.catalog.get_item_by_slug(MOD_SLUG)
+    assert isinstance(mod, dict) and mod.get("game_ref")
+    ref = str(mod["game_ref"])
+    if total is None:
+        total = sum(int(v) for v in levels.values())
+    app.config.inventory_mode = "ledgerx"
+    app.ledger.clear()
+    snap = InventorySnapshot()
+    snap.upgrades = {ref: int(total)}
+    snap.upgrade_levels = {ref: {int(k): int(v) for k, v in levels.items()}}
+    app.ledger.apply_snapshot(snap, "seed")
+    app._apply_inventory_view()
+    return mod
+
+
+class _ModMarket:
+    """Non-rank quote for a mod (the client currently slices ranks for arcanes only)."""
+
+    def __init__(self, item_id: str, price: float = 42.0) -> None:
+        self.item_id = str(item_id)
+        self.quote = PriceQuote(
+            item_id=self.item_id,
+            available=True,
+            platinum=int(price),
+            unit_price=float(price),
+            per_trade=1,
+        )
+        self.prefetched: list[list[dict]] = []
+
+    def cached_quote(self, item_id):
+        return self.quote if str(item_id) == self.item_id else None
+
+    def peek_quote(self, item_id):
+        return self.cached_quote(item_id)
+
+    def prefetch(self, items):
+        self.prefetched.append([dict(it) for it in items])
+
+
 def test_ledgerx_rows_expose_two_ranks_and_unknown_is_not_rank0(temp_data_dir):
     app = _app()
     try:
@@ -153,6 +194,8 @@ def test_ledgerx_mods_rows_use_ledger_ranks_and_archive_keeps_old_shape(temp_dat
         row = {r["id"]: r for r in inventory_rows(app.db, "mods", mode="ledgerx")}[mod["id"]]
         assert row["ranks"] == {3: 1} and row["rank"] == 3
         assert row["ranks_known"] is True
+        # rarity comes from the catalog tags_json (not the mostly-NULL items.rarity)
+        assert row["rarity"] == "rare" and "rare" in row["tags"]
         # Archive mods never carried a `ranks` field (old behaviour preserved).
         app.set_inventory_mode("alecaframe")
         app._apply_inventory(
@@ -161,6 +204,7 @@ def test_ledgerx_mods_rows_use_ledger_ranks_and_archive_keeps_old_shape(temp_dat
         )
         archive_row = {r["id"]: r for r in inventory_rows(app.db, "mods")}[mod["id"]]
         assert archive_row["count"] == 1 and "ranks" not in archive_row
+        assert archive_row["rarity"] == "rare" and "rare" in archive_row["tags"]
         # The same payload fed the ledger with the exact rank.
         app.set_inventory_mode("ledgerx")
         ledger_row = {
@@ -726,4 +770,144 @@ def test_ledgerx_unknown_rank_mod_is_not_priced_prefetched_selected_or_sold(
                 qapp.processEvents()
             except Exception:  # noqa: BLE001
                 pass
+        app.shutdown()
+
+
+def _cleanup_inventory_page(page, qapp):
+    if page is None:
+        return
+    try:
+        page._timer.stop()
+        page._resize_timer.stop()
+        page._ratio_timer.stop()
+        page.hide()
+        page.deleteLater()
+        qapp.processEvents()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def test_ui_ledgerx_mod_single_rank_sale_posts_exact_rank(qapp, wait_until, temp_data_dir):
+    """A LedgerX mod bucket (rank 3) is sellable for its exact bucket — not 0 of 1."""
+    from havvframe.ui.pages_inventory import InventoryPage
+
+    app = _app()
+    page = None
+    try:
+        mod = _seed_mod(app, {3: 1})
+        mid = str(mod["id"])
+        app.market = _ModMarket(mid)
+        fake = _RankAccount()
+        app.account = fake
+        app.refresh_my_orders = lambda quiet=False: None
+        app.market_account_status = lambda: {
+            "available": True,
+            "logged_in": True,
+            "name": "Tenno",
+            "verified": True,
+            "orders": 0,
+        }
+        page = InventoryPage(app)
+        page.set_tab("mods")
+        assert [(r["key"], r["rank"], r["count"]) for r in page._all_rows] == [
+            (f"{mid}:3", 3, 1)
+        ]
+        row = page._all_rows[0]
+        assert page._cell_price(row) == 42.0
+        page._on_item_clicked(row)
+        assert page._selected == {f"{mid}:3"}
+        page._on_sell_selected()
+        dlg = page._batch_dialog
+        assert dlg is not None
+        try:
+            assert dlg._kicker == "Моды"
+            it = dlg._items[0]
+            assert (it["key"], it["rank"], it["per_trade"], it["count"], it["price"]) == (
+                f"{mid}:3",
+                3,
+                1,
+                1,
+                42,
+            )
+            assert app._sellable_quantity(mid, rank=3) == 1
+            done: list = []
+            app.batch_sell_done.connect(done.append)
+            dlg._btn_sell.click()
+            assert wait_until(lambda: bool(done), timeout=5.0)
+            assert done[0][0]["ok"] is True and done[0][0]["quantity"] == 1
+            assert [
+                (c["item_id"], c["quantity"], c["rank"], c["per_trade"])
+                for c in fake.created
+            ] == [(mid, 1, 3, 1)]
+            assert app._sellable_quantity(mid, rank=3) == 0  # reserved after the POST
+        finally:
+            dlg.close()
+            page._batch_dialog = None
+    finally:
+        _cleanup_inventory_page(page, qapp)
+        app.shutdown()
+
+
+def test_ui_ledgerx_mod_batch_sale_multiple_rank_buckets(
+    qapp, wait_until, temp_data_dir
+):
+    """Both owned buckets of one mod are selectable and POST with their exact counts/ranks."""
+    from havvframe.ui.pages_inventory import InventoryPage
+
+    app = _app()
+    page = None
+    try:
+        mod = _seed_mod(app, {5: 1, 0: 2})
+        mid = str(mod["id"])
+        app.market = _ModMarket(mid)
+        fake = _RankAccount()
+        app.account = fake
+        app.refresh_my_orders = lambda quiet=False: None
+        app.market_account_status = lambda: {
+            "available": True,
+            "logged_in": True,
+            "name": "Tenno",
+            "verified": True,
+            "orders": 0,
+        }
+        page = InventoryPage(app)
+        page.set_tab("mods")
+        assert {(r["key"], r["rank"], r["count"]) for r in page._all_rows} == {
+            (f"{mid}:5", 5, 1),
+            (f"{mid}:0", 0, 2),
+        }
+        for key in (f"{mid}:5", f"{mid}:0"):
+            page._item_widgets[key][0].clicked.emit()
+        assert page._selected == {f"{mid}:5", f"{mid}:0"}
+        assert page._sel_label.text() == "2 позиции · 3 шт."
+        page._on_sell_selected()
+        dlg = page._batch_dialog
+        assert dlg is not None
+        try:
+            assert dlg._kicker == "Моды"
+            assert [
+                (it["key"], it["rank"], it["count"], it["per_trade"])
+                for it in dlg._items
+            ] == [
+                (f"{mid}:5", 5, 1, 1),
+                (f"{mid}:0", 0, 2, 1),
+            ]
+            assert app._sellable_quantity(mid, rank=5) == 1
+            assert app._sellable_quantity(mid, rank=0) == 2
+            done: list = []
+            app.batch_sell_done.connect(done.append)
+            dlg._btn_sell.click()
+            assert wait_until(lambda: bool(done), timeout=5.0)
+            assert [r["ok"] for r in done[0]] == [True, True]
+            assert [(c["quantity"], c["rank"], c["per_trade"]) for c in fake.created] == [
+                (1, 5, 1),
+                (2, 0, 1),
+            ]
+            assert app._sellable_quantity(mid, rank=5) == 0
+            assert app._sellable_quantity(mid, rank=0) == 0
+        finally:
+            dlg.close()
+            page._batch_dialog = None
+    finally:
+        _cleanup_inventory_page(page, qapp)
         app.shutdown()

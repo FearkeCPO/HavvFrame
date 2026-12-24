@@ -272,6 +272,9 @@ class BatchSellDialog(QDialog):
                     "per_trade": per_trade,
                     "is_maxed": is_maxed,
                     "rank_label": rank_label,
+                    # LedgerX mods carry a rank for the WFM order, but their quote is
+                    # item-level (not the arcane rank-slice pricing).
+                    "quote_ranked": bool(it.get("quote_ranked", True)),
                     "unit": unit,
                     "is_estimated": estimated,
                 }
@@ -939,7 +942,9 @@ class BatchSellDialog(QDialog):
 
         0.8.3: у одного предмета может быть несколько ячеек (r5/r0) — обновляем КАЖДУЮ
         строку с этим ``item_id`` по её рангу: ``quote.arcane_unit(rank)`` (half-up);
-        для не-аркан — прежний unit и прежнее округление.
+        для не-аркан — прежний unit и прежнее округление.  LedgerX-моды передают ранг
+        в ордер, но их котировка не ранго-зависимая (``quote_ranked=False``) — берём
+        обычный unit котировки.
         """
         if not self._price_busy:
             return
@@ -952,7 +957,12 @@ class BatchSellDialog(QDialog):
             if str(it["item_id"]) != iid:
                 continue
             rank = it.get("rank")
-            unit = _quote_unit_for(quote, rank)
+            if rank is not None and not it.get("quote_ranked", True):
+                # Mod rank cells: the market quote is not rank-aware; use its plain unit
+                # (half-up rounding still applies to the order price).
+                unit = _quote_unit(quote)
+            else:
+                unit = _quote_unit_for(quote, rank)
             new_price = _price_for_row(unit, rank)
             if new_price is None:
                 continue

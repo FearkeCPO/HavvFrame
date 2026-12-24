@@ -48,7 +48,13 @@ from PySide6.QtWidgets import (
 )
 
 from . import theme
-from .data import INVENTORY_TABS, arcane_cells, inventory_rows
+from .data import (
+    INVENTORY_TABS,
+    MOD_RARITY_ORDER,
+    arcane_cells,
+    inventory_rows,
+    item_rarity,
+)
 from .icons import wfm_logo_pixmap
 from .item_icons import key_for as icon_key_for
 from .item_icons import preferred_path as preferred_icon_path
@@ -77,6 +83,19 @@ _ARCANE_SORTS = [
     ("rank", "По уровню прокачки"),
     ("name", "По названию"),
 ]
+#: Mods have ranks (LedgerX) and catalog rarity tags, but no ducats: the ducat sort
+#: is meaningless there, so it is replaced by «По уровню прокачки» and «По редкости».
+_MOD_SORTS = [
+    ("count", "По количеству"),
+    ("price", "По цене"),
+    ("rank", "По уровню прокачки"),
+    ("rarity", "По редкости"),
+    ("name", "По названию"),
+]
+
+#: Infinite list: how close to the bottom (px) the scrollbar must get to auto-load
+#: the next page.  The explicit «Показать ещё» button is always the fallback.
+_LOAD_MORE_MARGIN = 300
 
 #: 0.8.0 r2: inventory item-art sizes per view mode (px of the pixmap; the slot is +4).
 #: Local to this page — the shared ``SIZE_ICON`` also drives the relics grid.
@@ -437,6 +456,18 @@ class InventoryPage(QWidget):
         self._ratio_timer.timeout.connect(self._rebuild)
         self._all_rows: list[dict[str, Any]] = []
         self._rows: list[dict[str, Any]] = []
+        #: Paged list: how many rows of ``self._rows`` are rendered; the rest load on
+        #: scroll (or the «Показать ещё» button) without a full rebuild.
+        self._shown_count = 0
+        self._view_sig: Optional[tuple[Any, ...]] = None
+        self._rows_obj_ref: Optional[list[dict[str, Any]]] = None
+        self._data_epoch = 0
+        self._rows_vbox: Optional[QVBoxLayout] = None
+        self._grid: Optional[QGridLayout] = None
+        self._more_box: Optional[QWidget] = None
+        self._load_more_btn: Optional[QPushButton] = None
+        self._loading_more = False
+        self._building = False
         #: 0.8.3: (cell key, item id, arcane rank | None, price label) — per-cell refresh
         self._price_labels: list[tuple[str, str, Optional[int], QLabel]] = []
         #: LedgerX rows with an unknown rank breakdown: the price timer must skip them
@@ -763,6 +794,7 @@ class InventoryPage(QWidget):
         self._list_layout.setSpacing(0)
         self._list_layout.addStretch(1)
         self._scroll.setWidget(holder)
+        self._scroll.verticalScrollBar().valueChanged.connect(self._on_list_scrolled)
         content.addWidget(self._scroll, 1)
         content.addWidget(self._build_rail(), 0)
         root.addLayout(content, 1)
@@ -1359,6 +1391,7 @@ class InventoryPage(QWidget):
             from .batch_sell_dialog import BatchSellDialog
 
             arcanes = self._tab == "arcanes"
+            mods = self._tab == "mods"
             items = []
             for r in rows:
                 try:
@@ -1369,8 +1402,15 @@ class InventoryPage(QWidget):
                     continue  # pending-only blueprint / stale zero row: never sellable
                 if self._rank_unknown(r):
                     continue  # unknown rank (arcanes or mods): no price / no sale as rank 0
+                # Exact-rank upgrade cells: all arcanes, and LedgerX mods (their rows
+                # were expanded by arcane_cells; an AlecaFrame archive mod has no
+                # ranks/is_maxed and therefore keeps the old aggregate sale).
+                rank_cell = bool(
+                    r.get("rank") is not None
+                    and (arcanes or (mods and "is_maxed" in r and bool(r.get("ranks"))))
+                )
                 unit = self._cell_unit(r)
-                if arcanes and r.get("rank") is not None:
+                if rank_cell:
                     price = _round_platinum(unit)  # half-up integer for the WFM order
                 else:
                     price = int(round(unit)) if unit else None  # non-arcanes: unchanged
@@ -1381,7 +1421,7 @@ class InventoryPage(QWidget):
                     "price": price,
                     "icon": preferred_icon_path(r),
                 }
-                if arcanes and r.get("rank") is not None:
+                if rank_cell:
                     rank = int(r["rank"])
                     item.update(
                         {
@@ -1390,6 +1430,9 @@ class InventoryPage(QWidget):
                             "per_trade": 1,
                             "is_maxed": bool(r.get("is_maxed")),
                             "rank_label": self._cell_short(r) or f"{rank} ур.",
+                            # mod quotes are item-level (not rank-aware): the dialog
+                            # must refresh them via the plain unit, unlike arcane ranks.
+                            "quote_ranked": not mods,
                             # 0.8.3 r2 (UX-5): exact per-piece unit (7,5 / 112,5) and the
                             # estimate flag — BatchSellDialog shows «≈ 30 (оценка)» and
                             # «7,5 → 8 при продаже» instead of guessing from `price`.
@@ -1403,7 +1446,7 @@ class InventoryPage(QWidget):
                     self._controller,
                     items,
                     parent=self.window(),
-                    kicker="Мистификаторы" if arcanes else "Прайм хлам",
+                    kicker=dict(INVENTORY_TABS).get(self._tab, "Прайм хлам"),
                 )
             except TypeError:
                 # 0.8.3 dialog not saved yet (no ``kicker=`` kwarg) — stay usable
@@ -1494,6 +1537,24 @@ class InventoryPage(QWidget):
             pass
 
     # ------------------------------------------------------------------ data
+    @staticmethod
+    def _expand_mod_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """LedgerX mod rows → exact-rank cells; AlecaFrame archive rows stay aggregate.
+
+        ``inventory_rows("mods", mode="ledgerx")`` attaches ``ranks``/``rank`` to every
+        mod (known buckets, or ``ranks_known=False`` with ``rank=None``).  Archive rows
+        never have ``ranks`` and keep their old rank-less contract — no fake rank 0.
+        """
+        out: list[dict[str, Any]] = []
+        for row in rows or []:
+            if "is_maxed" in row:
+                out.append(row)
+            elif "ranks" in row:
+                out.extend(arcane_cells([row]))
+            else:
+                out.append(row)
+        return out
+
     def reload(self) -> None:
         market = getattr(self._controller, "market", None)
         if market is not None and hasattr(market, "warm_cache_from_store"):
@@ -1510,6 +1571,8 @@ class InventoryPage(QWidget):
             rows = inventory_rows(self._controller.db, self._tab, mode=mode)
             if self._tab == "arcanes":
                 rows = arcane_cells(rows)  # 0.8.3: aggregated item rows → (item, rank) cells
+            elif self._tab == "mods":
+                rows = self._expand_mod_rows(rows)
             self._all_rows = rows
         except Exception:
             self._all_rows = []
@@ -1964,7 +2027,11 @@ class InventoryPage(QWidget):
 
     def _sort_options(self) -> list[tuple[str, str]]:
         """0.3.14: sort choices depend on the tab (arcanes: rank instead of ducats)."""
-        return _ARCANE_SORTS if self._tab == "arcanes" else _SORTS
+        if self._tab == "arcanes":
+            return _ARCANE_SORTS
+        if self._tab == "mods":
+            return _MOD_SORTS
+        return _SORTS
 
     def _sync_sort_box(self) -> None:
         """Rebuild the sort combo for the current tab, keeping a valid selection."""
@@ -2241,7 +2308,7 @@ class InventoryPage(QWidget):
         unit = self._cell_unit(row)
         if unit is None:
             return None
-        if self._tab == "arcanes":
+        if self._tab == "arcanes" or (self._tab == "mods" and "is_maxed" in row):
             rp = _round_platinum(unit)
             return float(rp) if rp is not None else None
         return unit
@@ -2274,6 +2341,10 @@ class InventoryPage(QWidget):
     def _ratio_sort_active(self) -> bool:
         """0.3.11: the ducat slider/filter belongs ONLY to «По выгоде (дук./пл.)»."""
         return self._tab == "prime" and self._sort == "ratio"
+
+    def _show_ducats(self) -> bool:
+        """Ducat columns/values belong to stack tabs; mods and arcanes have none."""
+        return self._tab in ("prime", "items")
 
     def _sync_ratio_bar(self) -> None:
         """Show the «Дукаты за платину» slider only while the ducat sort is selected."""
@@ -2334,12 +2405,20 @@ class InventoryPage(QWidget):
         sort = self._sort
         if sort == "ratio" and self._tab != "prime":
             sort = "count"
-        if sort == "rank" and self._tab != "arcanes":
+        if sort == "rank" and self._tab not in ("arcanes", "mods"):
             sort = "count"
-        if self._tab == "arcanes":
-            # 0.8.3: cells of one item stay together; «По цене» puts the whole maxed
-            # group first (the rank formula is an over-estimate, so plain -price would
-            # rank an unmaxed cell above a maxed one).
+        if sort == "rarity" and self._tab != "mods":
+            sort = "count"
+        if self._tab == "mods" and sort == "rarity":
+            return self._sorted_mod_rarity_rows(rows)
+        if self._tab == "mods" and sort == "price":
+            # Mod quotes are item-level (not rank-aware), so «По цене» must stay a
+            # plain price order — the arcane «maxed group first» rule does not apply.
+            return self._sorted_mod_price_rows(rows)
+        if self._tab in ("arcanes", "mods"):
+            # 0.8.3: cells of one item stay together.  Arcanes' «По цене» puts the whole
+            # maxed group first (the rank formula is an over-estimate); mods have their
+            # own plain-price branch above.
             return self._sorted_arcane_rows(rows, sort)
         if sort == "name":
             rows.sort(key=lambda r: (r.get("ru_name") or ""))
@@ -2362,8 +2441,67 @@ class InventoryPage(QWidget):
             rows = rows + unknown
         return rows
 
+    def _sorted_mod_price_rows(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Mods by plain WFM price (desc), unknown prices last; no arcane maxed priority."""
+        prices = {self._row_key(r): self._cell_price(r) for r in rows}
+
+        def _total(r: dict[str, Any]) -> int:
+            try:
+                if r.get("total_count") is not None:
+                    return int(r.get("total_count") or 0)
+                return int(r.get("count") or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        def _rank(r: dict[str, Any]) -> int:
+            if r.get("rank") is None:
+                return -1
+            try:
+                return int(r.get("rank") or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        def _tail(r: dict[str, Any]) -> tuple[Any, ...]:
+            return (
+                -_total(r),
+                str(r.get("ru_name") or ""),
+                -_rank(r),
+                self._row_key(r),
+            )
+
+        known: list[dict[str, Any]] = []
+        unknown: list[dict[str, Any]] = []
+        for row in rows:
+            price = prices.get(self._row_key(row))
+            (known if price is not None else unknown).append(row)
+        known.sort(key=lambda r: (-float(prices[self._row_key(r)] or 0.0), *_tail(r)))
+        unknown.sort(key=_tail)
+        return known + unknown
+
+    def _sorted_mod_rarity_rows(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Mods by catalog rarity tags: legendary → rare → uncommon → common, unknown last."""
+
+        def _total(r: dict[str, Any]) -> int:
+            try:
+                if r.get("total_count") is not None:
+                    return int(r.get("total_count") or 0)
+                return int(r.get("count") or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        rows = list(rows)
+        rows.sort(
+            key=lambda r: (
+                MOD_RARITY_ORDER.get(item_rarity(r), len(MOD_RARITY_ORDER) + 1),
+                -_total(r),
+                str(r.get("ru_name") or ""),
+                self._row_key(r),
+            )
+        )
+        return rows
+
     def _sorted_arcane_rows(self, rows: list[dict[str, Any]], sort: str) -> list[dict[str, Any]]:
-        """0.8.3 arcanes: sort (item, rank) cells. Set of 4 sorts is unchanged."""
+        """0.8.3: sort (item, rank) cells (arcanes; LedgerX mod cells share the layout)."""
         prices = {self._row_key(r): self._cell_price(r) for r in rows}
 
         def _total(r: dict[str, Any]) -> int:
@@ -2385,6 +2523,9 @@ class InventoryPage(QWidget):
         def _name(r: dict[str, Any]) -> str:
             return str(r.get("ru_name") or "")
 
+        def _key(r: dict[str, Any]) -> str:
+            return self._row_key(r)
+
         rows = list(rows)
         if sort == "price":
             known = [r for r in rows if prices.get(self._row_key(r)) is not None]
@@ -2396,116 +2537,146 @@ class InventoryPage(QWidget):
                     -_total(r),
                     _name(r),
                     -_rk(r),
+                    _key(r),
                 )
             )
-            unk.sort(key=lambda r: (-_total(r), _name(r), -_rk(r)))
+            unk.sort(key=lambda r: (-_total(r), _name(r), -_rk(r), _key(r)))
             return known + unk
         if sort == "rank":
-            rows.sort(key=lambda r: (-_rk(r), -_total(r), _name(r)))
+            rows.sort(key=lambda r: (-_rk(r), -_total(r), _name(r), _key(r)))
         elif sort == "name":
-            rows.sort(key=lambda r: (_name(r), -_rk(r)))
+            rows.sort(key=lambda r: (_name(r), -_rk(r), _key(r)))
         else:  # «По количеству»: by the item's TOTAL copies, cells of one item adjacent,
             # inside the group the maxed (top) rank goes first
-            rows.sort(key=lambda r: (-_total(r), _name(r), -_rk(r)))
+            rows.sort(key=lambda r: (-_total(r), _name(r), -_rk(r), _key(r)))
         return rows
 
     # ------------------------------------------------------------------ render
     def _clear_body(self) -> None:
+        # The «Показать ещё» footer is reused across rebuilds: dropping it with
+        # deleteLater would leave stale Python references to a dead button.
+        keep = getattr(self, "_more_box", None)
         while self._list_layout.count():
             item = self._list_layout.takeAt(0)
             w = item.widget()
-            if w is not None:
+            if w is not None and w is not keep:
                 w.deleteLater()
 
-    def _rebuild(self) -> None:
-        self._clear_body()
-        self._price_labels = []
-        self._ratio_labels = []
-        self._icon_labels = {}
-        self._item_widgets = {}
-        self._check_marks = {}
-        self._name_labels = {}
-        self._sort_dirty = False
-        # 0.8.3 r2 (MF1): compact list columns for arcane cells at narrow viewports
+    def _page_size(self) -> int:
         try:
-            self._narrow = bool(
-                self._tab == "arcanes"
-                and self._size == "small"
-                and 0 < self._viewport_width() < _NARROW_VW
-            )
+            return max(1, int(SIZE_LIMIT.get(self._size, MAX_ROWS)))
         except Exception:  # noqa: BLE001
-            self._narrow = False
-        if self._tab == "arcanes" and self._all_rows and not all(
-            "is_maxed" in r for r in self._all_rows
-        ):
-            # 0.8.3: tolerate aggregate rows put into _all_rows directly (tests / old
-            # callers) — expand them into (item, rank) cells before sorting.  Idempotent.
+            return MAX_ROWS
+
+    def _view_signature(self) -> tuple[Any, ...]:
+        """State that resets paging: tab/filter/sort/size or a new row list."""
+        return (
+            self._tab,
+            self._size,
+            self._sort,
+            self._query,
+            bool(self._only_sellable),
+            int(self._min_ratio),
+            self._data_epoch,
+            len(self._all_rows),
+        )
+
+    def _build_more_box(self) -> None:
+        """Footer with the explicit «Показать ещё» fallback (auto-load lives on scroll)."""
+        if getattr(self, "_more_box", None) is not None:
+            self._list_layout.addWidget(self._more_box)
+            return
+        box = QWidget()
+        box.setObjectName("page")
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(0, 10, 0, 6)
+        lay.setSpacing(0)
+        btn = QPushButton("Показать ещё")
+        btn.setObjectName("ghost")
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolTip("Догрузить следующую порцию списка")
+        btn.clicked.connect(self._on_load_more_clicked)
+        lay.addWidget(btn, 0, Qt.AlignmentFlag.AlignHCenter)
+        self._more_box = box
+        self._load_more_btn = btn
+        self._list_layout.addWidget(box)
+
+    def _update_more_ui(self, shown: int) -> None:
+        has_more = shown < len(self._rows)
+        box = getattr(self, "_more_box", None)
+        if box is not None:
+            box.setVisible(bool(has_more))
+        btn = getattr(self, "_load_more_btn", None)
+        if btn is not None:
+            btn.setEnabled(bool(has_more))
+
+    def _on_load_more_clicked(self) -> None:
+        self._load_more()
+
+    def _on_list_scrolled(self, value: int) -> None:
+        """Infinite scroll: load the next page near the bottom (button = fallback)."""
+        if self._building or self._loading_more or self._shown_count >= len(self._rows):
+            return
+        try:
+            maximum = int(self._scroll.verticalScrollBar().maximum())
+            near_bottom = maximum <= 0 or maximum - int(value) <= _LOAD_MORE_MARGIN
+        except Exception:  # noqa: BLE001
+            near_bottom = False
+        if near_bottom:
+            self._load_more()
+
+    def _append_loaded(self, start: int, end: int) -> None:
+        """Append only the newly loaded rows (prior widgets stay untouched)."""
+        rows = self._rows[start:end]
+        if not rows:
+            return
+        if self._size == "small":
+            lay = self._rows_vbox
+            if lay is None:
+                return
+            for row in rows:
+                lay.addWidget(self._make_row(row))
+            return
+        grid = self._grid
+        if grid is None:
+            return
+        cols = max(1, int(self._cols or 1))
+        for pos, row in enumerate(rows, start=start):
+            grid.addWidget(self._make_card(row), pos // cols, pos % cols)
+
+    def _load_more(self) -> None:
+        """Append the next page; no full rebuild of the rows already on screen."""
+        if self._loading_more:
+            return
+        start = min(int(self._shown_count), len(self._rows))
+        if start >= len(self._rows):
+            return
+        end = min(start + self._page_size(), len(self._rows))
+        self._loading_more = True
+        try:
+            self._append_loaded(start, end)
+            self._shown_count = end
+            self._update_more_ui(end)
+            self._render_counter(end)
+            if self._ratio_filter_active():
+                self._prefetch_prices(self._all_rows)
+            else:
+                self._prefetch_prices(self._rows[start:end])
             try:
-                self._all_rows = arcane_cells(self._all_rows)
+                self._list_layout.activate()
+                self._scroll.widget().updateGeometry()
             except Exception:  # noqa: BLE001
                 pass
-        self._rows = self._sorted_rows()
-        self._unknown_rank_keys = {
-            self._row_key(r) for r in self._rows if self._rank_unknown(r)
-        }
-        self._last_unpriced = (self._filter_stats or {}).get("unknown")
-        limit = int(SIZE_LIMIT.get(self._size, MAX_ROWS))
-        shown = self._rows[:limit]
-        if self._size == "small":
-            if shown:
-                self._list_layout.addWidget(self._make_table_head())
-            for row in shown:
-                self._list_layout.addWidget(self._make_row(row))
-        else:
-            grid = QGridLayout()
-            grid.setContentsMargins(0, 0, 0, 0)
-            grid.setHorizontalSpacing(10)
-            grid.setVerticalSpacing(10)
-            cards = [self._make_card(row) for row in shown]
-            vw = self._viewport_width()
-            # 0.8.0: tiles use a vertical, centred layout with their own minimum width;
-            # the real floor is max(minimumSizeHint, explicit minimumWidth) so the
-            # responsive column count (3 cols at 1130, fewer at ~930) still holds.
-            need = max(
-                (max(int(c.minimumSizeHint().width()), int(c.minimumWidth())) for c in cards),
-                default=0,
-            )
-            self._grid_need = need
-            base_cols = int(SIZE_COLUMNS.get(self._size, 1))
-            cols = base_cols
-            if need > 0 and vw > 0 and base_cols > 1:
-                cols = max(1, min(base_cols, int((vw + 10) // (need + 10))))
-            self._cols = cols
-            for i, card in enumerate(cards):
-                grid.addWidget(card, i // cols, i % cols)
-            wrapper = QWidget()
-            wrapper.setObjectName("page")
-            wrapper.setLayout(grid)
-            self._list_layout.addWidget(wrapper)
+        finally:
+            self._loading_more = False
+
+    def _render_counter(self, shown: int) -> None:
         stats = self._filter_stats
-        if not shown:
-            self._list_layout.addWidget(self._make_empty_state())
-        elif len(self._rows) > len(shown):
-            if stats is not None or self._query:
-                hint = "уточни поиск или сдвинь порог" if stats is not None else "уточни поиск"
-                more_text = (
-                    f"Показано {len(shown)} из {len(self._rows)} — {hint} или увеличь размер блоков, "
-                    "чтобы увидеть остальные."
-                )
-            else:
-                more_text = (
-                    f"Показано {len(shown)} из {len(self._rows)} — уточни поиск или увеличь размер блоков, "
-                    "чтобы увидеть остальные."
-                )
-            more = QLabel(more_text)
-            more.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            more.setStyleSheet(
-                f"color: {theme.TEXT_MUTED}; font-size: 11.5px; padding: 10px 0; background: transparent;"
-            )
-            self._list_layout.addWidget(more)
-        self._list_layout.addStretch(1)
         total = len(self._all_rows)
+        visible_total = len(self._rows)
         tab_title = dict(INVENTORY_TABS)[self._tab]
+        paging = visible_total > self._page_size()
+        truncated = shown < visible_total
         if stats is not None:
             bits = [f"≥ {stats['threshold']} дук./пл — {stats['passing']} из {total}"]
             if self._query:
@@ -2514,64 +2685,182 @@ class InventoryPage(QWidget):
                 bits.append(f"без цены: {stats['unknown']}")
             if stats.get("below"):
                 bits.append(f"скрыто порогом: {stats['below']}")
-            if len(shown) < len(self._rows):
-                bits.insert(0, f"показано {len(shown)}")
+            if truncated:
+                bits.insert(0, f"показано {shown}")
             count_text = " · ".join(bits) + f" · {tab_title}"
-        elif len(self._rows) > len(shown):
-            count_text = f"показано {len(shown)} из {len(self._rows)} · {tab_title}"
+        elif truncated:
+            count_text = f"показано {shown} из {visible_total} · {tab_title}"
         elif self._query:
-            count_text = f"найдено {len(self._rows)} из {total} · {tab_title}"
-        elif len(self._rows) != total:
-            count_text = f"показано {len(self._rows)} из {total} · {tab_title}"
+            count_text = f"найдено {visible_total} из {total}"
+            if paging:
+                count_text += f" · показано {shown} из {visible_total}"
+            count_text += f" · {tab_title}"
+        elif paging:
+            count_text = f"показано {shown} из {visible_total} · {tab_title}"
+        elif visible_total != total:
+            count_text = f"показано {visible_total} из {total} · {tab_title}"
         else:
             count_text = f"{total} шт. · {tab_title}"
         # W12: no duplicate counter — the header sub already says «68 предметов · Прайм хлам».
-        # The CAPS counter only appears when the view is filtered or truncated
+        # The CAPS counter appears when the view is filtered, truncated, or paged
         # («ПОКАЗАНО 12 ИЗ 68 · ПРАЙМ ХЛАМ», threshold stats, search).
         filtered = (
             stats is not None
             or bool(self._query)
-            or len(self._rows) != total
-            or len(shown) < len(self._rows)
+            or visible_total != total
+            or truncated
+            or paging
         )
         self._count_label.setText(count_text if filtered else "")
         self._count_label.setVisible(filtered)
+
+    def _rebuild(self) -> None:
+        self._building = True
+        tab_title = dict(INVENTORY_TABS)[self._tab]
         try:
-            # S5: always explain the green ratio values (except in the «По выгоде» sort,
-            # where the threshold bar right above does it).
-            self._legend_ratio.setText(f"Зелёным — выгода ≥ {self._min_ratio} дук./пл")
-            self._legend_ratio.setVisible(self._tab == "prime" and not self._ratio_sort_active())
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            if self._tab == "arcanes":
-                # 0.8.3: cells, not items — «55 предметов · 63 позиции · Мистификаторы»
-                items_total = len({str(r.get("id") or "") for r in self._all_rows})
-                sub = (
-                    f"{items_total} "
-                    f"{self._plural(items_total, 'предмет', 'предмета', 'предметов')}"
+            self._clear_body()
+            self._rows_vbox = None
+            self._grid = None
+            self._price_labels = []
+            self._ratio_labels = []
+            self._icon_labels = {}
+            self._item_widgets = {}
+            self._check_marks = {}
+            self._name_labels = {}
+            self._sort_dirty = False
+            # 0.8.3 r2 (MF1): compact list columns for arcane cells at narrow viewports
+            try:
+                self._narrow = bool(
+                    self._tab == "arcanes"
+                    and self._size == "small"
+                    and 0 < self._viewport_width() < _NARROW_VW
                 )
-                if total != items_total:
-                    sub += f" · {total} {self._plural(total, 'позиция', 'позиции', 'позиций')}"
-                self._sub_label.setText(f"{sub} · {tab_title}")
+            except Exception:  # noqa: BLE001
+                self._narrow = False
+            if self._tab == "arcanes" and self._all_rows and not all(
+                "is_maxed" in r for r in self._all_rows
+            ):
+                # 0.8.3: tolerate aggregate rows put into _all_rows directly (tests / old
+                # callers) — expand them into (item, rank) cells before sorting.  Idempotent.
+                try:
+                    self._all_rows = arcane_cells(self._all_rows)
+                except Exception:  # noqa: BLE001
+                    pass
+            if self._tab == "mods" and any(
+                "is_maxed" not in r and "ranks" in r for r in self._all_rows
+            ):
+                # LedgerX mods: rank buckets → cells.  Archive rows (no ``ranks``) stay
+                # aggregate and are never assigned a fake rank.
+                try:
+                    self._all_rows = self._expand_mod_rows(self._all_rows)
+                except Exception:  # noqa: BLE001
+                    pass
+            self._rows = self._sorted_rows()
+            if self._rows_obj_ref is not self._all_rows:
+                # Keep the previous list reference alive so a fresh list (reload /
+                # test swap) is always detected instead of a recycled ``id()``.
+                self._rows_obj_ref = self._all_rows
+                self._data_epoch += 1
+            self._unknown_rank_keys = {
+                self._row_key(r) for r in self._rows if self._rank_unknown(r)
+            }
+            self._last_unpriced = (self._filter_stats or {}).get("unknown")
+            sig = self._view_signature()
+            page_size = self._page_size()
+            view_changed = sig != self._view_sig or int(self._shown_count) <= 0
+            if view_changed:
+                self._shown_count = min(page_size, len(self._rows))
+                self._view_sig = sig
             else:
-                self._sub_label.setText(
-                    f"{total} {self._plural(total, 'предмет', 'предмета', 'предметов')} · {tab_title}"
+                self._shown_count = min(max(0, int(self._shown_count)), len(self._rows))
+            shown = int(self._shown_count)
+            if self._size == "small":
+                if shown:
+                    self._list_layout.addWidget(self._make_table_head())
+                    host = QWidget()
+                    host.setObjectName("page")
+                    self._rows_vbox = QVBoxLayout(host)
+                    self._rows_vbox.setContentsMargins(0, 0, 0, 0)
+                    self._rows_vbox.setSpacing(0)
+                    self._list_layout.addWidget(host)
+                    self._append_loaded(0, shown)
+            else:
+                grid = QGridLayout()
+                grid.setContentsMargins(0, 0, 0, 0)
+                grid.setHorizontalSpacing(10)
+                grid.setVerticalSpacing(10)
+                cards = [self._make_card(row) for row in self._rows[:shown]]
+                vw = self._viewport_width()
+                # 0.8.0: tiles use a vertical, centred layout with their own minimum width;
+                # the real floor is max(minimumSizeHint, explicit minimumWidth) so the
+                # responsive column count (3 cols at 1130, fewer at ~930) still holds.
+                need = max(
+                    (max(int(c.minimumSizeHint().width()), int(c.minimumWidth())) for c in cards),
+                    default=0,
                 )
-        except Exception:  # noqa: BLE001
-            pass
-        self._last_rebuild_ts = time.monotonic()
-        if self._ratio_filter_active():
-            # hidden rows are waiting for prices too — prefetch the whole tab, not just `shown`
-            self._prefetch_prices(self._all_rows)
-        else:
-            self._prefetch_prices(shown)
-        try:
-            self._list_layout.activate()
-            self._scroll.widget().updateGeometry()
-        except Exception:
-            pass
-        self._update_selection_bar()
+                self._grid_need = need
+                base_cols = int(SIZE_COLUMNS.get(self._size, 1))
+                cols = base_cols
+                if need > 0 and vw > 0 and base_cols > 1:
+                    cols = max(1, min(base_cols, int((vw + 10) // (need + 10))))
+                self._cols = cols
+                for i, card in enumerate(cards):
+                    grid.addWidget(card, i // cols, i % cols)
+                wrapper = QWidget()
+                wrapper.setObjectName("page")
+                wrapper.setLayout(grid)
+                self._list_layout.addWidget(wrapper)
+                self._grid = grid
+            self._build_more_box()
+            self._update_more_ui(shown)
+            if not shown:
+                self._list_layout.addWidget(self._make_empty_state())
+            self._list_layout.addStretch(1)
+            self._render_counter(shown)
+            try:
+                # S5: always explain the green ratio values (except in the «По выгоде» sort,
+                # where the threshold bar right above does it).
+                self._legend_ratio.setText(f"Зелёным — выгода ≥ {self._min_ratio} дук./пл")
+                self._legend_ratio.setVisible(self._tab == "prime" and not self._ratio_sort_active())
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                total = len(self._all_rows)
+                if self._tab in ("arcanes", "mods"):
+                    # 0.8.3: cells, not items — «55 предметов · 63 позиции · Мистификаторы»
+                    items_total = len({str(r.get("id") or "") for r in self._all_rows})
+                    sub = (
+                        f"{items_total} "
+                        f"{self._plural(items_total, 'предмет', 'предмета', 'предметов')}"
+                    )
+                    if total != items_total:
+                        sub += f" · {total} {self._plural(total, 'позиция', 'позиции', 'позиций')}"
+                    self._sub_label.setText(f"{sub} · {tab_title}")
+                else:
+                    self._sub_label.setText(
+                        f"{total} {self._plural(total, 'предмет', 'предмета', 'предметов')} · {tab_title}"
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+            self._last_rebuild_ts = time.monotonic()
+            if self._ratio_filter_active():
+                # hidden rows are waiting for prices too — prefetch the whole tab, not just `shown`
+                self._prefetch_prices(self._all_rows)
+            else:
+                self._prefetch_prices(self._rows[:shown])
+            try:
+                self._list_layout.activate()
+                self._scroll.widget().updateGeometry()
+            except Exception:  # noqa: BLE001
+                pass
+            if view_changed:
+                try:
+                    self._scroll.verticalScrollBar().setValue(0)
+                except Exception:  # noqa: BLE001
+                    pass
+            self._update_selection_bar()
+        finally:
+            self._building = False
 
     def _reset_search(self) -> None:
         try:
@@ -2656,8 +2945,8 @@ class InventoryPage(QWidget):
         h.addSpacing(int(_TILE_ICON_PX.get("small", 30)) + 4 + gap)  # icon slot + gap
         h.addSpacing(count_w + gap)  # count + gap
         h.addWidget(self._head_label("Предмет", right=False), 1)
-        if not arcanes:
-            # arcane cells have no ducats/ratio columns — only «ПРЕДМЕТ» and «ЦЕНА WFM, ПЛ.»
+        if self._show_ducats():
+            # arcane/mod cells have no ducats/ratio columns — only «ПРЕДМЕТ» and «ЦЕНА WFM, ПЛ.»
             h.addWidget(
                 self._head_label(
                     "Дукаты",
@@ -2992,7 +3281,7 @@ class InventoryPage(QWidget):
             lay.addWidget(wfm, 0, Qt.AlignmentFlag.AlignVCenter)
 
         duc = row.get("ducats")
-        if duc:
+        if self._show_ducats() and duc:
             dw = self._make_ducats_widget(int(duc))
             dw.setFixedWidth(54)
             lay.addWidget(dw, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -3087,7 +3376,7 @@ class InventoryPage(QWidget):
         meta.setContentsMargins(0, 0, 0, 0)
         meta.setSpacing(6)
         meta.addStretch(1)
-        if duc:
+        if self._show_ducats() and duc:
             meta.addWidget(
                 self._make_ducats_widget(int(duc), card=True), 0, Qt.AlignmentFlag.AlignVCenter
             )

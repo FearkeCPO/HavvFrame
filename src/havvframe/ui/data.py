@@ -4,7 +4,9 @@ No network here: prices come from ``MarketClient.cached_quote()`` in the pages.
 """
 from __future__ import annotations
 
+import json
 import re
+from collections.abc import Mapping
 from typing import Any, Optional
 
 #: Inventory tab key -> (Russian title, SQL WHERE for the joined ``items`` row).
@@ -26,6 +28,13 @@ ERA_RU = {
     "Vanguard": "Вангард",
 }
 RARITY_RU = {"Rare": "Золото", "Uncommon": "Серебро", "Common": "Бронза"}
+#: Mod rarity tags (WFM item tags), best first — the «По редкости» sort order.
+MOD_RARITY_ORDER: dict[str, int] = {
+    "legendary": 0,
+    "rare": 1,
+    "uncommon": 2,
+    "common": 3,
+}
 
 _PRIME_WHERE = "i.category IN ('prime_blueprint','prime_part')"
 _MODS_WHERE = "i.category IN ('mod','riven')"
@@ -37,7 +46,39 @@ _ITEMS_WHERE = (
 )
 
 
+def item_tags(row: Any) -> list[str]:
+    """Catalog tags of an inventory row: reuse parsed ``tags`` or parse ``tags_json``."""
+    if not isinstance(row, Mapping):
+        return []
+    tags = row.get("tags")
+    if isinstance(tags, (list, tuple, set)):
+        return [str(t) for t in tags]
+    raw = row.get("tags_json")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+        if isinstance(parsed, (list, tuple)):
+            return [str(t) for t in parsed]
+    return []
+
+
+def item_rarity(row: Any) -> str:
+    """Mod rarity from catalog tags: legendary / rare / uncommon / common, else ``""``."""
+    return _rarity_from_tags(item_tags(row))
+
+
+def _rarity_from_tags(tags: list[str]) -> str:
+    for tag in tags:
+        low = str(tag).strip().lower()
+        if low in MOD_RARITY_ORDER:
+            return low
+    return ""
+
+
 def _row(r: dict[str, Any]) -> dict[str, Any]:
+    tags = item_tags(r)
     return {
         "id": r.get("id"),
         "ru_name": r.get("ru_name") or "",
@@ -49,6 +90,8 @@ def _row(r: dict[str, Any]) -> dict[str, Any]:
         "icon": r.get("icon") or "",
         "thumb": r.get("thumb") or "",
         "sub_icon": r.get("sub_icon") or "",
+        "tags": tags,
+        "rarity": _rarity_from_tags(tags),
     }
 
 
@@ -62,6 +105,16 @@ def _table_exists(db: Any, name: str) -> bool:
         )
     except Exception:  # noqa: BLE001 - legacy / test doubles may lack query_one
         return False
+
+
+def _query_with_tags(db: Any, sql: str) -> list[dict[str, Any]]:
+    """Run an inventory query, tolerating old/test DBs whose ``items`` lack ``tags_json``."""
+    try:
+        return db.query(sql)
+    except Exception as exc:  # noqa: BLE001 - sqlite3.OperationalError or a test double
+        if "tags_json" not in str(exc).lower():
+            raise
+        return db.query(sql.replace(" i.tags_json,", "", 1))
 
 
 def inventory_rows(db: Any, tab: str, *, mode: str = "alecaframe") -> list[dict[str, Any]]:
@@ -79,16 +132,18 @@ def inventory_rows(db: Any, tab: str, *, mode: str = "alecaframe") -> list[dict[
     if tab in ("mods", "arcanes"):
         where = _MODS_WHERE if tab == "mods" else _ARCANES_WHERE
         if ledgerx:
-            rows = db.query(
-                "SELECT i.id, i.ru_name, i.slug, i.ducats, i.category, i.game_ref, i.icon, i.thumb, i.sub_icon, "
+            rows = _query_with_tags(
+                db,
+                "SELECT i.id, i.ru_name, i.slug, i.ducats, i.category, i.game_ref, i.icon, i.thumb, i.sub_icon, i.tags_json, "
                 "SUM(u.qty) AS cnt "
                 "FROM ledger_state u JOIN items i ON i.game_ref = u.ref "
                 f"WHERE u.section = 'upgrade' AND {where} "
                 "GROUP BY i.id ORDER BY cnt DESC, i.ru_name"
             )
         else:
-            rows = db.query(
-                "SELECT i.id, i.ru_name, i.slug, i.ducats, i.category, i.game_ref, i.icon, i.thumb, i.sub_icon, "
+            rows = _query_with_tags(
+                db,
+                "SELECT i.id, i.ru_name, i.slug, i.ducats, i.category, i.game_ref, i.icon, i.thumb, i.sub_icon, i.tags_json, "
                 "SUM(u.item_count) AS cnt "
                 "FROM inventory_upgrades u JOIN items i ON i.game_ref = u.game_ref "
                 f"WHERE {where} GROUP BY i.id ORDER BY cnt DESC, i.ru_name"
