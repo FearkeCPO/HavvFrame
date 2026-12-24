@@ -10,7 +10,13 @@ import pytest
 from havvframe.core.db import Database, DatabaseError
 from havvframe.core.models import InventorySnapshot
 from havvframe.inventory.ledger import InventoryLedger
-from havvframe.inventory.ocr_observations import PRESENCE_SOURCE, OcrObservationStore
+from havvframe.inventory.ocr_observations import (
+    ICON_PRESENCE_SOURCE,
+    ICON_SOURCE,
+    LEGACY_SOURCE,
+    PRESENCE_SOURCE,
+    OcrObservationStore,
+)
 
 A = "/Lotus/Types/Items/MiscItems/Kuva"
 B = "/Lotus/Types/Items/MiscItems/Credits"
@@ -1546,3 +1552,455 @@ def test_old_observation_table_is_migrated_with_provisional_default_zero(db):
     assert len(rows) == 1 and rows[0]["provisional"] == 0 and rows[0]["qty"] == 5
     # The migrated row keeps working as ordinary quantity evidence.
     assert store.summary({A: 3})["changed_count"] == 1
+
+
+# --------------------------------------------------------------------------- auto_add_targets
+def test_auto_add_targets_requires_two_clean_fresh_sessions_and_presence_qty_is_one(db):
+    store = _store(db)
+    store.record_observation(
+        "stack", W, 1, ts=100.0, session_id="s1", source=PRESENCE_SOURCE
+    )
+    # One session (even with several frames of it) is never enough.
+    assert store.auto_add_targets({}, session_id="s1", allowed_refs={W}) == {}
+    store.record_observation(
+        "stack", W, 1, ts=110.0, session_id="s1", source=PRESENCE_SOURCE
+    )
+    assert store.auto_add_targets({}, session_id="s1", allowed_refs={W}) == {}
+    # An empty ledger or unrelated owned rows both allow the absent new ref.
+    store.record_observation(
+        "stack", W, 1, ts=200.0, session_id="s2", source=PRESENCE_SOURCE
+    )
+    assert store.auto_add_targets({}, session_id="s2", allowed_refs={W}) == {W: 1}
+    assert store.auto_add_targets({A: 5}, session_id="s2", allowed_refs={W}) == {W: 1}
+    # Only the just-ended session may add: an older s1/s2 close is stale.
+    assert store.auto_add_targets({}, session_id="s3", allowed_refs={W}) == {}
+    assert store.auto_add_targets({}, session_id="s1", allowed_refs={W}) == {}
+    # A ref already owned by the ledger is never an add target.
+    assert store.auto_add_targets({W: 7}, session_id="s2", allowed_refs={W}) == {}
+    before = store.observations()
+    assert store.auto_add_targets({}, session_id="s2", allowed_refs={W}) == {W: 1}
+    assert store.observations() == before  # selection is strictly read-only
+    # Confirming the applied target promotes it: no new-item prompt remains.
+    assert store.confirm_applied({W: 1}) == 1
+    row = store.observations("stack")[0]
+    assert row["provisional"] == 0 and row["qty"] == 1
+    assert row["last_session"] == "" and row["seen_sessions"] == 1
+    assert store.summary({W: 1})["new_count"] == 0
+
+
+def test_auto_add_targets_keeps_measured_qty_and_enforces_allowed_refs(db):
+    store = _store(db)
+    for session_id, ts in (("s1", 100.0), ("s2", 200.0)):
+        store.record_observation(
+            "stack",
+            W,
+            4,
+            ts=ts,
+            session_id=session_id,
+            raw_name="Чертёж: Вирм Прайм",
+            source="ocr",
+            provisional=True,
+        )
+    # Measured provisional evidence keeps its exact quantity, never qty 1.
+    assert store.auto_add_targets({}, session_id="s2", allowed_refs=[W]) == {W: 4}
+    assert store.auto_add_targets({A: 9}, session_id="s2", allowed_refs=[W, A]) == {W: 4}
+    assert store.auto_add_targets({}, session_id="s2", allowed_refs=[W], max_qty=3) == {}
+    assert store.auto_add_targets({}, session_id="s2", allowed_refs=[W], max_qty=4) == {W: 4}
+    # The allowed catalog universe is mandatory: disallowed/missing values fail closed.
+    for allowed in (set(), [A, B], "not-a-set-of-refs", W, None, 5, {W: "ignored"}):
+        assert (
+            store.auto_add_targets({}, session_id="s2", allowed_refs=allowed) == {}
+        ), allowed
+    assert (
+        store.auto_add_targets({}, session_id="s2", allowed_refs=(ref for ref in [W]))
+        == {W: 4}
+    )
+    # Invalid/blank allowed entries are ignored; the valid ref still works.
+    assert (
+        store.auto_add_targets(
+            {}, session_id="s2", allowed_refs=[None, "", "  ", 7, W]
+        )
+        == {W: 4}
+    )
+    # Other sections never contribute add targets.
+    assert (
+        store.auto_add_targets(
+            {}, session_id="s2", allowed_refs={W}, section="equip"
+        )
+        == {}
+    )
+
+
+def test_auto_add_targets_rejects_conflicts_icon_only_and_non_provisional(db):
+    store = _store(db)
+    # Two clean sessions would qualify; a third-session different qty makes it a conflict.
+    store.record_observation("stack", W, 2, ts=1.0, session_id="s1", provisional=True)
+    store.record_observation("stack", W, 2, ts=2.0, session_id="s2", provisional=True)
+    assert store.auto_add_targets({}, session_id="s2", allowed_refs={W}) == {W: 2}
+    store.record_observation("stack", W, 3, ts=3.0, session_id="s3", provisional=True)
+    row = store.observations("stack")[0]
+    assert row["provisional"] == 1 and row["conflict"] == 1
+    assert store.auto_add_targets({}, session_id="s3", allowed_refs={W}) == {}
+    assert [r["ref"] for r in store.summary({})["new_items"]] == [W]
+
+    # Icon-only evidence: two clean sessions, yet never an automatic addition.
+    for session_id in ("i1", "i2"):
+        store.record_observation(
+            "stack", B, 2, session_id=session_id, provisional=True, source=ICON_SOURCE
+        )
+    row = next(r for r in store.observations("stack") if r["ref"] == B)
+    assert row["seen_sessions"] == 2 and row["conflict"] == 0
+    assert row["source"] == ICON_SOURCE
+    assert store.auto_add_targets({}, session_id="i2", allowed_refs={B}) == {}
+
+    # An unrecognized/custom source is not OCR evidence either.
+    for session_id in ("u1", "u2"):
+        store.record_observation(
+            "stack", C, 6, session_id=session_id, provisional=True, source="unknown"
+        )
+    assert store.auto_add_targets({}, session_id="u2", allowed_refs={C}) == {}
+
+    # Ordinary (non-provisional) absent observations are never auto-added.
+    store.record_observation("stack", D, 5, session_id="o1")
+    store.record_observation("stack", D, 5, session_id="o2")
+    assert store.auto_add_targets({}, session_id="o2", allowed_refs={D}) == {}
+    summary = store.summary({})
+    assert {r["ref"] for r in summary["new_items"]} == {W, B, C}
+
+
+def test_auto_add_targets_ranks_must_agree_and_arguments_are_validated(db):
+    store = _store(db)
+    for session_id, ts in (("s1", 1.0), ("s2", 2.0)):
+        store.record_observation(
+            "stack", W, 2, rank=0, ts=ts, session_id=session_id, provisional=True
+        )
+        store.record_observation(
+            "stack", W, 3, rank=1, ts=ts, session_id=session_id, provisional=True
+        )
+    assert store.auto_add_targets({}, session_id="s2", allowed_refs={W}) == {}
+    for session_id, ts in (("s1", 1.0), ("s2", 2.0)):
+        store.record_observation(
+            "stack", B, 4, rank=0, ts=ts, session_id=session_id, provisional=True
+        )
+        store.record_observation(
+            "stack", B, 4, rank=None, ts=ts, session_id=session_id, provisional=True
+        )
+    assert store.auto_add_targets({}, session_id="s2", allowed_refs={B}) == {B: 4}
+
+    with pytest.raises(TypeError):
+        store.auto_add_targets({}, session_id="s2")  # allowed_refs is required
+    for bad_session in ("", "   ", None, 1, True):
+        with pytest.raises(ValueError):
+            store.auto_add_targets({}, session_id=bad_session, allowed_refs={W})
+    for kwargs in (
+        {"section": ""},
+        {"section": None},
+        {"min_sessions": 0},
+        {"min_sessions": True},
+        {"max_qty": 0},
+        {"max_qty": True},
+    ):
+        with pytest.raises(ValueError):
+            store.auto_add_targets({}, session_id="s2", allowed_refs={W}, **kwargs)
+    for bad_current in (None, [], "not a mapping", 42, object()):
+        assert (
+            store.auto_add_targets(bad_current, session_id="s2", allowed_refs={W}) == {}
+        )
+    before = store.observations()
+    assert store.auto_add_targets({}, session_id="s2", allowed_refs={B}, min_sessions=3) == {}
+    assert store.observations() == before
+
+
+def test_auto_add_counts_only_ocr_sessions_after_icon_evidence_in_both_orders(db):
+    store = _store(db)
+    # Icon evidence first, then one OCR session: still only one OCR session.
+    store.record_observation(
+        "stack", W, 4, ts=1.0, session_id="i1", provisional=True, source=ICON_SOURCE
+    )
+    store.record_observation(
+        "stack", W, 4, ts=2.0, session_id="o1", provisional=True, source="ocr"
+    )
+    row = store.observations("stack")[0]
+    assert row["source"] == "ocr" and row["qty"] == 4
+    assert row["seen_sessions"] == 1 and row["last_session"] == "o1"
+    assert row["seen_count"] == 1 and row["conflict"] == 0 and row["alt_qty"] is None
+    assert store.auto_add_targets({}, session_id="o1", allowed_refs={W}) == {}
+    # A later icon session is ignored: no second session and no false conflict.
+    store.record_observation(
+        "stack", W, 5, ts=3.0, session_id="i2", provisional=True, source=ICON_SOURCE
+    )
+    row = store.observations("stack")[0]
+    assert row["qty"] == 4 and row["source"] == "ocr"
+    assert row["seen_sessions"] == 1 and row["last_session"] == "o1"
+    assert row["conflict"] == 0 and row["alt_qty"] is None
+    assert store.auto_add_targets({}, session_id="i2", allowed_refs={W}) == {}
+    # A second OCR session is what unlocks the automatic addition.
+    store.record_observation(
+        "stack", W, 4, ts=4.0, session_id="o2", provisional=True, source="ocr"
+    )
+    assert store.auto_add_targets({}, session_id="o2", allowed_refs={W}) == {W: 4}
+
+    # OCR evidence first, then icon evidence: the icon session never counts.
+    store.record_observation(
+        "stack", B, 3, ts=1.0, session_id="o1", provisional=True, source="ocr"
+    )
+    store.record_observation(
+        "stack", B, 2, ts=2.0, session_id="i1", provisional=True, source=ICON_SOURCE
+    )
+    row = next(r for r in store.observations("stack") if r["ref"] == B)
+    assert row["qty"] == 3 and row["source"] == "ocr"
+    assert row["seen_sessions"] == 1 and row["last_session"] == "o1"
+    assert row["conflict"] == 0 and row["alt_qty"] is None
+    assert store.auto_add_targets({}, session_id="i1", allowed_refs={B}) == {}
+    store.record_observation(
+        "stack", B, 3, ts=3.0, session_id="o2", provisional=True, source="ocr"
+    )
+    assert store.auto_add_targets({}, session_id="o2", allowed_refs={B}) == {B: 3}
+
+    # Any other non-OCR source follows the same single-channel rule.
+    for session_id, ts in (("x1", 1.0), ("x2", 2.0)):
+        store.record_observation(
+            "stack", C, 5, ts=ts, session_id=session_id, provisional=True, source="unknown"
+        )
+    assert store.auto_add_targets({}, session_id="x2", allowed_refs={C}) == {}
+    store.record_observation(
+        "stack", C, 5, ts=3.0, session_id="o1", provisional=True, source="ocr"
+    )
+    row = next(r for r in store.observations("stack") if r["ref"] == C)
+    assert row["source"] == "ocr" and row["seen_sessions"] == 1
+    assert row["last_session"] == "o1" and row["conflict"] == 0
+    assert store.auto_add_targets({}, session_id="o1", allowed_refs={C}) == {}
+    store.record_observation(
+        "stack", C, 5, ts=4.0, session_id="o2", provisional=True, source="ocr"
+    )
+    assert store.auto_add_targets({}, session_id="o2", allowed_refs={C}) == {C: 5}
+
+
+def test_icon_placeholder_never_blocks_or_conflicts_with_ocr_evidence(db):
+    store = _store(db)
+    # Icon presence placeholder, then a measured OCR qty > 1.
+    store.record_observation(
+        "stack", W, 1, ts=1.0, session_id="i1", source=ICON_PRESENCE_SOURCE
+    )
+    row = store.observations("stack")[0]
+    assert row["provisional"] == 1 and row["source"] == ICON_PRESENCE_SOURCE
+    assert row["qty"] == 1 and row["seen_sessions"] == 1
+    assert store.auto_add_targets({}, session_id="i1", allowed_refs={W}) == {}
+    # Two icon-only placeholder sessions still never count as OCR sessions.
+    store.record_observation(
+        "stack", W, 1, ts=2.0, session_id="i2", source=ICON_PRESENCE_SOURCE
+    )
+    assert store.auto_add_targets({}, session_id="i2", allowed_refs={W}) == {}
+    # First OCR measured sighting replaces the placeholder cleanly (no conflict).
+    store.record_observation(
+        "stack", W, 4, ts=3.0, session_id="o1", provisional=True, source="ocr"
+    )
+    row = store.observations("stack")[0]
+    assert row["source"] == "ocr" and row["qty"] == 4 and row["provisional"] == 1
+    assert row["seen_count"] == 1 and row["seen_sessions"] == 1
+    assert row["conflict"] == 0 and row["alt_qty"] is None
+    assert row["last_session"] == "o1"
+    assert store.auto_add_targets({}, session_id="o1", allowed_refs={W}) == {}
+    # A later icon placeholder never downgrades the OCR measured qty.
+    before = row
+    assert (
+        store.record_observation(
+            "stack", W, 1, ts=4.0, session_id="i3", source=ICON_PRESENCE_SOURCE
+        )
+        == before
+    )
+    store.record_observation(
+        "stack", W, 4, ts=5.0, session_id="o2", provisional=True, source="ocr"
+    )
+    assert store.auto_add_targets({}, session_id="o2", allowed_refs={W}) == {W: 4}
+
+    # Icon placeholder then OCR presence must not be dropped: it starts the OCR
+    # session count at one, and a second OCR presence completes two sessions.
+    store.record_observation(
+        "stack", B, 1, ts=1.0, session_id="i1", source=ICON_PRESENCE_SOURCE
+    )
+    store.record_observation(
+        "stack", B, 1, ts=2.0, session_id="o1", source=PRESENCE_SOURCE
+    )
+    row = next(r for r in store.observations("stack") if r["ref"] == B)
+    assert row["source"] == PRESENCE_SOURCE and row["qty"] == 1
+    assert row["provisional"] == 1 and row["conflict"] == 0
+    assert row["seen_sessions"] == 1 and row["last_session"] == "o1"
+    assert store.auto_add_targets({}, session_id="o1", allowed_refs={B}) == {}
+    store.record_observation(
+        "stack", B, 1, ts=3.0, session_id="o2", source=PRESENCE_SOURCE
+    )
+    assert store.auto_add_targets({}, session_id="o2", allowed_refs={B}) == {B: 1}
+
+    # OCR presence first, then an icon measured qty > 1: the icon is ignored and
+    # the OCR placeholder still reaches the two-session threshold.
+    store.record_observation(
+        "stack", C, 1, ts=1.0, session_id="o1", source=PRESENCE_SOURCE
+    )
+    store.record_observation(
+        "stack", C, 5, ts=2.0, session_id="i1", provisional=True, source=ICON_SOURCE
+    )
+    row = next(r for r in store.observations("stack") if r["ref"] == C)
+    assert row["qty"] == 1 and row["source"] == PRESENCE_SOURCE
+    assert row["seen_sessions"] == 1 and row["conflict"] == 0
+    store.record_observation(
+        "stack", C, 1, ts=3.0, session_id="o2", source=PRESENCE_SOURCE
+    )
+    assert store.auto_add_targets({}, session_id="o2", allowed_refs={C}) == {C: 1}
+
+
+def test_icon_only_manual_list_keeps_placeholder_and_conflict_semantics(db):
+    store = _store(db)
+    store.record_observation(
+        "stack", W, 1, ts=1.0, session_id="i1", source=ICON_PRESENCE_SOURCE
+    )
+    row = store.observations("stack")[0]
+    assert row["provisional"] == 1 and row["source"] == ICON_PRESENCE_SOURCE
+    assert row["qty"] == 1 and row["conflict"] == 0
+    # An icon measured sighting replaces the icon placeholder and resets counters.
+    store.record_observation(
+        "stack", W, 3, ts=2.0, session_id="i2", provisional=True, source=ICON_SOURCE
+    )
+    measured = store.observations("stack")[0]
+    assert measured["provisional"] == 1 and measured["source"] == ICON_SOURCE
+    assert measured["qty"] == 3 and measured["seen_count"] == 1
+    assert measured["seen_sessions"] == 1 and measured["conflict"] == 0
+    # A later icon placeholder never downgrades the icon measured qty.
+    assert (
+        store.record_observation(
+            "stack", W, 1, ts=3.0, session_id="i3", source=ICON_PRESENCE_SOURCE
+        )
+        == measured
+    )
+    # Diverging icon quantities keep the manual conflict flag, never OCR evidence.
+    store.record_observation(
+        "stack", W, 4, ts=4.0, session_id="i4", provisional=True, source=ICON_SOURCE
+    )
+    row = store.observations("stack")[0]
+    assert row["provisional"] == 1 and row["source"] == ICON_SOURCE
+    assert row["qty"] == 3 and row["alt_qty"] == 4 and row["conflict"] == 1
+    summary = store.summary({})
+    assert [r["ref"] for r in summary["new_items"]] == [W]
+    assert summary["new_items"][0]["qty"] == 3
+    assert summary["new_items"][0]["conflict"] == 1
+    assert store.auto_add_targets({}, session_id="i4", allowed_refs={W}) == {}
+    # The icon presence source is presence-only: qty must be the placeholder 1.
+    with pytest.raises(ValueError):
+        store.record_observation("stack", B, 2, source=ICON_PRESENCE_SOURCE)
+
+
+def test_legacy_provisional_evidence_is_invalidated_once_and_ocr_counts_restart(
+    db, catalog_path
+):
+    # Prior-version table (provisional column already present, no meta marker).
+    db.execute(
+        "CREATE TABLE ocr_observations ("
+        "section TEXT NOT NULL, ref TEXT NOT NULL, rank INTEGER NOT NULL DEFAULT -1, "
+        "qty INTEGER NOT NULL, seen_count INTEGER NOT NULL DEFAULT 1, "
+        "seen_sessions INTEGER NOT NULL DEFAULT 1, alt_qty INTEGER, "
+        "alt_count INTEGER NOT NULL DEFAULT 0, alt_sessions INTEGER NOT NULL DEFAULT 0, "
+        "conflict INTEGER NOT NULL DEFAULT 0, first_seen REAL NOT NULL, "
+        "last_seen REAL NOT NULL, last_session TEXT NOT NULL DEFAULT '', "
+        "raw_name TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'ocr', "
+        "provisional INTEGER NOT NULL DEFAULT 0, "
+        "PRIMARY KEY (section, ref, rank))"
+    )
+    insert = (
+        "INSERT INTO ocr_observations (section, ref, qty, seen_count, seen_sessions, "
+        "alt_qty, alt_count, alt_sessions, conflict, first_seen, last_seen, "
+        "last_session, raw_name, source, provisional) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+    # Legacy icon/OCR provisional row stored under an OCR source with old counts.
+    db.execute(
+        insert,
+        ("stack", W, 3, 4, 3, 4, 1, 1, 1, 10.0, 40.0, "old-s3",
+         "icon/ocr legacy", "ocr", 1),
+    )
+    # Legacy presence placeholder also stored under an OCR source.
+    db.execute(
+        insert,
+        ("stack", B, 1, 2, 2, None, 0, 0, 0, 20.0, 50.0, "old-b2",
+         "legacy presence", "ocr_presence", 1),
+    )
+    # Owned non-provisional observation must survive the migration untouched.
+    db.execute(
+        insert,
+        ("stack", C, 7, 5, 4, 9, 2, 2, 1, 5.0, 60.0, "owned-s4",
+         "owned", "ocr", 0),
+    )
+
+    # Reopen the database file: the first store open triggers the one-time
+    # invalidation of pre-upgrade provisional evidence.
+    db.close()
+    reopened_db = Database(db.path, catalog_path=catalog_path)
+    store = _store(reopened_db)
+    rows = {r["ref"]: r for r in store.observations("stack")}
+    for ref, qty in ((W, 3), (B, 1)):
+        row = rows[ref]
+        assert row["provisional"] == 1 and row["qty"] == qty
+        assert row["source"] == LEGACY_SOURCE
+        assert row["seen_count"] == 1 and row["seen_sessions"] == 1
+        assert row["alt_qty"] is None and row["alt_count"] == 0
+        assert row["alt_sessions"] == 0 and row["conflict"] == 0
+        assert row["last_session"] == ""
+    assert rows[W]["first_seen"] == 10.0 and rows[W]["last_seen"] == 40.0
+    assert rows[W]["raw_name"] == "icon/ocr legacy"
+    owned = rows[C]
+    assert owned["provisional"] == 0 and owned["source"] == "ocr"
+    assert owned["qty"] == 7 and owned["seen_count"] == 5
+    assert owned["seen_sessions"] == 4 and owned["last_session"] == "owned-s4"
+    assert owned["alt_qty"] == 9 and owned["alt_count"] == 2
+    assert owned["alt_sessions"] == 2 and owned["conflict"] == 1
+    assert owned["raw_name"] == "owned"
+    # The invalidated rows remain visible only as manual new-item candidates.
+    assert [r["ref"] for r in store.summary({})["new_items"]] == [B, W]
+    assert store.auto_add_targets(
+        {}, session_id="old-s3", allowed_refs={W, B}
+    ) == {}
+    assert store.auto_add_targets(
+        {}, session_id="old-b2", allowed_refs={W, B}
+    ) == {}
+
+    # One new OCR session starts counting from one: old sessions never count.
+    store.record_observation(
+        "stack", W, 3, ts=100.0, session_id="new-s1", provisional=True, source="ocr"
+    )
+    store.record_observation(
+        "stack", B, 1, ts=100.0, session_id="new-s1", source=PRESENCE_SOURCE
+    )
+    rows = {r["ref"]: r for r in store.observations("stack")}
+    assert rows[W]["source"] == "ocr" and rows[W]["seen_sessions"] == 1
+    assert rows[B]["source"] == PRESENCE_SOURCE and rows[B]["seen_sessions"] == 1
+    for ref in (W, B):
+        assert rows[ref]["provisional"] == 1 and rows[ref]["seen_count"] == 1
+        assert rows[ref]["last_session"] == "new-s1" and rows[ref]["conflict"] == 0
+    assert store.auto_add_targets(
+        {}, session_id="new-s1", allowed_refs={W, B}
+    ) == {}
+
+    # The second new OCR session completes the two-session proof.
+    store.record_observation(
+        "stack", W, 3, ts=200.0, session_id="new-s2", provisional=True, source="ocr"
+    )
+    store.record_observation(
+        "stack", B, 1, ts=200.0, session_id="new-s2", source=PRESENCE_SOURCE
+    )
+    assert store.auto_add_targets(
+        {}, session_id="new-s2", allowed_refs={W, B}
+    ) == {W: 3, B: 1}
+
+    # Reopening must not invalidate post-migration evidence again.
+    reopened = _store(reopened_db)
+    rows = {r["ref"]: r for r in reopened.observations("stack")}
+    assert rows[W]["source"] == "ocr" and rows[W]["seen_sessions"] == 2
+    assert rows[B]["source"] == PRESENCE_SOURCE and rows[B]["seen_sessions"] == 2
+    assert reopened.auto_add_targets(
+        {}, session_id="new-s2", allowed_refs={W, B}
+    ) == {W: 3, B: 1}
+    assert rows[C] == owned
+    assert (
+        reopened_db.query_one("SELECT COUNT(*) AS n FROM ocr_observation_meta")["n"]
+        == 1
+    )
+    reopened_db.close()

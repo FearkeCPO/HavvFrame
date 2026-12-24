@@ -46,22 +46,41 @@ quantity.  Conflict rows are never auto-applied: row-level ``last_session``
 cannot prove which of their values was observed in the ending session.  The
 method is read-only and never changes the summary/prefill/confirm semantics.
 
+``auto_add_targets`` is the complementary read-only selection for reliable new
+catalog items: a clean provisional OCR observation (never icon-only) that is
+absent from the ledger, fresh for the ending session, seen in at least
+``min_sessions`` distinct sessions and whose ref is in the catalog-backed
+``allowed_refs`` becomes a ``ref -> qty`` add target.  Presence placeholders
+only ever target qty 1; measured provisional readings keep their measured qty.
+Unknown refs, single-session sightings, conflicts and icon-only evidence stay
+manual (listed in ``summary()["new_items"]``).
+
+Provisional sightings are single-channel.  OCR sources (``"ocr"`` and
+``PRESENCE_SOURCE``) own the accumulator; provisional icon sightings
+(``ICON_SOURCE`` / ``ICON_PRESENCE_SOURCE``) and any other non-OCR source may
+populate a provisional row only while it has no OCR evidence.  They never add
+sessions or conflicts to OCR evidence and are ignored once OCR evidence
+exists.  The first OCR sighting replaces icon-only/other evidence and resets
+its counters, so ``seen_sessions``, ``last_session`` and ``conflict`` of a
+provisional OCR row describe OCR sessions only, regardless of arrival order.
+
 Provisional new-item observations
 ---------------------------------
 An observation may be flagged ``provisional=True``.  This is not a measured
 quantity: it marks a sighting of a ref that was *not* in the LedgerX stack
 rows (the monitor only emits it for catalog-backed ``prime_blueprint`` /
 ``prime_part`` candidates).  When no quantity/badge was readable the row is
-recorded with ``qty=1`` and ``source=PRESENCE_SOURCE`` (a placeholder, never a
-claim that the stack is one).  ``summary()["new_items"]`` lists such provisional
+recorded with ``qty=1`` and a presence source (``PRESENCE_SOURCE`` for OCR,
+``ICON_PRESENCE_SOURCE`` for an icon-only sighting), a placeholder and never a
+claim that the stack is one.  ``summary()["new_items"]`` lists such provisional
 rows whose ref is absent from ``current_rows`` (and ``new_count`` is its
 length); ``prefill_targets`` / ``auto_apply_targets`` never include them and
 ``changed`` / ``conflicts`` / ``unchanged_count`` stay quantity-only.  A
 provisional row is quantity-neutral while flagged: a real quantity observation
-(non-provisional) replaces it, and :meth:`confirm_applied` (the user manually
-added the ref via the stack reconcile) sets the applied qty, resets the
-counters and clears the flag.  That makes a confirmed new ref an ordinary
-observation and prevents re-prompt loops.
+(non-provisional) replaces it, and :meth:`confirm_applied` (after a manual
+reconcile or a reliable automatic add, selected by :meth:`auto_add_targets`)
+sets the applied qty, resets the counters and clears the flag.  That makes a
+confirmed new ref an ordinary observation and prevents re-prompt loops.
 """
 from __future__ import annotations
 
@@ -72,8 +91,21 @@ from typing import Any, Callable, NamedTuple, Optional
 
 _TABLE = "ocr_observations"
 _INDEX = "ocr_observations_section_last_seen"
+_META_TABLE = "ocr_observation_meta"
+_EVIDENCE_MIGRATION_KEY = "provisional_evidence"
+_EVIDENCE_MIGRATION_VERSION = "2"
 #: ``source`` marker of a presence-only observation (qty=1 is a placeholder).
 PRESENCE_SOURCE = "ocr_presence"
+#: ``source`` marker of a sighting identified only by its icon (never auto-added).
+ICON_SOURCE = "icon"
+#: ``source`` marker of an icon-only sighting without a readable quantity.
+ICON_PRESENCE_SOURCE = "icon_presence"
+#: ``source`` of provisional evidence recorded before source tagging (untrusted).
+LEGACY_SOURCE = "legacy_untrusted"
+#: Sources that count as OCR evidence for provisional new items.
+_OCR_SOURCES = frozenset({"ocr", PRESENCE_SOURCE})
+#: Presence-only sources: qty=1 is a placeholder and the row is provisional.
+_PRESENCE_SOURCES = frozenset({PRESENCE_SOURCE, ICON_PRESENCE_SOURCE})
 _MAX_QTY = 2_147_483_647
 _MAX_RANK = 2**63 - 1
 _NO_RANK = -1
@@ -121,6 +153,23 @@ _CREATE_INDEX = (
     "CREATE INDEX IF NOT EXISTS {index} "
     "ON ocr_observations(section, last_seen)"
 ).format(index=_INDEX)
+_CREATE_META_TABLE = (
+    "CREATE TABLE IF NOT EXISTS {table} ("
+    "key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+).format(table=_META_TABLE)
+_SELECT_MIGRATION = "SELECT value FROM {table} WHERE key=?".format(
+    table=_META_TABLE
+)
+_SAVE_MIGRATION = (
+    "INSERT OR REPLACE INTO {table} (key, value) VALUES (?, ?)"
+).format(table=_META_TABLE)
+# Pre-tagging icon sightings were stored under OCR sources, so their session
+# counters cannot prove OCR evidence: requalify them as untrusted non-OCR.
+_INVALIDATE_LEGACY_PROVISIONAL = (
+    "UPDATE ocr_observations SET source=?, seen_count=1, seen_sessions=1, "
+    "alt_qty=NULL, alt_count=0, alt_sessions=0, conflict=0, last_session='' "
+    "WHERE provisional=1"
+)
 _INSERT = (
     "INSERT INTO ocr_observations ({columns}) VALUES ({marks})".format(
         columns=_SELECT, marks=", ".join("?" for _ in _COLUMNS)
@@ -194,13 +243,13 @@ def _require_qty(value: Any, name: str = "qty") -> int:
 def _resolve_provisional(
     qty: int, source: str, value: Any, name: str = "provisional"
 ) -> bool:
-    """Validate the provisional flag; PRESENCE_SOURCE implies it (qty=1 only)."""
+    """Validate the flag; a presence-only source implies it (qty=1 only)."""
     if not isinstance(value, bool):
         raise ValueError("%s: expected a bool" % name)
-    if source == PRESENCE_SOURCE:
+    if source in _PRESENCE_SOURCES:
         if qty != 1:
             raise ValueError(
-                "%s: source %r is presence-only and requires qty=1" % (name, PRESENCE_SOURCE)
+                "%s: source %r is presence-only and requires qty=1" % (name, source)
             )
         return True
     return value
@@ -275,6 +324,32 @@ class OcrObservationStore:
                     "ALTER TABLE ocr_observations ADD COLUMN "
                     "provisional INTEGER NOT NULL DEFAULT 0"
                 )
+            self._migrate_legacy_provisional_evidence()
+
+    def _migrate_legacy_provisional_evidence(self) -> None:
+        """One-time invalidation of provisional rows written before source tagging.
+
+        Older versions stored icon-only sightings under the OCR sources, so
+        their ``seen_sessions`` / ``conflict`` cannot prove OCR evidence.
+        Every provisional row present on the first open after this migration
+        is requalified as untrusted non-OCR evidence with reset counters; the
+        meta marker makes the update run once per database.  Non-provisional
+        (owned) observations are never touched.
+        """
+        self.db.execute(_CREATE_META_TABLE)
+        marker = self.db.query_one(
+            _SELECT_MIGRATION, (_EVIDENCE_MIGRATION_KEY,)
+        )
+        if (
+            marker is not None
+            and str(marker.get("value") or "") == _EVIDENCE_MIGRATION_VERSION
+        ):
+            return
+        self.db.execute(_INVALIDATE_LEGACY_PROVISIONAL, (LEGACY_SOURCE,))
+        self.db.execute(
+            _SAVE_MIGRATION,
+            (_EVIDENCE_MIGRATION_KEY, _EVIDENCE_MIGRATION_VERSION),
+        )
 
     # ------------------------------------------------------------------ helpers
     def _resolve_ts(self, ts: Any) -> float:
@@ -312,6 +387,30 @@ class OcrObservationStore:
             ),
             source=source,
             provisional=provisional,
+        )
+
+    def _replace_provisional(
+        self,
+        record: _Record,
+        *,
+        ts: float,
+        session_id: str,
+        provisional: bool,
+    ) -> None:
+        """Replace a provisional row's evidence, resetting its counters."""
+        self.db.execute(
+            _REPLACE_PROVISIONAL,
+            (
+                record.qty,
+                1 if provisional else 0,
+                ts,
+                session_id,
+                record.raw_name,
+                record.source,
+                record.section,
+                record.ref,
+                record.rank,
+            ),
         )
 
     def _apply_observation(
@@ -354,9 +453,12 @@ class OcrObservationStore:
         alt_sessions = int(row["alt_sessions"])
         conflict = int(row["conflict"])
         provisional = int(row["provisional"] or 0)
+        existing_source = str(row["source"] or "")
+        existing_ocr = existing_source in _OCR_SOURCES
+        record_ocr = record.source in _OCR_SOURCES
         # A presence-only row carries a qty placeholder, not a measurement.
-        existing_placeholder = provisional == 1 and row["source"] == PRESENCE_SOURCE
-        record_placeholder = record.source == PRESENCE_SOURCE
+        existing_placeholder = provisional == 1 and existing_source in _PRESENCE_SOURCES
+        record_placeholder = record.source in _PRESENCE_SOURCES
         if record.provisional:
             if provisional == 0:
                 if record_placeholder:
@@ -365,22 +467,22 @@ class OcrObservationStore:
                     return
                 # A measured new-item observation on a normal row follows the
                 # ordinary accumulation rules (it does not become provisional).
+            elif record_ocr != existing_ocr:
+                if record_ocr:
+                    # First OCR sighting of an icon/other-only row: OCR becomes
+                    # the authoritative evidence and its counters start at one.
+                    self._replace_provisional(
+                        record, ts=ts, session_id=session_id, provisional=True
+                    )
+                    return
+                # Icon/other evidence never pollutes OCR evidence: no sessions,
+                # no conflict and no display overwrite once OCR was seen.
+                return
             elif existing_placeholder and record_placeholder:
                 pass  # placeholder seen again: only count frames/sessions
             elif existing_placeholder and not record_placeholder:
-                self.db.execute(
-                    _REPLACE_PROVISIONAL,
-                    (
-                        record.qty,
-                        1,
-                        ts,
-                        session_id,
-                        record.raw_name,
-                        record.source,
-                        record.section,
-                        record.ref,
-                        record.rank,
-                    ),
+                self._replace_provisional(
+                    record, ts=ts, session_id=session_id, provisional=True
                 )
                 return
             elif record_placeholder and not existing_placeholder:
@@ -390,19 +492,8 @@ class OcrObservationStore:
         elif provisional == 1:
             # The ref is observed as an owned row now: this real quantity
             # observation replaces the provisional new-item evidence.
-            self.db.execute(
-                _REPLACE_PROVISIONAL,
-                (
-                    record.qty,
-                    0,
-                    ts,
-                    session_id,
-                    record.raw_name,
-                    record.source,
-                    record.section,
-                    record.ref,
-                    record.rank,
-                ),
+            self._replace_provisional(
+                record, ts=ts, session_id=session_id, provisional=False
             )
             return
 
@@ -470,9 +561,9 @@ class OcrObservationStore:
         finite positive numbers.  Validation happens before the write; all
         other arguments follow the accumulation rules in the module docstring.
         ``provisional=True`` flags a new-item sighting (not a measured qty);
-        ``source=PRESENCE_SOURCE`` is presence-only and implies
-        ``provisional=True`` with the placeholder ``qty=1`` (other qty values
-        are rejected).
+        a presence-only source (``PRESENCE_SOURCE`` / ``ICON_PRESENCE_SOURCE``)
+        implies ``provisional=True`` with the placeholder ``qty=1`` (other qty
+        values are rejected).
         """
         qty_value = _require_qty(qty, "qty")
         source_value = _require_str(source, "source")
@@ -513,8 +604,9 @@ class OcrObservationStore:
         Every item is validated before the transaction starts; later items with
         the same key accumulate on top of earlier ones in the same batch.
         ``provisional`` (default: this call's argument) flags a provisional
-        new-item sighting; a ``PRESENCE_SOURCE`` item is always provisional and
-        must carry the placeholder ``qty=1``.
+        new-item sighting; a presence-only source (``PRESENCE_SOURCE`` /
+        ``ICON_PRESENCE_SOURCE``) is always provisional and must carry the
+        placeholder ``qty=1``.
         """
         _require_str(session_id, "session_id")
         _require_str(source, "source")
@@ -543,7 +635,7 @@ class OcrObservationStore:
         section: str = "stack",
         ts: Any = None,
     ) -> int:
-        """Apply a user-confirmed reconcile result to existing observations.
+        """Apply a successfully reconciled result to existing observations.
 
         ``targets`` is a mapping ``ref -> positive non-bool int`` (bounded like
         qty).  All input is validated first; unknown refs are ignored.  In one
@@ -552,10 +644,10 @@ class OcrObservationStore:
         counters reset (seen=1/1, alt=None/0/0), conflict=0, ``provisional=0``,
         last_session="", and last_seen=ts only when ``ts`` is provided.
         first_seen, raw_name and source are kept as observation history.  For a
-        new ref this is the manual confirmation step: a provisional qty=1
-        placeholder (or any provisional new-item row) becomes an ordinary
-        observation with the qty the user actually applied.  Returns the
-        updated row count.
+        new ref this is the confirmation step (manual reconcile or reliable
+        automatic add): a provisional qty=1 placeholder (or any provisional
+        new-item row) becomes an ordinary observation with the qty that was
+        actually applied.  Returns the updated row count.
         """
         section = _require_nonempty_str(section, "section")
         if not isinstance(targets, Mapping):
@@ -828,8 +920,9 @@ class OcrObservationStore:
         ref is returned in deterministic ref order; several ranks of the same
         ref are merged and skipped if they disagree on the candidate value.
         Provisional new-item rows (``provisional == 1``) are never consulted:
-        a qty=1 presence placeholder must never lower or add a stack row
-        without the user's manual confirmation.
+        a qty=1 presence placeholder must never lower an existing stack row.
+        Reliable additions of absent catalog refs are selected separately by
+        :meth:`auto_add_targets`.
         """
         section = _require_nonempty_str(section, "section")
         session_id = _require_nonempty_str(session_id, "session_id")
@@ -898,6 +991,111 @@ class OcrObservationStore:
                 and plausible(primary, existing)
             ):
                 candidates_by_ref.setdefault(ref, set()).add(primary)
+
+        out: dict[str, int] = {}
+        for ref in sorted(candidates_by_ref):
+            candidates = candidates_by_ref[ref]
+            if len(candidates) == 1:
+                out[ref] = next(iter(candidates))
+        return out
+
+    def auto_add_targets(
+        self,
+        current_rows: Mapping[str, Any],
+        *,
+        session_id: str,
+        allowed_refs: Iterable[str],
+        section: str = "stack",
+        min_sessions: int = 2,
+        max_qty: int = 1_000_000,
+    ) -> dict[str, int]:
+        """Return ``ref -> qty`` add targets for reliable new catalog items.
+
+        Read-only counterpart of :meth:`auto_apply_targets` for refs that are
+        *absent* from ``current_rows``.  Only provisional new-item rows with a
+        clean history (``conflict == 0``), the ending ``session_id`` as
+        ``last_session``, at least ``min_sessions`` distinct sessions and a ref
+        present in ``allowed_refs`` are eligible.  The catalog universe comes
+        from the caller: unknown/unmatched, ambiguous and non-catalog refs are
+        refused.
+
+        Only OCR evidence is considered: ``source == "ocr"`` (a measured
+        provisional reading) or ``source == PRESENCE_SOURCE`` (the qty=1
+        placeholder).  Icon-only sightings (``ICON_SOURCE`` /
+        ``ICON_PRESENCE_SOURCE``) and other non-OCR sources never increment
+        the OCR ``seen_sessions`` counter, never set its ``conflict`` and are
+        never auto-added; the first OCR sighting replaces non-OCR evidence and
+        resets the counters, while later non-OCR sightings are ignored.  They
+        stay available to the manual reconcile flow.  A presence placeholder
+        always targets qty 1; a measured reading keeps its exact positive
+        primary qty (never downgraded to 1) and is skipped above ``max_qty``.
+        Refs already in ``current_rows`` and non-provisional observations
+        (however clean) are never returned.  Invalid
+        ``current_rows`` entries and non-mapping arguments are treated as an
+        empty ledger; invalid/blank entries of ``allowed_refs`` are ignored and
+        a non-iterable value permits nothing.  Several ranks of one ref must
+        agree on the qty, otherwise the ref is skipped.  One target per ref is
+        returned in deterministic ref order.
+        """
+        section = _require_nonempty_str(section, "section")
+        session_id = _require_nonempty_str(session_id, "session_id")
+        if (
+            isinstance(min_sessions, bool)
+            or not isinstance(min_sessions, int)
+            or min_sessions < 1
+        ):
+            raise ValueError("min_sessions: expected a positive integer")
+        if isinstance(max_qty, bool) or not isinstance(max_qty, int) or max_qty < 1:
+            raise ValueError("max_qty: expected a positive integer")
+
+        allowed: set[str] = set()
+        if not isinstance(allowed_refs, (str, bytes, Mapping)):
+            try:
+                raw_allowed = list(allowed_refs)
+            except TypeError:
+                raw_allowed = []
+            for ref in raw_allowed:
+                if isinstance(ref, str) and ref.strip():
+                    allowed.add(ref)
+        if not allowed:
+            return {}
+
+        current: set[str] = set()
+        if isinstance(current_rows, Mapping):
+            for ref, value in current_rows.items():
+                if (
+                    isinstance(ref, str)
+                    and ref.strip() != ""
+                    and isinstance(value, int)
+                    and not isinstance(value, bool)
+                    and value > 0
+                ):
+                    current.add(ref)
+
+        candidates_by_ref: dict[str, set[int]] = {}
+        for row in self.observations(section):
+            ref = row.get("ref")
+            if not isinstance(ref, str) or ref not in allowed or ref in current:
+                continue
+            conflict = row.get("conflict")
+            if isinstance(conflict, bool) or conflict != 0:
+                continue
+            if row.get("provisional") != 1:
+                continue
+            source = row.get("source")
+            if source not in _OCR_SOURCES:
+                continue
+            if row.get("last_session") != session_id:
+                continue
+            seen_sessions = self._auto_sessions(row.get("seen_sessions"))
+            if seen_sessions is None or seen_sessions < min_sessions:
+                continue
+            primary = self._auto_qty(row.get("qty"), max_qty)
+            if primary is None:
+                continue
+            if source == PRESENCE_SOURCE and primary != 1:
+                continue  # defensive: the store only writes qty=1 placeholders
+            candidates_by_ref.setdefault(ref, set()).add(primary)
 
         out: dict[str, int] = {}
         for ref in sorted(candidates_by_ref):

@@ -1641,8 +1641,22 @@ class InventoryPage(QWidget):
             if isinstance(raw_auto, int) and not isinstance(raw_auto, bool) and raw_auto > 0
             else 0
         )
+        raw_added = status.get("last_auto_added")
+        auto_added = (
+            raw_added
+            if isinstance(raw_added, int)
+            and not isinstance(raw_added, bool)
+            and 0 < raw_added <= auto_applied
+            else 0
+        )
         if auto_applied > 0:
-            text = f"{prefix}: авто-обновлено {auto_applied} строк"
+            if auto_added > 0:
+                text = (
+                    f"{prefix}: авто-добавлено {auto_added}, "
+                    f"обновлено {auto_applied - auto_added} строк"
+                )
+            else:
+                text = f"{prefix}: авто-обновлено {auto_applied} строк"
             if changed > 0 or conflicts > 0 or new_count > 0:
                 tail: list[str] = []
                 if changed > 0 or conflicts > 0:
@@ -1692,14 +1706,17 @@ class InventoryPage(QWidget):
                     "наблюдения (две разные сессии, правдоподобное количество) "
                     "применяются к LedgerX автоматически после закрытия экрана; "
                     "спорные и неоднозначные подтвердите в «Сверить стеки». "
-                    "Новые позиции без количества не добавляются автоматически — "
-                    "они ждут ручного подтверждения."
+                    "Новые известные позиции из Prime-каталога (чертежи и части), "
+                    "надёжно распознанные OCR в двух разных сессиях, тоже "
+                    "добавляются автоматически; остальные новые позиции ждут "
+                    "подтверждения в «Сверить стеки»."
                 )
             else:
                 label.setToolTip(
                     "OCR-монитор только копит наблюдения в отдельной таблице и ничего "
                     "не меняет в LedgerX автоматически. Подтвердите количества в "
-                    "«Сверить стеки»; новые позиции тоже подтверждаются только вручную."
+                    "«Сверить стеки»; новые известные позиции из каталога тоже ждут "
+                    "подтверждения."
                 )
 
     def _disconnect_ocr_monitor_signal(self) -> None:

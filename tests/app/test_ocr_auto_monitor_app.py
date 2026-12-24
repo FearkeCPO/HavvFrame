@@ -103,14 +103,15 @@ def _presence_result(
     *,
     name: str = "Вирм Прайм (Чертеж)",
     ocr_name: str = "Чертёж: Вирм Прайм",
+    match_via: str = "ocr",
 ) -> InventoryScanResult:
     cell = ScannedCell(
         index=0, box=(0, 0, 10, 10), status="no_qty", name=ocr_name, qty=None,
-        ref=ref, score=100.0, match_via="ocr",
+        ref=ref, score=100.0, match_via=match_via,
     )
     presence = ScanPresence(
         ref=ref, name=name, cell_indices=(0,), score=100.0, ocr_name=ocr_name,
-        match_via="ocr",
+        match_via=match_via,
     )
     return InventoryScanResult(
         cells=(cell,),
@@ -119,6 +120,33 @@ def _presence_result(
                  "unknown": 0, "no_qty": 1, "error": 0},
         conflicts=(),
         presence=(presence,),
+    )
+
+
+def _new_item_result(
+    ref: str = REF_WYRM,
+    qty: int = 2,
+    *,
+    match_via: str = "ocr",
+    provisional: bool = True,
+) -> InventoryScanResult:
+    """A quantity suggestion for a new (unseen catalog) item."""
+    name = "Вирм Прайм (Чертеж)" if ref == REF_WYRM else ref.rsplit("/", 1)[-1]
+    suggestion = ScanSuggestion(
+        ref=ref, name=name, qty=qty, cell_indices=(0,), score=100.0,
+        ocr_name="Чертёж: Вирм Прайм" if ref == REF_WYRM else name,
+        match_via=match_via, provisional=provisional,
+    )
+    cell = ScannedCell(
+        index=0, box=(0, 0, 10, 10), status="matched", name=name, qty=qty,
+        ref=ref, score=100.0, match_via=match_via,
+    )
+    return InventoryScanResult(
+        cells=(cell,),
+        suggestions=(suggestion,),
+        summary={"scanned": 1, "empty": 0, "matched": 1, "ambiguous": 0,
+                 "unknown": 0, "no_qty": 0, "error": 0},
+        conflicts=(),
     )
 
 
@@ -947,7 +975,7 @@ def test_monitor_candidates_include_unseen_wyrm_prime_blueprint(temp_data_dir, q
         app.shutdown()
 
 
-def test_monitor_records_provisional_new_item_and_never_auto_applies(
+def test_monitor_auto_adds_reliable_presence_new_item_after_two_sessions(
     temp_data_dir, qapp, monkeypatch
 ):
     app = _app(temp_data_dir, monitor=True)
@@ -958,7 +986,7 @@ def test_monitor_records_provisional_new_item_and_never_auto_applies(
     app.notice.connect(notices.append)
     app.ocr_monitor_summary.connect(summaries.append)
     try:
-        for _session in range(2):
+        for session in range(2):
             _open_monitor(app)
             status = app.ocr_monitor_status()
             token = status["token"]
@@ -978,36 +1006,701 @@ def test_monitor_records_provisional_new_item_and_never_auto_applies(
             assert "новых позиций: 1" in live["last_summary"]
             _close_monitor(app)
             qapp.processEvents()
-            assert app.ledger.state()["stack"] == {REF_A: 2}
             closed = app.ocr_monitor_status()
-            assert closed["last_auto_applied"] == 0
-            assert closed["last_auto_targets"] == {}
-            assert closed["new_count"] == 1
-            assert "новых позиций: 1" in closed["last_summary"]
+            if session == 0:
+                # One session is only a draft: the item stays manual for now.
+                assert app.ledger.state()["stack"] == {REF_A: 2}
+                assert closed["last_auto_applied"] == 0
+                assert closed["last_auto_added"] == 0
+                assert closed["last_auto_targets"] == {}
+                assert closed["new_count"] == 1
+                assert "новых позиций: 1" in closed["last_summary"]
+                assert notices[-1] == closed["last_summary"]
+                assert summaries[-1]["new_count"] == 1
+                assert [r["ref"] for r in summaries[-1]["new_items"]] == [REF_WYRM]
+                opened = app.stack_reconcile_open()
+                assert opened["ok"] is True
+                assert opened["ocr_prefill"] == {}
+                assert opened["ocr_conflicts"] == []
+                assert opened["ocr_summary"]["new_count"] == 1
+                assert opened["token"]["rows"] == {REF_A: 2}
+                entries = opened["ocr_new_items"]
+                assert len(entries) == 1
+                entry = entries[0]
+                assert entry["ref"] == REF_WYRM and entry["qty"] == 1
+                assert entry["observed_qty"] == 1 and entry["placeholder"] is True
+                assert entry["name"] == "Вирм Прайм (Чертеж)"
+                assert entry["en_name"] == "Wyrm Prime Blueprint"
+                assert entry["category"] == "prime_blueprint"
+                app.stack_reconcile_close(opened["session_id"])
+                continue
+            # The second distinct clean session auto-adds the known catalog item
+            # with the presence placeholder quantity (1).
+            assert app.ledger.state()["stack"] == {REF_A: 2, REF_WYRM: 1}
+            assert closed["last_auto_applied"] == 1
+            assert closed["last_auto_added"] == 1
+            assert closed["last_auto_targets"] == {REF_WYRM: 1}
+            assert closed["new_count"] == 0
+            assert closed["last_summary"] == (
+                "OCR-инвентарь: авто-добавлено 1, обновлено 0 строк."
+            )
             assert notices[-1] == closed["last_summary"]
-            assert summaries[-1]["new_count"] == 1
-            assert [r["ref"] for r in summaries[-1]["new_items"]] == [REF_WYRM]
+            assert summaries[-1]["auto_added"] == 1
+            assert summaries[-1]["auto_applied"] == 1
+            assert summaries[-1]["new_count"] == 0
 
         row = {
             r["ref"]: r for r in app.ocr_store.observations("stack")
         }[REF_WYRM]
-        assert row["seen_count"] == 2 and row["seen_sessions"] == 2
-        assert row["provisional"] == 1 and app.ledger.state()["stack"] == {REF_A: 2}
+        assert row["qty"] == 1 and row["provisional"] == 0
+        assert row["seen_count"] == 1 and row["seen_sessions"] == 1
+        assert row["last_session"] == "" and row["conflict"] == 0
+        event = app.db.query_one(
+            "SELECT * FROM ledger_events WHERE section='stack' AND ref=? "
+            "ORDER BY id DESC LIMIT 1",
+            (REF_WYRM,),
+        )
+        assert event["delta"] == 1 and event["reason"] == "manual"
+        assert event["source"] == "manual_reconcile"
+        assert event["detail"] == "OCR-монитор (авто)" and event["resolved"] == 1
         opened = app.stack_reconcile_open()
         assert opened["ok"] is True
         assert opened["ocr_prefill"] == {}
         assert opened["ocr_conflicts"] == []
-        assert opened["ocr_summary"]["new_count"] == 1
-        assert opened["token"]["rows"] == {REF_A: 2}
-        entries = opened["ocr_new_items"]
-        assert len(entries) == 1
-        entry = entries[0]
-        assert entry["ref"] == REF_WYRM and entry["qty"] == 1
-        assert entry["observed_qty"] == 1 and entry["placeholder"] is True
-        assert entry["name"] == "Вирм Прайм (Чертеж)"
-        assert entry["en_name"] == "Wyrm Prime Blueprint"
-        assert entry["category"] == "prime_blueprint"
+        assert opened["ocr_summary"]["new_count"] == 0
+        assert opened["ocr_new_items"] == []
+        assert opened["token"]["rows"] == {REF_A: 2, REF_WYRM: 1}
         app.stack_reconcile_close(opened["session_id"])
+    finally:
+        app.shutdown()
+
+
+def test_monitor_auto_adds_measured_new_item_with_exact_qty_after_two_sessions(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    _install_idle_worker(monkeypatch)
+    try:
+        for session in range(2):
+            _open_monitor(app)
+            status = app.ocr_monitor_status()
+            app._handle_ocr_monitor_frame(
+                status["token"], _new_item_result(REF_WYRM, 3)
+            )
+            qapp.processEvents()
+            _close_monitor(app)
+            qapp.processEvents()
+            if session == 0:
+                assert app.ledger.state()["stack"] == {REF_A: 2}
+                row = {
+                    r["ref"]: r for r in app.ocr_store.observations("stack")
+                }[REF_WYRM]
+                assert row["qty"] == 3 and row["provisional"] == 1
+                assert row["source"] == "ocr" and row["seen_sessions"] == 1
+                assert app.ocr_monitor_status()["last_auto_added"] == 0
+        assert app.ledger.state()["stack"] == {REF_A: 2, REF_WYRM: 3}
+        status = app.ocr_monitor_status()
+        assert status["last_auto_added"] == 1
+        assert status["last_auto_applied"] == 1
+        assert status["last_auto_targets"] == {REF_WYRM: 3}
+        assert status["last_summary"] == (
+            "OCR-инвентарь: авто-добавлено 1, обновлено 0 строк."
+        )
+        row = {
+            r["ref"]: r for r in app.ocr_store.observations("stack")
+        }[REF_WYRM]
+        assert row["qty"] == 3 and row["provisional"] == 0
+        assert row["source"] == "ocr" and row["last_session"] == ""
+    finally:
+        app.shutdown()
+
+
+def test_monitor_auto_adds_new_item_to_empty_ledger_after_two_sessions(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {})
+    _install_idle_worker(monkeypatch)
+    try:
+        assert app.ledger.state()["stack"] == {}
+        for session in range(2):
+            _open_monitor(app)
+            status = app.ocr_monitor_status()
+            assert status["active"] is True
+            app._handle_ocr_monitor_frame(status["token"], _presence_result())
+            qapp.processEvents()
+            _close_monitor(app)
+            qapp.processEvents()
+            if session == 0:
+                assert app.ledger.state()["stack"] == {}
+                assert app.ocr_monitor_status()["last_auto_added"] == 0
+        assert app.ledger.state()["stack"] == {REF_WYRM: 1}
+        status = app.ocr_monitor_status()
+        assert status["last_auto_added"] == 1
+        assert status["last_auto_applied"] == 1
+        assert status["last_auto_targets"] == {REF_WYRM: 1}
+        row = {
+            r["ref"]: r for r in app.ocr_store.observations("stack")
+        }[REF_WYRM]
+        assert row["qty"] == 1 and row["provisional"] == 0
+        assert row["seen_sessions"] == 1 and row["last_session"] == ""
+    finally:
+        app.shutdown()
+
+
+def test_monitor_does_not_auto_add_one_session_or_disallowed_new_item(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    _install_idle_worker(monkeypatch)
+    try:
+        # One clean session is only a manual new-item draft.
+        _open_monitor(app)
+        status = app.ocr_monitor_status()
+        app._handle_ocr_monitor_frame(status["token"], _new_item_result(REF_WYRM, 2))
+        qapp.processEvents()
+        _close_monitor(app)
+        qapp.processEvents()
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        assert app.ocr_monitor_status()["last_auto_added"] == 0
+        # A ref outside the Prime catalog universe is never auto-added, even
+        # after two clean fresh sessions with a measured quantity.
+        for _ in range(2):
+            _open_monitor(app)
+            status = app.ocr_monitor_status()
+            app._handle_ocr_monitor_frame(
+                status["token"], _new_item_result(REF_ABSENT, 4)
+            )
+            qapp.processEvents()
+            _close_monitor(app)
+            qapp.processEvents()
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        rows = {r["ref"]: r for r in app.ocr_store.observations("stack")}
+        assert rows[REF_ABSENT]["provisional"] == 1
+        assert rows[REF_ABSENT]["seen_sessions"] == 2
+        assert rows[REF_ABSENT]["qty"] == 4 and rows[REF_ABSENT]["conflict"] == 0
+        assert app.ocr_monitor_status()["last_auto_added"] == 0
+    finally:
+        app.shutdown()
+
+
+def test_monitor_never_auto_adds_icon_only_new_item(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    _install_idle_worker(monkeypatch)
+    try:
+        for _ in range(2):
+            _open_monitor(app)
+            status = app.ocr_monitor_status()
+            app._handle_ocr_monitor_frame(
+                status["token"], _new_item_result(REF_WYRM, 2, match_via="icon")
+            )
+            qapp.processEvents()
+            _close_monitor(app)
+            qapp.processEvents()
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        row = {
+            r["ref"]: r for r in app.ocr_store.observations("stack")
+        }[REF_WYRM]
+        assert row["provisional"] == 1 and row["source"] == "icon"
+        assert row["qty"] == 2 and row["seen_sessions"] == 2
+        assert row["conflict"] == 0
+        # Icon-only presence evidence is tagged the same way and also stays manual.
+        other = app.db.query_one(
+            "SELECT game_ref FROM items WHERE category IN "
+            "('prime_blueprint', 'prime_part') AND game_ref IS NOT NULL "
+            "AND game_ref != '' AND game_ref != ? AND "
+            "(COALESCE(ru_name, '') != '' OR COALESCE(en_name, '') != '') "
+            "ORDER BY game_ref LIMIT 1",
+            (REF_WYRM,),
+        )
+        assert other is not None
+        other_ref = str(other["game_ref"])
+        for _ in range(2):
+            _open_monitor(app)
+            status = app.ocr_monitor_status()
+            app._handle_ocr_monitor_frame(
+                status["token"],
+                _presence_result(
+                    ref=other_ref, name=other_ref, ocr_name=other_ref,
+                    match_via="icon",
+                ),
+            )
+            qapp.processEvents()
+            _close_monitor(app)
+            qapp.processEvents()
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        rows = {r["ref"]: r for r in app.ocr_store.observations("stack")}
+        assert rows[other_ref]["provisional"] == 1
+        assert rows[other_ref]["source"] == "icon_presence"
+        assert rows[other_ref]["qty"] == 1 and rows[other_ref]["seen_sessions"] == 2
+        status = app.ocr_monitor_status()
+        assert status["last_auto_added"] == 0 and status["new_count"] == 2
+        # Both remain available for explicit manual confirmation.
+        opened = app.stack_reconcile_open()
+        assert {entry["ref"] for entry in opened["ocr_new_items"]} == {
+            REF_WYRM, other_ref
+        }
+        entries = {entry["ref"]: entry for entry in opened["ocr_new_items"]}
+        assert entries[other_ref]["placeholder"] is True
+        assert entries[REF_WYRM]["placeholder"] is False
+        assert opened["ocr_prefill"] == {}
+        app.stack_reconcile_close(opened["session_id"])
+    finally:
+        app.shutdown()
+
+
+def test_monitor_icon_then_ocr_needs_two_ocr_sessions_for_auto_add(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    _install_idle_worker(monkeypatch)
+
+    def run_session(result):
+        _open_monitor(app)
+        status = app.ocr_monitor_status()
+        app._handle_ocr_monitor_frame(status["token"], result)
+        qapp.processEvents()
+        _close_monitor(app)
+        qapp.processEvents()
+
+    def row():
+        return {
+            r["ref"]: r for r in app.ocr_store.observations("stack")
+        }[REF_WYRM]
+
+    try:
+        run_session(_new_item_result(REF_WYRM, 2, match_via="icon"))
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        assert row()["source"] == "icon" and row()["seen_sessions"] == 1
+        # The first OCR session replaces the icon evidence and starts OCR
+        # counting at one; the earlier icon session is not OCR proof.
+        run_session(_new_item_result(REF_WYRM, 2, match_via="ocr"))
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        assert row()["source"] == "ocr" and row()["qty"] == 2
+        assert row()["seen_sessions"] == 1 and row()["conflict"] == 0
+        assert app.ocr_monitor_status()["last_auto_added"] == 0
+        # A later icon session with another qty neither counts nor conflicts.
+        run_session(_new_item_result(REF_WYRM, 3, match_via="icon"))
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        assert row()["qty"] == 2 and row()["source"] == "ocr"
+        assert row()["seen_sessions"] == 1 and row()["conflict"] == 0
+        assert row()["alt_qty"] is None
+        assert app.ocr_monitor_status()["last_auto_added"] == 0
+        # Only the second OCR session reaches the two-session threshold.
+        run_session(_new_item_result(REF_WYRM, 2, match_via="ocr"))
+        assert app.ledger.state()["stack"] == {REF_A: 2, REF_WYRM: 2}
+        status = app.ocr_monitor_status()
+        assert status["last_auto_added"] == 1
+        assert status["last_auto_targets"] == {REF_WYRM: 2}
+        assert row()["qty"] == 2 and row()["provisional"] == 0
+        assert row()["last_session"] == ""
+    finally:
+        app.shutdown()
+
+
+def test_monitor_ocr_then_icon_needs_second_ocr_session_for_auto_add(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    _install_idle_worker(monkeypatch)
+
+    def run_session(result):
+        _open_monitor(app)
+        status = app.ocr_monitor_status()
+        app._handle_ocr_monitor_frame(status["token"], result)
+        qapp.processEvents()
+        _close_monitor(app)
+        qapp.processEvents()
+
+    def row():
+        return {
+            r["ref"]: r for r in app.ocr_store.observations("stack")
+        }[REF_WYRM]
+
+    try:
+        run_session(_new_item_result(REF_WYRM, 3, match_via="ocr"))
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        assert row()["source"] == "ocr" and row()["seen_sessions"] == 1
+        # A differing icon-only reading is ignored: no conflict, no second session.
+        run_session(_new_item_result(REF_WYRM, 5, match_via="icon"))
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        assert row()["qty"] == 3 and row()["source"] == "ocr"
+        assert row()["seen_sessions"] == 1 and row()["conflict"] == 0
+        assert row()["alt_qty"] is None
+        assert app.ocr_monitor_status()["last_auto_added"] == 0
+        # The second OCR session auto-adds the OCR measured quantity.
+        run_session(_new_item_result(REF_WYRM, 3, match_via="ocr"))
+        assert app.ledger.state()["stack"] == {REF_A: 2, REF_WYRM: 3}
+        status = app.ocr_monitor_status()
+        assert status["last_auto_added"] == 1
+        assert status["last_auto_targets"] == {REF_WYRM: 3}
+        assert row()["qty"] == 3 and row()["provisional"] == 0
+    finally:
+        app.shutdown()
+
+
+def test_monitor_icon_placeholder_merges_cleanly_with_ocr_measured(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    _install_idle_worker(monkeypatch)
+
+    def run_session(result):
+        _open_monitor(app)
+        status = app.ocr_monitor_status()
+        app._handle_ocr_monitor_frame(status["token"], result)
+        qapp.processEvents()
+        _close_monitor(app)
+        qapp.processEvents()
+
+    def row():
+        return {
+            r["ref"]: r for r in app.ocr_store.observations("stack")
+        }[REF_WYRM]
+
+    try:
+        # Icon-only presence placeholder: manual, never OCR session proof.
+        run_session(_presence_result(match_via="icon"))
+        assert row()["source"] == "icon_presence" and row()["qty"] == 1
+        assert row()["seen_sessions"] == 1 and row()["provisional"] == 1
+        # The first measured OCR sighting (>1) replaces the placeholder without
+        # a conflict and starts OCR session counting at one.
+        run_session(_new_item_result(REF_WYRM, 3, match_via="ocr"))
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        assert row()["source"] == "ocr" and row()["qty"] == 3
+        assert row()["seen_sessions"] == 1 and row()["conflict"] == 0
+        assert row()["alt_qty"] is None and row()["provisional"] == 1
+        # Another icon placeholder never downgrades or blocks the OCR evidence.
+        run_session(_presence_result(match_via="icon"))
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        assert row()["source"] == "ocr" and row()["qty"] == 3
+        assert row()["seen_sessions"] == 1 and row()["conflict"] == 0
+        assert app.ocr_monitor_status()["last_auto_added"] == 0
+        # After the second OCR session the exact measured qty is auto-added.
+        run_session(_new_item_result(REF_WYRM, 3, match_via="ocr"))
+        assert app.ledger.state()["stack"] == {REF_A: 2, REF_WYRM: 3}
+        status = app.ocr_monitor_status()
+        assert status["last_auto_added"] == 1
+        assert status["last_auto_targets"] == {REF_WYRM: 3}
+        assert row()["qty"] == 3 and row()["provisional"] == 0
+    finally:
+        app.shutdown()
+
+
+def test_monitor_icon_placeholder_then_ocr_presence_counts_two_ocr_sessions(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    _install_idle_worker(monkeypatch)
+
+    def run_session(result):
+        _open_monitor(app)
+        status = app.ocr_monitor_status()
+        app._handle_ocr_monitor_frame(status["token"], result)
+        qapp.processEvents()
+        _close_monitor(app)
+        qapp.processEvents()
+
+    def row():
+        return {
+            r["ref"]: r for r in app.ocr_store.observations("stack")
+        }[REF_WYRM]
+
+    try:
+        run_session(_presence_result(match_via="icon"))
+        assert row()["source"] == "icon_presence"
+        # The first OCR-presence sighting after an icon placeholder must not be
+        # dropped: it replaces the placeholder and counts as OCR session one.
+        run_session(_presence_result(match_via="ocr"))
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        assert row()["source"] == "ocr_presence" and row()["qty"] == 1
+        assert row()["seen_sessions"] == 1 and row()["conflict"] == 0
+        assert row()["provisional"] == 1
+        assert app.ocr_monitor_status()["last_auto_added"] == 0
+        # The second OCR presence session completes the two-session proof.
+        run_session(_presence_result(match_via="ocr"))
+        assert app.ledger.state()["stack"] == {REF_A: 2, REF_WYRM: 1}
+        status = app.ocr_monitor_status()
+        assert status["last_auto_added"] == 1
+        assert status["last_auto_targets"] == {REF_WYRM: 1}
+        assert row()["qty"] == 1 and row()["provisional"] == 0
+    finally:
+        app.shutdown()
+
+
+def test_monitor_never_auto_adds_conflicting_or_stale_provisional_new_item(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    _install_idle_worker(monkeypatch)
+    try:
+        # Two clean old sessions, then the ending session sees both quantities.
+        app.ocr_store.record_observation(
+            "stack", REF_WYRM, 2, session_id="seed-s1", provisional=True
+        )
+        app.ocr_store.record_observation(
+            "stack", REF_WYRM, 2, session_id="seed-s2", provisional=True
+        )
+        _open_monitor(app)
+        sid = str(app.ocr_monitor_status()["session_id"])
+        app.ocr_store.record_observation(
+            "stack", REF_WYRM, 2, session_id=sid, provisional=True
+        )
+        app.ocr_store.record_observation(
+            "stack", REF_WYRM, 3, session_id=sid, provisional=True
+        )
+        _close_monitor(app)
+        qapp.processEvents()
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        row = {
+            r["ref"]: r for r in app.ocr_store.observations("stack")
+        }[REF_WYRM]
+        assert row["provisional"] == 1 and row["conflict"] == 1
+        assert row["seen_sessions"] == 3 and row["last_session"] == sid
+        status = app.ocr_monitor_status()
+        assert status["last_auto_added"] == 0 and status["new_count"] == 1
+
+        # Stale: two clean sessions exist, but the ending session saw nothing.
+        app.ocr_store.clear("stack")
+        for old_sid in ("old-s1", "old-s2"):
+            app.ocr_store.record_observation(
+                "stack", REF_WYRM, 5, session_id=old_sid, provisional=True
+            )
+        _record_session(app, {})
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        row = {
+            r["ref"]: r for r in app.ocr_store.observations("stack")
+        }[REF_WYRM]
+        assert row["provisional"] == 1 and row["conflict"] == 0
+        assert row["seen_sessions"] == 2 and row["last_session"] == "old-s2"
+        assert app.ocr_monitor_status()["last_auto_added"] == 0
+    finally:
+        app.shutdown()
+
+
+def test_new_item_auto_add_respects_disabled_auto_apply(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True, auto_apply=False)
+    _seed(app, {REF_A: 2})
+    _install_idle_worker(monkeypatch)
+    try:
+        for _ in range(2):
+            _open_monitor(app)
+            status = app.ocr_monitor_status()
+            app._handle_ocr_monitor_frame(status["token"], _presence_result())
+            qapp.processEvents()
+            _close_monitor(app)
+            qapp.processEvents()
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        row = {
+            r["ref"]: r for r in app.ocr_store.observations("stack")
+        }[REF_WYRM]
+        assert row["provisional"] == 1 and row["qty"] == 1
+        assert row["seen_sessions"] == 2
+        status = app.ocr_monitor_status()
+        assert status["last_auto_added"] == 0 and status["new_count"] == 1
+        # With auto-apply disabled the same two-session item stays manual.
+        opened = app.stack_reconcile_open()
+        assert [entry["ref"] for entry in opened["ocr_new_items"]] == [REF_WYRM]
+        result = app.stack_reconcile_commit(opened["token"], {REF_A: 2, REF_WYRM: 1})
+        assert result["ok"] is True
+        assert app.ledger.state()["stack"] == {REF_A: 2, REF_WYRM: 1}
+    finally:
+        app.shutdown()
+
+
+def test_new_item_auto_add_defers_when_manual_dialog_is_open(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    _install_idle_worker(monkeypatch)
+    try:
+        app.ocr_store.record_observation(
+            "stack", REF_WYRM, 1, session_id="seed-s1", source="ocr_presence"
+        )
+        _open_monitor(app)
+        sid = str(app.ocr_monitor_status()["session_id"])
+        app.ocr_store.record_observation(
+            "stack", REF_WYRM, 1, session_id=sid, source="ocr_presence"
+        )
+        opened = app.stack_reconcile_open()
+        assert opened["ok"] is True
+        assert [entry["ref"] for entry in opened["ocr_new_items"]] == [REF_WYRM]
+        manual_sid = app._stack_reconcile_session
+        _close_monitor(app)
+        qapp.processEvents()
+        assert app._stack_reconcile_session == manual_sid
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        assert app.ocr_monitor_status()["last_auto_added"] == 0
+        row = {
+            r["ref"]: r for r in app.ocr_store.observations("stack")
+        }[REF_WYRM]
+        assert row["provisional"] == 1 and row["seen_sessions"] == 2
+        # The still-open manual session commits the new item normally.
+        result = app.stack_reconcile_commit(opened["token"], {REF_A: 2, REF_WYRM: 1})
+        assert result["ok"] is True
+        assert app.ledger.state()["stack"] == {REF_A: 2, REF_WYRM: 1}
+        row = {
+            r["ref"]: r for r in app.ocr_store.observations("stack")
+        }[REF_WYRM]
+        assert row["provisional"] == 0 and row["qty"] == 1
+    finally:
+        app.shutdown()
+
+
+@pytest.mark.parametrize("action", ["reset", "disable", "mode"])
+def test_new_item_auto_add_never_runs_on_silent_session_stops(
+    temp_data_dir, qapp, monkeypatch, action
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    _install_idle_worker(monkeypatch)
+    try:
+        app.ocr_store.record_observation(
+            "stack", REF_WYRM, 1, session_id="seed-s1", source="ocr_presence"
+        )
+        _open_monitor(app)
+        sid = str(app.ocr_monitor_status()["session_id"])
+        app.ocr_store.record_observation(
+            "stack", REF_WYRM, 1, session_id=sid, source="ocr_presence"
+        )
+        if action == "reset":
+            app._handle_ocr_monitor_ee_event(EELogEvent("reset", "rotated"))
+        elif action == "disable":
+            app.set_ocr_auto_monitor_enabled(False)
+        else:
+            app.set_inventory_mode("alecaframe")
+        assert app._ocr_monitor_active is False
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        assert app.ocr_monitor_status()["last_auto_added"] == 0
+        row = {
+            r["ref"]: r for r in app.ocr_store.observations("stack")
+        }[REF_WYRM]
+        assert row["provisional"] == 1 and row["qty"] == 1
+        assert row["seen_sessions"] == 2 and row["last_session"] == sid
+    finally:
+        app.shutdown()
+
+
+def test_auto_apply_combines_update_and_add_in_one_reconcile_commit(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    _install_idle_worker(monkeypatch)
+    try:
+        # A has two old clean quantity sessions; W has two old provisional sessions.
+        app.ocr_store.record_observation("stack", REF_A, 9, session_id="seed-a1")
+        app.ocr_store.record_observation("stack", REF_A, 9, session_id="seed-a2")
+        app.ocr_store.record_observation(
+            "stack", REF_WYRM, 4, session_id="seed-w1", provisional=True
+        )
+        app.ocr_store.record_observation(
+            "stack", REF_WYRM, 4, session_id="seed-w2", provisional=True
+        )
+        before_rev = app.ledger.stack_reconcile_token()["revision"]
+        _open_monitor(app)
+        sid = str(app.ocr_monitor_status()["session_id"])
+        app.ocr_store.record_observation("stack", REF_A, 9, session_id=sid)
+        app.ocr_store.record_observation(
+            "stack", REF_WYRM, 4, session_id=sid, provisional=True
+        )
+        _close_monitor(app)
+        qapp.processEvents()
+        assert app.ledger.state()["stack"] == {REF_A: 9, REF_WYRM: 4}
+        status = app.ocr_monitor_status()
+        assert status["last_auto_added"] == 1
+        assert status["last_auto_applied"] == 2
+        assert status["last_auto_targets"] == {REF_A: 9, REF_WYRM: 4}
+        assert status["last_summary"] == (
+            "OCR-инвентарь: авто-добавлено 1, обновлено 1 строк."
+        )
+        assert status["last_auto_revision"] == before_rev + 1
+        # Both the update and the addition were part of a single reconcile commit.
+        confirmation = app.ledger.stack_reconcile_status()
+        assert confirmation["revision"] == before_rev + 1
+        assert confirmation["changed_count"] == 2
+        for ref, delta in ((REF_A, 7), (REF_WYRM, 4)):
+            event = app.db.query_one(
+                "SELECT * FROM ledger_events WHERE section='stack' AND ref=? "
+                "ORDER BY id DESC LIMIT 1",
+                (ref,),
+            )
+            assert event["delta"] == delta
+            assert event["detail"] == "OCR-монитор (авто)"
+            assert event["source"] == "manual_reconcile"
+        rows = {r["ref"]: r for r in app.ocr_store.observations("stack")}
+        assert rows[REF_A]["qty"] == 9 and rows[REF_A]["provisional"] == 0
+        assert rows[REF_WYRM]["qty"] == 4 and rows[REF_WYRM]["provisional"] == 0
+        for ref in (REF_A, REF_WYRM):
+            assert rows[ref]["last_session"] == ""
+            assert rows[ref]["seen_sessions"] == 1
+        assert app.ocr_monitor_status()["new_count"] == 0
+        opened = app.stack_reconcile_open()
+        assert opened["ocr_prefill"] == {}
+        assert opened["ocr_new_items"] == []
+        app.stack_reconcile_close(opened["session_id"])
+    finally:
+        app.shutdown()
+
+
+def test_auto_add_failure_keeps_ledger_and_new_observation_unconfirmed(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    _install_idle_worker(monkeypatch)
+    try:
+        app.ocr_store.record_observation(
+            "stack", REF_WYRM, 2, session_id="seed-w1", provisional=True
+        )
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("ledger offline")
+
+        monkeypatch.setattr(app.ledger, "reconcile_stack", boom)
+        _open_monitor(app)
+        sid = str(app.ocr_monitor_status()["session_id"])
+        app.ocr_store.record_observation(
+            "stack", REF_WYRM, 2, session_id=sid, provisional=True
+        )
+        pending = {
+            r["ref"]: r for r in app.ocr_store.observations("stack")
+        }[REF_WYRM]
+        _close_monitor(app)
+        qapp.processEvents()
+
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        row = {
+            r["ref"]: r for r in app.ocr_store.observations("stack")
+        }[REF_WYRM]
+        assert row == pending  # only the record was written, never a confirmation
+        assert row["provisional"] == 1 and row["qty"] == 2
+        assert row["seen_sessions"] == 2 and row["last_session"] == sid
+        assert row["conflict"] == 0
+        status = app.ocr_monitor_status()
+        assert status["last_auto_added"] == 0 and status["last_auto_applied"] == 0
+        assert status["last_auto_targets"] == {}
+        assert status["new_count"] == 1
+        # The reliable sighting is still eligible for a later close.
+        assert app.ocr_store.auto_add_targets(
+            app._ocr_current_stack_rows(),
+            session_id=sid,
+            allowed_refs=app._ocr_auto_add_allowed_refs(),
+            section="stack",
+        ) == {REF_WYRM: 2}
     finally:
         app.shutdown()
 
@@ -1285,8 +1978,21 @@ def test_inventory_page_persistent_ocr_monitor_label_states(temp_data_dir, qapp)
         app.ocr_monitor_changed.emit()
         qapp.processEvents()
         assert label.text() == "OCR-инвентарь: авто-обновлено 1 строк"
+        # A reliable new known item reports the auto-added part separately.
         app._ocr_monitor_status.update({
-            "last_auto_applied": 0,
+            "changed_count": 0, "conflict_count": 0, "new_count": 0,
+            "last_auto_applied": 2, "last_auto_added": 1,
+            "last_summary": (
+                "OCR-инвентарь: авто-добавлено 1, обновлено 1 строк."
+            ),
+        })
+        app.ocr_monitor_changed.emit()
+        qapp.processEvents()
+        assert label.text() == (
+            "OCR-инвентарь: авто-добавлено 1, обновлено 1 строк"
+        )
+        app._ocr_monitor_status.update({
+            "last_auto_applied": 0, "last_auto_added": 0,
             "last_summary": "OCR-инвентарь: новых изменений нет.",
         })
         app.ocr_monitor_changed.emit()

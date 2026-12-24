@@ -33,7 +33,12 @@ from .game.debug_output import DebugOutputWatcher, event_timestamp
 from .game.state_machine import OPEN, READY, RewardStateMachine
 from .inventory.alecaframe import AlecaFrameWatcher, read_alecaframe
 from .inventory.ocr_monitor import FRAME_DIFF_THRESHOLD, InventoryMonitorWorker
-from .inventory.ocr_observations import PRESENCE_SOURCE, OcrObservationStore
+from .inventory.ocr_observations import (
+    ICON_PRESENCE_SOURCE,
+    ICON_SOURCE,
+    PRESENCE_SOURCE,
+    OcrObservationStore,
+)
 from .inventory.ledger import (
     EQUIP_RECONCILE_MAX_QTY,
     FOUNDRY_RECONCILE_MAX_COMPLETION_MS,
@@ -516,7 +521,7 @@ class HavvFrameApp(QObject):
             "kind": "", "skipped_count": 0,
             "total": 0, "changed_count": 0, "conflict_count": 0, "new_count": 0,
             "last_seen": None, "last_summary": "",
-            "last_auto_applied": 0, "last_auto_targets": {},
+            "last_auto_applied": 0, "last_auto_added": 0, "last_auto_targets": {},
             "last_auto_revision": None,
         }
         #: Stage 8: the one currently open manual stack-reconcile session (single-use).
@@ -2363,7 +2368,7 @@ class HavvFrameApp(QObject):
             if observed <= 0:
                 observed = 1
             source = str(entry.get("source") or "")
-            placeholder = source == PRESENCE_SOURCE
+            placeholder = source in (PRESENCE_SOURCE, ICON_PRESENCE_SOURCE)
             conflict_raw = entry.get("conflict")
             conflict = (
                 isinstance(conflict_raw, int)
@@ -2975,6 +2980,28 @@ class HavvFrameApp(QObject):
             return []
         return [dict(row) for row in rows or [] if isinstance(row, Mapping)]
 
+    def _ocr_auto_add_allowed_refs(self) -> set[str]:
+        """Catalog refs the monitor may add as known new stack items.
+
+        Uses the same ``prime_blueprint`` / ``prime_part`` catalog universe as
+        :meth:`_build_ocr_monitor_candidates` (named rows only).  Read-only;
+        the observation store still refuses owned, single-session, conflicting,
+        icon-only and non-provisional rows.  A later expanded registry only
+        needs to widen this helper.
+        """
+        allowed: set[str] = set()
+        for raw in self._prime_stack_catalog_rows():
+            ref = str(raw.get("game_ref") or "").strip()
+            if not ref:
+                continue
+            name = (
+                str(raw.get("ru_name") or "").strip()
+                or str(raw.get("en_name") or "").strip()
+            )
+            if name:
+                allowed.add(ref)
+        return allowed
+
     def _build_ocr_monitor_candidates(self, token_rows: Mapping[str, Any]) -> tuple[StackCandidate, ...]:
         rows: dict[str, int] = {}
         for ref, raw in token_rows.items():
@@ -3318,6 +3345,7 @@ class HavvFrameApp(QObject):
             self._ocr_monitor_status.update({
                 "last_summary": text,
                 "last_auto_applied": 0,
+                "last_auto_added": 0,
                 "last_auto_targets": {},
                 "last_auto_revision": None,
             })
@@ -3330,6 +3358,7 @@ class HavvFrameApp(QObject):
         # observations may be applied to LedgerX automatically.  Silent stops
         # (reset/disable/mode switch/shutdown) never call this path.
         auto_applied = 0
+        auto_added = 0
         if (
             not self._shutdown
             and self.ocr_auto_apply_enabled()
@@ -3339,15 +3368,24 @@ class HavvFrameApp(QObject):
         ):
             auto_applied = self._auto_apply_ocr_observations(ending_session_id)
             if auto_applied:
+                raw_added = self._ocr_monitor_status.get("last_auto_added")
+                auto_added = (
+                    int(raw_added)
+                    if isinstance(raw_added, int)
+                    and not isinstance(raw_added, bool)
+                    and 0 < raw_added <= auto_applied
+                    else 0
+                )
                 refreshed = self._compute_ocr_monitor_summary()
                 if refreshed is not None:
                     summary = refreshed
         text = self._set_ocr_monitor_summary_status(
-            summary, auto_applied=auto_applied
+            summary, auto_applied=auto_applied, auto_added=auto_added
         )
         payload = dict(summary)
         payload["text"] = text
         payload["auto_applied"] = auto_applied
+        payload["auto_added"] = auto_added
         self._emit_ocr_monitor_changed()
         if not self._shutdown:
             self.ocr_monitor_summary.emit(payload)
@@ -3381,27 +3419,42 @@ class HavvFrameApp(QObject):
         })
 
     def _set_ocr_monitor_summary_status(
-        self, summary: Mapping[str, Any], *, auto_applied: int = 0
+        self,
+        summary: Mapping[str, Any],
+        *,
+        auto_applied: int = 0,
+        auto_added: int = 0,
     ) -> str:
         """Store summary counters/auto bookkeeping and the matching text."""
         self._apply_ocr_monitor_summary_status(summary)
         if auto_applied > 0:
             self._ocr_monitor_status["last_auto_applied"] = int(auto_applied)
+            self._ocr_monitor_status["last_auto_added"] = max(
+                0, min(int(auto_added), int(auto_applied))
+            )
         else:
             self._ocr_monitor_status.update({
                 "last_auto_applied": 0,
+                "last_auto_added": 0,
                 "last_auto_targets": {},
                 "last_auto_revision": None,
             })
         text = self._ocr_monitor_summary_text(
-            summary, self._ocr_monitor_kind, auto_applied=auto_applied
+            summary,
+            self._ocr_monitor_kind,
+            auto_applied=auto_applied,
+            auto_added=auto_added,
         )
         self._ocr_monitor_status["last_summary"] = text
         return text
 
     @staticmethod
     def _ocr_monitor_summary_text(
-        summary: Mapping[str, Any], kind: str = "stack", *, auto_applied: int = 0
+        summary: Mapping[str, Any],
+        kind: str = "stack",
+        *,
+        auto_applied: int = 0,
+        auto_added: int = 0,
     ) -> str:
         def count(key: str) -> int:
             try:
@@ -3414,7 +3467,18 @@ class HavvFrameApp(QObject):
         new_count = count("new_count")
         prefix = "OCR-реликвии" if kind == "relic" else "OCR-инвентарь"
         if auto_applied > 0:
-            head = f"{prefix}: авто-обновлено {auto_applied} строк"
+            try:
+                added = max(0, int(auto_added or 0))
+            except (TypeError, ValueError):
+                added = 0
+            added = min(added, auto_applied)
+            if added > 0:
+                head = (
+                    f"{prefix}: авто-добавлено {added}, "
+                    f"обновлено {auto_applied - added} строк"
+                )
+            else:
+                head = f"{prefix}: авто-обновлено {auto_applied} строк"
             if changed <= 0 and conflicts <= 0 and new_count <= 0:
                 return head + "."
             tail: list[str] = []
@@ -3484,6 +3548,10 @@ class HavvFrameApp(QObject):
             # mid-session) is a normal observation.
             if bool(getattr(suggestion, "provisional", False)) and ref not in current_rows:
                 observation["provisional"] = True
+                # Only OCR evidence may auto-add a new ref: an icon-only
+                # sighting is kept for manual reconcile but tagged separately.
+                if str(getattr(suggestion, "match_via", "") or "") != "ocr":
+                    observation["source"] = ICON_SOURCE
             observations.append(observation)
             suggestion_refs.add(ref)
         # Presence-only evidence (unseen candidate matched without any readable
@@ -3516,9 +3584,13 @@ class HavvFrameApp(QObject):
             observations.append({
                 "section": "stack",
                 "ref": ref,
-                "qty": 1,  # placeholder only; source=ocr_presence marks it
+                "qty": 1,  # placeholder only; a presence source marks it
                 "raw_name": str(name),
-                "source": PRESENCE_SOURCE,
+                "source": (
+                    PRESENCE_SOURCE
+                    if str(getattr(entry, "match_via", "") or "") == "ocr"
+                    else ICON_PRESENCE_SOURCE
+                ),
                 "provisional": True,
             })
         self._record_ocr_monitor_observations(token, observations)
@@ -3662,7 +3734,11 @@ class HavvFrameApp(QObject):
         self.error.emit(text)
 
     def _confirm_ocr_monitor_observations(
-        self, changed_targets: Mapping[str, int], *, auto_applied: int = 0
+        self,
+        changed_targets: Mapping[str, int],
+        *,
+        auto_applied: int = 0,
+        auto_added: int = 0,
     ) -> int:
         """After a successful reconcile: confirm only the truly changed refs."""
         if not changed_targets:
@@ -3679,7 +3755,7 @@ class HavvFrameApp(QObject):
         summary = self._compute_ocr_monitor_summary()
         if summary is not None:
             self._set_ocr_monitor_summary_status(
-                summary, auto_applied=auto_applied
+                summary, auto_applied=auto_applied, auto_added=auto_added
             )
         self._emit_ocr_monitor_changed()
         return int(updated)
@@ -3704,13 +3780,19 @@ class HavvFrameApp(QObject):
     def _auto_apply_ocr_observations(self, ending_session_id: str) -> int:
         """Apply reliable OCR observations after an announced session end.
 
-        Main-thread only.  Reads a fresh read-only stack token, selects targets
-        for the just-ended session (``ending_session_id``, captured before the
-        monitor clears its session id) with
-        :meth:`OcrObservationStore.auto_apply_targets` and commits them
-        through the same optimistic-concurrency path as the manual dialog
-        (`expected_rows`/`event_hi`/`revision`/`epoch` are checked by
-        ``ledger.reconcile_stack``).  It never touches
+        Main-thread only.  Reads a fresh read-only stack token, selects quantity
+        updates for owned rows and reliable new catalog additions for the
+        just-ended session (``ending_session_id``, captured before the monitor
+        clears its session id) with
+        :meth:`OcrObservationStore.auto_apply_targets` and
+        :meth:`OcrObservationStore.auto_add_targets`, merges both target maps
+        and commits them in one optimistic-concurrency
+        ``ledger.reconcile_stack`` call (the same path as the manual dialog;
+        ``expected_rows``/``event_hi``/``revision``/``epoch`` are checked
+        there).  Additions are restricted to the catalog-backed Prime universe
+        and to clean provisional OCR sightings from at least two distinct
+        sessions; unknown, single-session, conflicting, icon-only and
+        non-catalog refs remain manual.  It never touches
         ``_stack_reconcile_session``: an open manual dialog makes this a no-op
         and observations remain for that dialog or a later session.  On success
         only the refs whose quantity actually differs from the token snapshot
@@ -3720,6 +3802,7 @@ class HavvFrameApp(QObject):
         """
         self._ocr_monitor_status.update({
             "last_auto_applied": 0,
+            "last_auto_added": 0,
             "last_auto_targets": {},
             "last_auto_revision": None,
         })
@@ -3747,13 +3830,30 @@ class HavvFrameApp(QObject):
         if not isinstance(rows, Mapping):
             return 0
         try:
-            targets = self.ocr_store.auto_apply_targets(
+            update_targets = self.ocr_store.auto_apply_targets(
                 rows, session_id=ending_session_id, section="stack"
             )
         except Exception as exc:  # noqa: BLE001
             log.warning("OCR auto-apply target selection failed: %s", type(exc).__name__)
             return 0
-        if not isinstance(targets, Mapping) or not targets:
+        targets: dict[str, int] = (
+            dict(update_targets) if isinstance(update_targets, Mapping) else {}
+        )
+        try:
+            add_targets = self.ocr_store.auto_add_targets(
+                rows,
+                session_id=ending_session_id,
+                allowed_refs=self._ocr_auto_add_allowed_refs(),
+                section="stack",
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("OCR auto-add target selection failed: %s", type(exc).__name__)
+            add_targets = {}
+        if isinstance(add_targets, Mapping):
+            for ref, qty in add_targets.items():
+                if ref not in rows:
+                    targets[ref] = qty
+        if not targets:
             return 0
         outcome = self._reconcile_stack_apply(
             token, targets, detail="OCR-монитор (авто)"
@@ -3771,9 +3871,12 @@ class HavvFrameApp(QObject):
         confirmed_targets = self._stack_changed_targets(rows, targets)
         if not confirmed_targets:
             return 0
+        added_count = sum(1 for ref in confirmed_targets if ref not in rows)
         self._refresh_after_stack_reconcile()
         updated = self._confirm_ocr_monitor_observations(
-            confirmed_targets, auto_applied=len(confirmed_targets)
+            confirmed_targets,
+            auto_applied=len(confirmed_targets),
+            auto_added=added_count,
         )
         if updated <= 0:
             log.warning(
@@ -3781,6 +3884,7 @@ class HavvFrameApp(QObject):
             )
         self._ocr_monitor_status.update({
             "last_auto_applied": len(confirmed_targets),
+            "last_auto_added": added_count,
             "last_auto_targets": dict(confirmed_targets),
             "last_auto_revision": result.get("revision"),
         })
