@@ -251,25 +251,26 @@ def default_stack_grid(width: int, height: int) -> InventoryGridGeometry:
     return InventoryGridGeometry(6, 4, left, top, cell_width, cell_height, gap_x, gap_y)
 
 
-def parse_grid_spec(spec: str) -> InventoryGridGeometry:
+def parse_grid_spec(spec: str, *, env_name: str = SCAN_GRID_ENV) -> InventoryGridGeometry:
     """Parse ``"cols,rows,left,top,cell_w,cell_h[,gap_x[,gap_y]]"``.
 
     Comma, semicolon and whitespace separators are accepted.  Raises
-    :class:`ValueError` with a message naming ``HAVVFRAME_SCAN_GRID`` for
-    malformed or invalid geometry.
+    :class:`ValueError` with a message naming ``env_name`` (default
+    ``HAVVFRAME_SCAN_GRID``) for malformed or invalid geometry.
     """
+    env_name = str(env_name or SCAN_GRID_ENV)
     if not isinstance(spec, str):
-        raise ValueError(f"{SCAN_GRID_ENV}: expected a comma-separated string")
+        raise ValueError(f"{env_name}: expected a comma-separated string")
     text = spec.strip()
     if not text:
         raise ValueError(
-            f"{SCAN_GRID_ENV}: empty spec; expected "
+            f"{env_name}: empty spec; expected "
             "'columns,rows,left,top,cell_width,cell_height[,gap_x[,gap_y]]'"
         )
     tokens = [token for token in re.split(r"[\s,;]+", text) if token]
     if not 6 <= len(tokens) <= 8:
         raise ValueError(
-            f"{SCAN_GRID_ENV}: expected 6..8 integers "
+            f"{env_name}: expected 6..8 integers "
             "'columns,rows,left,top,cell_width,cell_height[,gap_x[,gap_y]]', "
             f"got {len(tokens)} value(s) in {spec!r}"
         )
@@ -277,22 +278,24 @@ def parse_grid_spec(spec: str) -> InventoryGridGeometry:
         values = [int(token, 10) for token in tokens]
     except ValueError:
         raise ValueError(
-            f"{SCAN_GRID_ENV}: non-integer value in {spec!r}; expected integers only"
+            f"{env_name}: non-integer value in {spec!r}; expected integers only"
         ) from None
     values.extend([0] * (8 - len(values)))
     try:
         return InventoryGridGeometry(*values)
     except ValueError as exc:
-        raise ValueError(f"{SCAN_GRID_ENV}: {exc}") from None
+        raise ValueError(f"{env_name}: {exc}") from None
 
 
-def grid_from_env(environ: Optional[Mapping[str, str]] = None) -> Optional[InventoryGridGeometry]:
-    """Read and parse ``HAVVFRAME_SCAN_GRID``; ``None`` when unset/blank."""
+def grid_from_env(
+    environ: Optional[Mapping[str, str]] = None, *, env_name: str = SCAN_GRID_ENV
+) -> Optional[InventoryGridGeometry]:
+    """Read and parse ``env_name`` (default ``HAVVFRAME_SCAN_GRID``); unset -> None."""
     env = os.environ if environ is None else environ
-    raw = env.get(SCAN_GRID_ENV)
+    raw = env.get(env_name)
     if raw is None or not str(raw).strip():
         return None
-    return parse_grid_spec(str(raw))
+    return parse_grid_spec(str(raw), env_name=env_name)
 
 
 # --------------------------------------------------------------------------- candidates / results
