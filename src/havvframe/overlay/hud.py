@@ -80,6 +80,7 @@ __all__ = [
     "marks_color",
     "foreground_hwnd",
     "foreground_info",
+    "window_rect",
     "window_exstyle",
     "exstyle_checks",
     "window_from_point",
@@ -146,6 +147,8 @@ if IS_WINDOWS:
         ctypes.c_int, ctypes.c_int, ctypes.c_uint,
     ]
     _user32.GetForegroundWindow.restype = wintypes.HWND
+    _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    _user32.GetWindowRect.restype = wintypes.BOOL
     _user32.WindowFromPoint.restype = wintypes.HWND
     _user32.WindowFromPoint.argtypes = [wintypes.POINT]
     _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
@@ -230,6 +233,19 @@ def foreground_info() -> dict[str, Any]:
     except Exception:  # noqa: BLE001
         pass
     return info
+
+
+def window_rect(hwnd: int) -> Optional[tuple[int, int, int, int]]:
+    """Physical-pixel ``(left, top, right, bottom)`` rect of *hwnd*, or ``None``."""
+    if not IS_WINDOWS or not hwnd:
+        return None
+    try:
+        rect = wintypes.RECT()
+        if not _user32.GetWindowRect(wintypes.HWND(int(hwnd)), ctypes.byref(rect)):
+            return None
+        return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+    except Exception:  # noqa: BLE001 - unknown window geometry is not fatal
+        return None
 
 
 def window_from_point(x: int, y: int) -> int:

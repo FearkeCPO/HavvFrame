@@ -523,6 +523,51 @@ def test_foreground_helpers_are_safe(qapp):
         assert isinstance(window_from_point(0, 0), int)
 
 
+def test_window_rect_returns_none_without_a_window(qapp):
+    import havvframe.overlay.hud as hud
+
+    assert hud.window_rect(0) is None
+    if not hud.IS_WINDOWS:
+        assert hud.window_rect(4242) is None
+
+
+def test_window_rect_reads_physical_rect_and_handles_errors(monkeypatch):
+    import ctypes
+    from ctypes import wintypes
+
+    import havvframe.overlay.hud as hud
+
+    calls: list[int] = []
+
+    class _FakeUser32:
+        result = 1
+
+        def GetWindowRect(self, hwnd, rect_ptr):
+            calls.append(int(hwnd.value))
+            rect = ctypes.cast(rect_ptr, ctypes.POINTER(wintypes.RECT)).contents
+            rect.left, rect.top, rect.right, rect.bottom = -1920, 10, 0, 1090
+            return self.result
+
+    fake = _FakeUser32()
+    monkeypatch.setattr(hud, "IS_WINDOWS", True)
+    monkeypatch.setattr(hud, "_user32", fake, raising=False)
+    assert hud.window_rect(4242) == (-1920, 10, 0, 1090)
+    assert calls == [4242]
+    assert hud.window_rect(1) == (-1920, 10, 0, 1090)
+    assert calls == [4242, 1]
+
+    fake.result = 0  # GetWindowRect failed
+    assert hud.window_rect(4242) is None
+
+    def _boom(*_args):
+        raise OSError("GetWindowRect failed")
+
+    monkeypatch.setattr(fake, "GetWindowRect", _boom)
+    assert hud.window_rect(4242) is None
+    assert hud.window_rect(0) is None
+    assert len(calls) == 3  # hwnd=0 never reaches Win32
+
+
 def test_ref_plate_geometry_constant():
     assert REF_PLATE_HEIGHT == 132
     lay = ScreenLayout.for_size(2560, 1440)

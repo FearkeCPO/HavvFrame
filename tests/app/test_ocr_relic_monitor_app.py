@@ -182,10 +182,12 @@ def _install_worker_fakes(
     state = {
         "captures": 0, "scans": 0, "engines": [], "badges": [],
         "scan_kwargs": [], "capture_thread": "", "scan_thread": "",
+        "monitor_indices": [],
     }
 
-    def capture():
+    def capture(monitor_index: int = 1):
         state["captures"] += 1
+        state["monitor_indices"].append(monitor_index)
         state["capture_thread"] = threading.current_thread().name
         idx = min(state["captures"] - 1, len(frames) - 1)
         return frames[idx]
@@ -229,7 +231,7 @@ def test_relic_open_starts_relic_session_candidates_adapter_and_grid(
     created = _install_fake_worker(monkeypatch)
     fast_marker = object()
     text_marker = object()
-    monkeypatch.setattr(app_module, "capture_screen", lambda: _frame())
+    monkeypatch.setattr(app_module, "capture_screen", lambda monitor_index=1: _frame())
     monkeypatch.setattr(app_module, "create_ocr", lambda: fast_marker)
     monkeypatch.setattr(app_module, "_create_relic_text_ocr", lambda: text_marker)
     try:
@@ -244,7 +246,8 @@ def test_relic_open_starts_relic_session_candidates_adapter_and_grid(
         work = created[0]
         kwargs = work.kwargs
         assert kwargs["stop_event"] is app._ocr_monitor_stop
-        assert kwargs["capture"] is app_module.capture_screen
+        assert callable(kwargs["capture"])
+        assert kwargs["capture"] is not app_module.capture_screen
         assert kwargs["create_ocr"] is app_module.create_ocr
         assert kwargs["create_badge_ocr"] is app_module._create_relic_text_ocr
 
@@ -466,6 +469,76 @@ def test_real_worker_relic_pipeline_maps_summarizes_and_closes(
         qapp.processEvents()
         rows2 = app.ocr_store.observations("stack")
         assert len(rows2) == 1 and rows2[0]["qty"] == 18
+    finally:
+        app.shutdown()
+
+
+_MONITORS = [
+    {"left": -1920, "top": 0, "width": 4480, "height": 1440},  # 0: virtual union
+    {"left": 0, "top": 0, "width": 2560, "height": 1440},  # 1: primary
+    {"left": -1920, "top": 0, "width": 1920, "height": 1080},  # 2: left, negative x
+]
+
+
+def test_relic_monitor_capture_uses_monitor_with_foreground_game_window(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir)
+    _seed(app, {V10_BRONZE: 10})
+    state = _install_worker_fakes(monkeypatch, frames=[_frame()])
+    monkeypatch.setattr(app_module, "foreground_info", lambda: {
+        "name": "Warframe.x64.exe", "hwnd": 222,
+    })
+    monkeypatch.setattr(
+        app_module, "window_rect",
+        lambda hwnd: (-1920, 0, 0, 1080) if hwnd == 222 else None,
+    )
+    monkeypatch.setattr(app_module, "screen_monitors", lambda: list(_MONITORS))
+    try:
+        app._handle_ocr_monitor_ee_event(EELogEvent("relic_open", ""))
+        assert _wait_until(qapp, lambda: state["scans"] >= 1)
+        assert state["monitor_indices"] and set(state["monitor_indices"]) == {2}
+        app._handle_ocr_monitor_ee_event(EELogEvent("relic_close", ""))
+        assert _wait_until(qapp, lambda: bool(state["engines"] and state["engines"][0].closed))
+    finally:
+        app.shutdown()
+
+
+@pytest.mark.parametrize(
+    "geometry", ["missing_hwnd", "missing_rect", "rect_error", "monitors_error"]
+)
+def test_relic_monitor_capture_falls_back_to_primary_when_window_geometry_unknown(
+    temp_data_dir, qapp, monkeypatch, geometry
+):
+    app = _app(temp_data_dir)
+    _seed(app, {V10_BRONZE: 10})
+    state = _install_worker_fakes(monkeypatch, frames=[_frame()])
+    info = {"name": "Warframe.x64.exe", "hwnd": 222}
+    if geometry == "missing_hwnd":
+        info.pop("hwnd")
+    monkeypatch.setattr(app_module, "foreground_info", lambda: info)
+    if geometry == "missing_rect":
+        monkeypatch.setattr(app_module, "window_rect", lambda hwnd: None)
+    elif geometry == "rect_error":
+        def rect_error(hwnd):
+            raise OSError("GetWindowRect failed")
+
+        monkeypatch.setattr(app_module, "window_rect", rect_error)
+    else:
+        monkeypatch.setattr(app_module, "window_rect", lambda hwnd: (-1920, 0, 0, 1080))
+    if geometry == "monitors_error":
+        def monitors_error():
+            raise RuntimeError("mss failed")
+
+        monkeypatch.setattr(app_module, "screen_monitors", monitors_error)
+    else:
+        monkeypatch.setattr(app_module, "screen_monitors", lambda: list(_MONITORS))
+    try:
+        app._handle_ocr_monitor_ee_event(EELogEvent("relic_open", ""))
+        assert _wait_until(qapp, lambda: state["scans"] >= 1)
+        assert state["monitor_indices"] and set(state["monitor_indices"]) == {1}
+        app._handle_ocr_monitor_ee_event(EELogEvent("relic_close", ""))
+        assert _wait_until(qapp, lambda: bool(state["engines"] and state["engines"][0].closed))
     finally:
         app.shutdown()
 

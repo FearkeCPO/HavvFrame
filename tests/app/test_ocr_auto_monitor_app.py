@@ -112,12 +112,13 @@ def _install_monitor_fakes(
         "captures": 0, "scans": 0, "engines": [], "badges": [],
         "scan_candidates": None, "grid": None, "scan_ocr": None,
         "scan_badge": None, "capture_thread": "", "scan_thread": "",
-        "fg_calls": 0,
+        "fg_calls": 0, "monitor_indices": [],
     }
     fg = {"name": "Warframe.x64.exe" if foreground else "explorer.exe"}
 
-    def capture():
+    def capture(monitor_index: int = 1):
         state["captures"] += 1
+        state["monitor_indices"].append(monitor_index)
         state["capture_thread"] = threading.current_thread().name
         idx = min(state["captures"] - 1, len(frames) - 1)
         return frames[idx]
@@ -327,6 +328,98 @@ def test_monitor_foreground_gate_skips_capture_until_warframe_is_foreground(
         assert _wait_until(qapp, lambda: bool(state["engines"] and state["engines"][0].closed))
     finally:
         app.shutdown()
+
+
+_MONITORS = [
+    {"left": -1920, "top": 0, "width": 4480, "height": 1440},  # 0: virtual union
+    {"left": 0, "top": 0, "width": 2560, "height": 1440},  # 1: primary
+    {"left": -1920, "top": 0, "width": 1920, "height": 1080},  # 2: left, negative x
+]
+
+
+def test_monitor_capture_uses_monitor_with_foreground_game_window(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    state, _fg = _install_monitor_fakes(monkeypatch, frames=[_frame()])
+    monkeypatch.setattr(app_module, "foreground_info", lambda: {
+        "name": "Warframe.x64.exe", "hwnd": 222,
+    })
+    monkeypatch.setattr(
+        app_module, "window_rect",
+        lambda hwnd: (-1920, 0, 0, 1080) if hwnd == 222 else None,
+    )
+    monkeypatch.setattr(app_module, "screen_monitors", lambda: list(_MONITORS))
+    try:
+        _open_monitor(app)
+        assert _wait_until(qapp, lambda: state["scans"] >= 1)
+        assert state["monitor_indices"] and set(state["monitor_indices"]) == {2}
+        _close_monitor(app)
+        assert _wait_until(qapp, lambda: bool(state["engines"] and state["engines"][0].closed))
+    finally:
+        app.shutdown()
+
+
+@pytest.mark.parametrize(
+    "geometry", ["missing_hwnd", "missing_rect", "rect_error", "monitors_error"]
+)
+def test_monitor_capture_falls_back_to_primary_when_window_geometry_unknown(
+    temp_data_dir, qapp, monkeypatch, geometry
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    state, _fg = _install_monitor_fakes(monkeypatch, frames=[_frame()])
+    info = {"name": "Warframe.x64.exe", "hwnd": 222}
+    if geometry == "missing_hwnd":
+        info.pop("hwnd")
+    monkeypatch.setattr(app_module, "foreground_info", lambda: info)
+    if geometry == "missing_rect":
+        monkeypatch.setattr(app_module, "window_rect", lambda hwnd: None)
+    elif geometry == "rect_error":
+        def rect_error(hwnd):
+            raise OSError("GetWindowRect failed")
+
+        monkeypatch.setattr(app_module, "window_rect", rect_error)
+    else:
+        monkeypatch.setattr(app_module, "window_rect", lambda hwnd: (-1920, 0, 0, 1080))
+    if geometry == "monitors_error":
+        def monitors_error():
+            raise RuntimeError("mss failed")
+
+        monkeypatch.setattr(app_module, "screen_monitors", monitors_error)
+    else:
+        monkeypatch.setattr(app_module, "screen_monitors", lambda: list(_MONITORS))
+    try:
+        _open_monitor(app)
+        assert _wait_until(qapp, lambda: state["scans"] >= 1)
+        assert state["monitor_indices"] and set(state["monitor_indices"]) == {1}
+        _close_monitor(app)
+        assert _wait_until(qapp, lambda: bool(state["engines"] and state["engines"][0].closed))
+    finally:
+        app.shutdown()
+
+
+def test_monitor_capture_uses_primary_when_foreground_is_not_warframe(monkeypatch):
+    calls: list[int] = []
+    rect_calls: list[int] = []
+    monkeypatch.setattr(app_module, "foreground_info", lambda: {
+        "name": "explorer.exe", "hwnd": 222,
+    })
+
+    def window_rect(hwnd):
+        rect_calls.append(hwnd)
+        return (-1920, 0, 0, 1080)
+
+    monkeypatch.setattr(app_module, "window_rect", window_rect)
+    monkeypatch.setattr(app_module, "screen_monitors", lambda: list(_MONITORS))
+    monkeypatch.setattr(
+        app_module, "capture_screen",
+        lambda monitor_index=1: calls.append(monitor_index) or _frame(),
+    )
+    app_module._capture_ocr_monitor_frame()
+    assert calls == [1]
+    assert rect_calls == []  # a foreign window's monitor is never considered
 
 
 def test_monitor_late_frames_ignored_after_disable_and_mode_switch(

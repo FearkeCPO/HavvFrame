@@ -57,7 +57,7 @@ from .inventory.service import InventoryService
 from .market.account import MarketAccount, MarketAccountError, validate_orders_list
 from .market.client import MarketClient
 from .market.wf_order_store import WfOrderStore, sale_total
-from .overlay.hud import HudOverlay, foreground_info
+from .overlay.hud import HudOverlay, foreground_info, window_rect
 from .vision.inventory_scan import (
     InventoryScanResult,
     StackCandidate,
@@ -75,7 +75,12 @@ from .vision.inventory_relic_scan import (
 )
 from .vision.ocr import TesseractOcr, create_ocr
 from .vision.reward_parser import RewardRecognizer
-from .vision.screen import ScreenLayout, capture_screen
+from .vision.screen import (
+    ScreenLayout,
+    capture_screen,
+    monitor_index_for_rect,
+    screen_monitors,
+)
 
 log = logging.getLogger("havvframe.app")
 
@@ -121,6 +126,38 @@ def _create_relic_text_ocr() -> Optional[Any]:
     except Exception:  # noqa: BLE001 - optional engine, never fatal
         log.debug("relic text OCR unavailable", exc_info=True)
         return None
+
+
+def _is_warframe_info(info: Any) -> bool:
+    """True when a ``foreground_info()`` payload names the game process."""
+    try:
+        name = str(dict(info or {}).get("name") or "").strip().casefold()
+    except Exception:  # noqa: BLE001 - malformed foreground info is not the game
+        return False
+    return bool(name) and name == launcher.WARFRAME_EXE.strip().casefold()
+
+
+def _capture_ocr_monitor_frame() -> Any:
+    """Grab the monitor holding the foreground (game) window for the OCR monitor.
+
+    Any unknown geometry (no foreground window, no rect, no monitors, an mss
+    error) or a non-game foreground window falls back to the primary monitor.
+    Reward/scan captures keep using ``capture_screen()`` with its default
+    monitor and are not routed here.
+    """
+    monitor_index = 1
+    try:
+        info = foreground_info() or {}
+        if _is_warframe_info(info):
+            hwnd = int(dict(info).get("hwnd") or 0)
+            rect = window_rect(hwnd) if hwnd else None
+            if rect is not None:
+                monitor_index = monitor_index_for_rect(
+                    rect, screen_monitors(), fallback=1
+                )
+    except Exception:  # noqa: BLE001 - selection is best-effort; capture still needs to run
+        monitor_index = 1
+    return capture_screen(monitor_index=monitor_index)
 
 
 def ocr_attempt_rank(
@@ -2797,9 +2834,7 @@ class HavvFrameApp(QObject):
     @staticmethod
     def _warframe_is_foreground() -> bool:
         try:
-            info = foreground_info() or {}
-            name = str(dict(info).get("name") or "").strip().casefold()
-            return bool(name) and name == launcher.WARFRAME_EXE.strip().casefold()
+            return _is_warframe_info(foreground_info())
         except Exception:  # noqa: BLE001 - unknown foreground is not the game
             return False
 
@@ -2935,7 +2970,7 @@ class HavvFrameApp(QObject):
             worker = InventoryMonitorWorker(
                 stop_event=stop_event,
                 candidates=candidates,
-                capture=capture_screen,
+                capture=_capture_ocr_monitor_frame,
                 create_ocr=create_ocr,
                 create_badge_ocr=_create_badge_ocr,
                 scan=scan_inventory_stacks,
@@ -3068,7 +3103,7 @@ class HavvFrameApp(QObject):
             worker = InventoryMonitorWorker(
                 stop_event=stop_event,
                 candidates=candidates,
-                capture=capture_screen,
+                capture=_capture_ocr_monitor_frame,
                 create_ocr=create_ocr,
                 create_badge_ocr=_create_relic_text_ocr,
                 scan=relic_scan,

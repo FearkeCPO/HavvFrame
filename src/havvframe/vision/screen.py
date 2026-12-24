@@ -39,7 +39,9 @@ human-readable ``warning``; the recognizer then returns ``unknown`` cards
 """
 from __future__ import annotations
 
+import math
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Optional
 
@@ -62,6 +64,8 @@ __all__ = [
     "classify_aspect",
     "ScreenLayout",
     "capture_screen",
+    "screen_monitors",
+    "monitor_index_for_rect",
     "primary_screen_size",
     "resolve_ui_scale",
     "UiScaleInfo",
@@ -288,6 +292,80 @@ def primary_screen_size(monitor_index: int = 1) -> tuple[int, int]:
         idx = monitor_index if 0 <= monitor_index < len(monitors) else 1
         mon = monitors[idx]
         return int(mon["width"]), int(mon["height"])
+
+
+def screen_monitors() -> list[dict[str, int]]:
+    """Snapshot of mss monitors: index 0 is the virtual desktop, 1..N physical."""
+    import mss
+
+    with mss.mss() as sct:
+        return [dict(mon) for mon in sct.monitors]
+
+
+def _finite_number(value: object) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def monitor_index_for_rect(
+    rect: object,
+    monitors: object,
+    fallback: int = 1,
+) -> int:
+    """Pick the mss monitor index that should be captured for a window rect.
+
+    ``rect`` is ``(left, top, right, bottom)`` in physical pixels and
+    ``monitors`` is the mss list (index 0 is the virtual union and is skipped).
+    The monitor with the largest intersection area wins; ties prefer the
+    closest monitor centre and then the lowest index.  An unknown/malformed
+    rect, a missing/empty monitor list, malformed monitor entries or no
+    overlap at all all fall back to ``fallback`` (the primary monitor).
+    """
+    if not isinstance(rect, (list, tuple)) or len(rect) != 4:
+        return fallback
+    if not isinstance(monitors, (list, tuple)):
+        return fallback
+    left, top, right, bottom = (_finite_number(value) for value in rect)
+    if left is None or top is None or right is None or bottom is None:
+        return fallback
+    if right <= left or bottom <= top:
+        return fallback
+    centre_x, centre_y = (left + right) / 2.0, (top + bottom) / 2.0
+    best_key: Optional[tuple[float, float, int]] = None
+    best_index = fallback
+    for index, monitor in enumerate(monitors):
+        if index == 0 or not isinstance(monitor, Mapping):
+            continue
+        try:
+            raw = (monitor["left"], monitor["top"], monitor["width"], monitor["height"])
+        except (KeyError, TypeError):
+            continue
+        m_left, m_top, m_width, m_height = (
+            _finite_number(value) for value in raw
+        )
+        if m_left is None or m_top is None or m_width is None or m_height is None:
+            continue
+        if m_width <= 0 or m_height <= 0:
+            continue
+        overlap_w = min(right, m_left + m_width) - max(left, m_left)
+        overlap_h = min(bottom, m_top + m_height) - max(top, m_top)
+        if overlap_w <= 0 or overlap_h <= 0:
+            continue
+        area = overlap_w * overlap_h
+        distance = (
+            (centre_x - (m_left + m_width / 2.0)) ** 2
+            + (centre_y - (m_top + m_height / 2.0)) ** 2
+        )
+        key = (-area, distance, index)
+        if best_key is None or key < best_key:
+            best_key = key
+            best_index = index
+    return best_index
 
 
 def capture_screen(monitor_index: int = 1) -> Image.Image:
