@@ -478,6 +478,8 @@ class HavvFrameApp(QObject):
             "kind": "", "skipped_count": 0,
             "total": 0, "changed_count": 0, "conflict_count": 0,
             "last_seen": None, "last_summary": "",
+            "last_auto_applied": 0, "last_auto_targets": {},
+            "last_auto_revision": None,
         }
         #: Stage 8: the one currently open manual stack-reconcile session (single-use).
         self._stack_reconcile_session: Optional[str] = None
@@ -2332,6 +2334,92 @@ class HavvFrameApp(QObject):
         self._stack_reconcile_session = None
         return True
 
+    @staticmethod
+    def _stack_changed_targets(
+        expected_rows: Mapping[str, Any], targets: Mapping[str, Any]
+    ) -> dict[str, int]:
+        """Only positive targets that actually differ from the token snapshot."""
+        confirmed: dict[str, int] = {}
+        for raw_ref, raw_qty in targets.items():
+            if isinstance(raw_qty, bool):
+                continue
+            try:
+                target_qty = int(raw_qty)
+            except (TypeError, ValueError):
+                continue
+            if target_qty <= 0:
+                continue
+            ref = str(raw_ref)
+            old = expected_rows.get(raw_ref)
+            if old is None:
+                old = expected_rows.get(ref)
+            if isinstance(old, bool):
+                old = None
+            try:
+                old_qty = int(old) if old is not None else None
+            except (TypeError, ValueError):
+                old_qty = None
+            if old_qty is not None and old_qty == target_qty:
+                continue
+            confirmed[ref] = target_qty
+        return confirmed
+
+    def _reconcile_stack_apply(
+        self, token: Any, targets: Any, *, detail: str
+    ) -> dict[str, Any]:
+        """Shared optimistic-concurrency apply for manual and automatic paths.
+
+        The ledger transaction and its expected-rows/event_hi/revision/epoch
+        checks are the same for both callers.  This helper never touches
+        ``_stack_reconcile_session``, UI signals or the observation store;
+        callers own those side effects.  On success returns
+        ``{"ok": True, "result": ...}``; otherwise the manual-commit shape with
+        ``ok=False``, ``conflict`` and a safe ``error`` text.
+        """
+        stale = {
+            "ok": False,
+            "conflict": True,
+            "error": "Сессия сверки устарела — обновите и проверьте снова",
+        }
+        if not isinstance(token, Mapping):
+            return stale
+        if not isinstance(targets, Mapping):
+            return {"ok": False, "conflict": False, "error": "Неверный список количеств"}
+        expected_rows = token.get("rows")
+        if not isinstance(expected_rows, Mapping):
+            return {"ok": False, "conflict": False, "error": "Повреждённый токен сверки"}
+        try:
+            result = self.ledger.reconcile_stack(
+                expected_rows,
+                targets,
+                token.get("event_hi"),
+                detail=detail,
+                session_id=str(token.get("session_id") or ""),
+                revision=token.get("revision", 0),
+                epoch=token.get("epoch"),
+            )
+        except StackReconcileConflict as exc:
+            return {"ok": False, "conflict": True, "error": str(exc) or stale["error"]}
+        except StackReconcileError as exc:
+            return {"ok": False, "conflict": False, "error": str(exc) or "Сверка отклонена"}
+        except Exception as exc:  # noqa: BLE001
+            log.warning("stack reconcile commit failed: %s", type(exc).__name__)
+            return {
+                "ok": False,
+                "conflict": False,
+                "error": f"Не удалось применить сверку: {type(exc).__name__}",
+            }
+        return {"ok": True, "conflict": False, "result": dict(result)}
+
+    def _refresh_after_stack_reconcile(self) -> None:
+        try:
+            self._apply_inventory_view()  # emits inventory_changed + status_changed
+        except Exception:  # noqa: BLE001
+            try:
+                self.status_changed.emit()
+            except Exception:  # noqa: BLE001
+                pass
+
     def stack_reconcile_commit(self, token: Any, targets: Any) -> dict[str, Any]:
         """Apply a reviewed draft to the stack section (single-use token).
 
@@ -2364,34 +2452,17 @@ class HavvFrameApp(QObject):
         expected_rows = token.get("rows")
         if not isinstance(expected_rows, Mapping):
             return {"ok": False, "conflict": False, "error": "Повреждённый токен сверки"}
-        try:
-            result = self.ledger.reconcile_stack(
-                expected_rows,
-                targets,
-                token.get("event_hi"),
-                detail="ручная сверка стеков",
-                session_id=sid,
-                revision=token.get("revision", 0),
-                epoch=token.get("epoch"),
-            )
-        except StackReconcileConflict as exc:
-            return {"ok": False, "conflict": True, "error": str(exc) or stale["error"]}
-        except StackReconcileError as exc:
-            return {"ok": False, "conflict": False, "error": str(exc) or "Сверка отклонена"}
-        except Exception as exc:  # noqa: BLE001
-            log.warning("stack reconcile commit failed: %s", type(exc).__name__)
+        outcome = self._reconcile_stack_apply(
+            token, targets, detail="ручная сверка стеков"
+        )
+        if not outcome.get("ok"):
             return {
                 "ok": False,
-                "conflict": False,
-                "error": f"Не удалось применить сверку: {type(exc).__name__}",
+                "conflict": bool(outcome.get("conflict")),
+                "error": str(outcome.get("error") or stale["error"]),
             }
-        try:
-            self._apply_inventory_view()  # emits inventory_changed + status_changed
-        except Exception:  # noqa: BLE001
-            try:
-                self.status_changed.emit()
-            except Exception:  # noqa: BLE001
-                pass
+        result = outcome["result"]
+        self._refresh_after_stack_reconcile()
         checked = int(result.get("checked_count") or 0)
         changed = int(result.get("changed_count") or 0)
         self.notice.emit(
@@ -2400,29 +2471,7 @@ class HavvFrameApp(QObject):
         # Stage 19B: confirm OCR observations only for refs whose accepted target
         # actually differs from the token rows (positive targets only; a conflict
         # ref left at the current value is never marked as applied).
-        confirmed_targets: dict[str, int] = {}
-        for raw_ref, raw_qty in targets.items():
-            if isinstance(raw_qty, bool):
-                continue
-            try:
-                target_qty = int(raw_qty)
-            except (TypeError, ValueError):
-                continue
-            if target_qty <= 0:
-                continue
-            ref = str(raw_ref)
-            old = expected_rows.get(raw_ref)
-            if old is None:
-                old = expected_rows.get(ref)
-            if isinstance(old, bool):
-                old = None
-            try:
-                old_qty = int(old) if old is not None else None
-            except (TypeError, ValueError):
-                old_qty = None
-            if old_qty is not None and old_qty == target_qty:
-                continue
-            confirmed_targets[ref] = target_qty
+        confirmed_targets = self._stack_changed_targets(expected_rows, targets)
         self._confirm_ocr_monitor_observations(confirmed_targets)
         return {
             "ok": True,
@@ -2588,10 +2637,30 @@ class HavvFrameApp(QObject):
         """Whether the opt-in automatic OCR inventory monitor is enabled."""
         return bool(getattr(self.config, "ocr_auto_monitor", False))
 
+    def ocr_auto_apply_enabled(self) -> bool:
+        """Whether reliable OCR observations are applied automatically (stage 21)."""
+        return bool(getattr(self.config, "ocr_auto_apply", True))
+
+    def set_ocr_auto_apply_enabled(self, enabled: bool) -> None:
+        """Persist the automatic-application flag (only used by monitor sessions)."""
+        enabled = bool(enabled)
+        if self.ocr_auto_apply_enabled() == enabled:
+            return
+        self.config.ocr_auto_apply = enabled
+        self._persist_config()
+        self._emit_ocr_monitor_changed()
+        self.notice.emit(
+            "Автоматическое применение OCR-наблюдений: "
+            + ("включено" if enabled else "выключено")
+        )
+        self.status_changed.emit()
+
     def ocr_monitor_status(self) -> dict[str, Any]:
         """Copy of the latest monitor state/summary (persists across page reloads)."""
         status = dict(self._ocr_monitor_status)
+        status["last_auto_targets"] = dict(status.get("last_auto_targets") or {})
         status["enabled"] = self.ocr_auto_monitor_enabled()
+        status["auto_apply"] = self.ocr_auto_apply_enabled()
         return status
 
     def set_ocr_auto_monitor_enabled(self, enabled: bool) -> None:
@@ -2665,10 +2734,12 @@ class HavvFrameApp(QObject):
             return
         if ev.kind == "inventory_open":
             # Switching screens: a relic session belongs to the relic screen,
-            # never to the stack inventory.  Existing stack-on-stack behaviour
-            # (repeated open is a no-op) remains unchanged.
+            # never to the stack inventory.  Ending that relic screen normally
+            # announces its summary (and may auto-apply reliable observations)
+            # before the stack session starts.  Existing stack-on-stack
+            # behaviour (repeated open is a no-op) remains unchanged.
             if self._ocr_monitor_active and self._ocr_monitor_kind == "relic":
-                self._stop_ocr_monitor_session(announce=False)
+                self._stop_ocr_monitor_session(announce=True)
             self._start_ocr_monitor_session()
         elif ev.kind == "inventory_close":
             self._stop_ocr_monitor_session(announce=True)
@@ -3009,16 +3080,39 @@ class HavvFrameApp(QObject):
                 if self._ocr_monitor_kind == "relic"
                 else "OCR-инвентарь: не удалось вычислить сводку наблюдений."
             )
-            self._ocr_monitor_status["last_summary"] = text
+            self._ocr_monitor_status.update({
+                "last_summary": text,
+                "last_auto_applied": 0,
+                "last_auto_targets": {},
+                "last_auto_revision": None,
+            })
             self._emit_ocr_monitor_changed()
             if not self._shutdown:
                 self.error.emit(text)
             return
-        self._apply_ocr_monitor_summary_status(summary)
-        text = self._ocr_monitor_summary_text(summary, self._ocr_monitor_kind)
-        self._ocr_monitor_status["last_summary"] = text
+        # Stage 21: an announced normal end (inventory_close / relic_close /
+        # relic->stack switch) is the only place where reliable accumulated
+        # observations may be applied to LedgerX automatically.  Silent stops
+        # (reset/disable/mode switch/shutdown) never call this path.
+        auto_applied = 0
+        if (
+            not self._shutdown
+            and self.ocr_auto_apply_enabled()
+            and self.inventory_mode() == "ledgerx"
+            and not self._stack_reconcile_session
+            and not self._ocr_monitor_active
+        ):
+            auto_applied = self._auto_apply_ocr_observations()
+            if auto_applied:
+                refreshed = self._compute_ocr_monitor_summary()
+                if refreshed is not None:
+                    summary = refreshed
+        text = self._set_ocr_monitor_summary_status(
+            summary, auto_applied=auto_applied
+        )
         payload = dict(summary)
         payload["text"] = text
+        payload["auto_applied"] = auto_applied
         self._emit_ocr_monitor_changed()
         if not self._shutdown:
             self.ocr_monitor_summary.emit(payload)
@@ -3050,9 +3144,28 @@ class HavvFrameApp(QObject):
             "last_seen": summary.get("last_seen"),
         })
 
+    def _set_ocr_monitor_summary_status(
+        self, summary: Mapping[str, Any], *, auto_applied: int = 0
+    ) -> str:
+        """Store summary counters/auto bookkeeping and the matching text."""
+        self._apply_ocr_monitor_summary_status(summary)
+        if auto_applied > 0:
+            self._ocr_monitor_status["last_auto_applied"] = int(auto_applied)
+        else:
+            self._ocr_monitor_status.update({
+                "last_auto_applied": 0,
+                "last_auto_targets": {},
+                "last_auto_revision": None,
+            })
+        text = self._ocr_monitor_summary_text(
+            summary, self._ocr_monitor_kind, auto_applied=auto_applied
+        )
+        self._ocr_monitor_status["last_summary"] = text
+        return text
+
     @staticmethod
     def _ocr_monitor_summary_text(
-        summary: Mapping[str, Any], kind: str = "stack"
+        summary: Mapping[str, Any], kind: str = "stack", *, auto_applied: int = 0
     ) -> str:
         def count(key: str) -> int:
             try:
@@ -3063,6 +3176,15 @@ class HavvFrameApp(QObject):
         changed = count("changed_count")
         conflicts = count("conflict_count")
         prefix = "OCR-реликвии" if kind == "relic" else "OCR-инвентарь"
+        if auto_applied > 0:
+            head = f"{prefix}: авто-обновлено {auto_applied} строк"
+            if changed <= 0 and conflicts <= 0:
+                return head + "."
+            return (
+                head
+                + f"; осталось изменений {changed}, спорных {conflicts} — "
+                "«Сверить стеки»."
+            )
         if changed <= 0 and conflicts <= 0:
             return f"{prefix}: новых изменений нет."
         return (
@@ -3149,10 +3271,7 @@ class HavvFrameApp(QObject):
         summary = self._compute_ocr_monitor_summary()
         if summary is None:
             return
-        self._apply_ocr_monitor_summary_status(summary)
-        self._ocr_monitor_status["last_summary"] = self._ocr_monitor_summary_text(
-            summary, self._ocr_monitor_kind
-        )
+        self._set_ocr_monitor_summary_status(summary)
         self._emit_ocr_monitor_changed()
 
     def _ocr_relic_base_to_tiers(self) -> dict[str, tuple[str, ...]]:
@@ -3255,26 +3374,110 @@ class HavvFrameApp(QObject):
         self._emit_ocr_monitor_changed()
         self.error.emit(text)
 
-    def _confirm_ocr_monitor_observations(self, changed_targets: Mapping[str, int]) -> None:
+    def _confirm_ocr_monitor_observations(
+        self, changed_targets: Mapping[str, int], *, auto_applied: int = 0
+    ) -> int:
         """After a successful reconcile: confirm only the truly changed refs."""
         if not changed_targets:
-            return
+            return 0
         try:
             updated = self.ocr_store.confirm_applied(
                 dict(changed_targets), section="stack"
             )
         except Exception as exc:  # noqa: BLE001
             log.warning("OCR observation confirm failed: %s", type(exc).__name__)
-            return
+            return 0
         if not updated:
-            return
+            return 0
         summary = self._compute_ocr_monitor_summary()
         if summary is not None:
-            self._apply_ocr_monitor_summary_status(summary)
-            self._ocr_monitor_status["last_summary"] = self._ocr_monitor_summary_text(
-                summary, self._ocr_monitor_kind
+            self._set_ocr_monitor_summary_status(
+                summary, auto_applied=auto_applied
             )
         self._emit_ocr_monitor_changed()
+        return int(updated)
+
+    def _auto_apply_ocr_observations(self) -> int:
+        """Apply reliable OCR observations after an announced session end.
+
+        Main-thread only.  Reads a fresh read-only stack token, selects targets
+        with :meth:`OcrObservationStore.auto_apply_targets` and commits them
+        through the same optimistic-concurrency path as the manual dialog
+        (`expected_rows`/`event_hi`/`revision`/`epoch` are checked by
+        ``ledger.reconcile_stack``).  It never touches
+        ``_stack_reconcile_session``: an open manual dialog makes this a no-op
+        and observations remain for that dialog or a later session.  On success
+        only the refs whose quantity actually differs from the token snapshot
+        are confirmed in the observation store.  A stale token or any ledger/DB
+        error leaves observations unconfirmed.  Returns the number of applied
+        refs (0 when skipped, nothing eligible, or failed).
+        """
+        self._ocr_monitor_status.update({
+            "last_auto_applied": 0,
+            "last_auto_targets": {},
+            "last_auto_revision": None,
+        })
+        if (
+            self._shutdown
+            or not self.ocr_auto_monitor_enabled()
+            or not self.ocr_auto_apply_enabled()
+        ):
+            return 0
+        if self.inventory_mode() != "ledgerx":
+            return 0
+        if self._stack_reconcile_session:
+            log.info("OCR auto-apply deferred: manual stack reconcile session is open")
+            return 0
+        if self._ocr_monitor_active:
+            return 0
+        try:
+            token = self.ledger.stack_reconcile_token()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("OCR auto-apply token failed: %s", type(exc).__name__)
+            return 0
+        if not isinstance(token, Mapping):
+            return 0
+        rows = token.get("rows")
+        if not isinstance(rows, Mapping):
+            return 0
+        try:
+            targets = self.ocr_store.auto_apply_targets(rows, section="stack")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("OCR auto-apply target selection failed: %s", type(exc).__name__)
+            return 0
+        if not isinstance(targets, Mapping) or not targets:
+            return 0
+        outcome = self._reconcile_stack_apply(
+            token, targets, detail="OCR-монитор (авто)"
+        )
+        if not outcome.get("ok"):
+            log.warning(
+                "OCR auto-apply skipped (%s): %s",
+                "conflict" if outcome.get("conflict") else "error",
+                str(outcome.get("error") or "unknown"),
+            )
+            return 0
+        result = outcome.get("result")
+        if not isinstance(result, Mapping):
+            result = {}
+        confirmed_targets = self._stack_changed_targets(rows, targets)
+        if not confirmed_targets:
+            return 0
+        self._refresh_after_stack_reconcile()
+        updated = self._confirm_ocr_monitor_observations(
+            confirmed_targets, auto_applied=len(confirmed_targets)
+        )
+        if updated <= 0:
+            log.warning(
+                "OCR auto-apply: observations were not confirmed after ledger update"
+            )
+        self._ocr_monitor_status.update({
+            "last_auto_applied": len(confirmed_targets),
+            "last_auto_targets": dict(confirmed_targets),
+            "last_auto_revision": result.get("revision"),
+        })
+        self._emit_ocr_monitor_changed()
+        return len(confirmed_targets)
 
     # ------------------------------------------------------------------ Stage 9: manual upgrade/ranks reconcile
     def _upgrade_rows_meta(self, rows: Mapping[str, Any]) -> list[dict[str, Any]]:

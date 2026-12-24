@@ -10,9 +10,10 @@ from PIL import Image, ImageDraw
 
 import havvframe.app as app_module
 from havvframe.app import HavvFrameApp
-from havvframe.core.config import AppConfig, load_config
+from havvframe.core.config import AppConfig, load_config, save_config
 from havvframe.core.models import InventorySnapshot
 from havvframe.game.ee_log import EELogEvent
+from havvframe.inventory.ledger import StackReconcileConflict
 from havvframe.vision.inventory_scan import (
     InventoryScanResult,
     ScanSuggestion,
@@ -27,10 +28,13 @@ REF_C = "/Lotus/Types/Items/MiscItems/OcrMonC"
 REF_ABSENT = "/Lotus/Types/Items/MiscItems/OcrMonAbsent"
 
 
-def _app(data_dir, *, monitor: bool = False, mode: str = "ledgerx") -> HavvFrameApp:
+def _app(
+    data_dir, *, monitor: bool = False, mode: str = "ledgerx", auto_apply: bool = True
+) -> HavvFrameApp:
     cfg = AppConfig(
         inventory_mode=mode,
         ocr_auto_monitor=monitor,
+        ocr_auto_apply=auto_apply,
         overlay_enabled=False,
         inventory_source="off",
         ee_log_path=str(Path(data_dir) / "test-ee.log"),
@@ -153,6 +157,36 @@ def _open_monitor(app: HavvFrameApp) -> None:
 
 def _close_monitor(app: HavvFrameApp) -> None:
     app._handle_ocr_monitor_ee_event(EELogEvent("inventory_close", ""))
+
+
+def _install_idle_worker(monkeypatch):
+    """Replace the real monitor worker: no captures, no OCR, no threads."""
+    created = []
+
+    class _IdleWorker:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.ran = False
+            created.append(self)
+
+        def run(self):
+            self.ran = True
+
+    monkeypatch.setattr(app_module, "InventoryMonitorWorker", _IdleWorker)
+    return created
+
+
+def _record_session(app: HavvFrameApp, observations: dict[str, int]) -> str:
+    """Open a stack monitor session, record one observation per ref, close it."""
+    _open_monitor(app)
+    sid = str(app.ocr_monitor_status().get("session_id") or "")
+    assert sid
+    for ref, qty in observations.items():
+        app.ocr_store.record_observation(
+            "stack", ref, int(qty), session_id=sid, raw_name="engine"
+        )
+    _close_monitor(app)
+    return sid
 
 
 # --------------------------------------------------------------------------- monitor session (worker)
@@ -544,7 +578,7 @@ def test_inventory_page_persistent_ocr_monitor_label_states(temp_data_dir, qapp)
         app._ocr_monitor_status.update({"active": True, "enabled": True})
         app.ocr_monitor_changed.emit()
         qapp.processEvents()
-        assert label.text() == "OCR-монитор: идёт наблюдение…"
+        assert label.text() == "OCR-инвентарь: идёт наблюдение…"
 
         app._ocr_monitor_status.update({
             "active": False, "enabled": True, "changed_count": 2,
@@ -562,7 +596,33 @@ def test_inventory_page_persistent_ocr_monitor_label_states(temp_data_dir, qapp)
         })
         app.ocr_monitor_changed.emit()
         qapp.processEvents()
-        assert label.text() == "OCR-монитор: новых изменений нет"
+        assert label.text() == "OCR-инвентарь: новых изменений нет"
+
+        # Stage 21: the persistent label reflects an automatic apply; remaining
+        # conflicts keep pointing to the manual dialog.
+        app._ocr_monitor_status.update({
+            "changed_count": 0, "conflict_count": 1, "last_auto_applied": 1,
+            "last_summary": "OCR-инвентарь: авто-обновлено 1 строк.",
+        })
+        app.ocr_monitor_changed.emit()
+        qapp.processEvents()
+        assert label.text() == (
+            "OCR-инвентарь: авто-обновлено 1 строк; осталось изменений 0, "
+            "спорных 1 — «Сверить стеки»"
+        )
+        app._ocr_monitor_status.update({
+            "conflict_count": 0, "last_summary": "OCR-инвентарь: авто-обновлено 1 строк.",
+        })
+        app.ocr_monitor_changed.emit()
+        qapp.processEvents()
+        assert label.text() == "OCR-инвентарь: авто-обновлено 1 строк"
+        app._ocr_monitor_status.update({
+            "last_auto_applied": 0,
+            "last_summary": "OCR-инвентарь: новых изменений нет.",
+        })
+        app.ocr_monitor_changed.emit()
+        qapp.processEvents()
+        assert label.text() == "OCR-инвентарь: новых изменений нет"
 
         app.set_inventory_mode("alecaframe")
         qapp.processEvents()
@@ -764,4 +824,436 @@ def test_commit_clears_a_conflict_when_user_applies_a_changed_target(
         assert status["changed_count"] == 0
         assert status["conflict_count"] == 0
     finally:
+        app.shutdown()
+
+
+# --------------------------------------------------------------------------- stage 21: auto-apply
+def test_auto_apply_after_two_announced_sessions_updates_ledger_confirms_and_notifies(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    created = _install_idle_worker(monkeypatch)
+    notices: list[str] = []
+    summaries: list[dict] = []
+    changed: list[object] = []
+    app.notice.connect(notices.append)
+    app.ocr_monitor_summary.connect(summaries.append)
+    app.inventory_changed.connect(changed.append)
+    try:
+        _record_session(app, {REF_A: 9})
+        assert len(created) == 1
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        assert app.ocr_monitor_status()["last_auto_applied"] == 0
+        assert "изменений 1, спорных 0" in app.ocr_monitor_status()["last_summary"]
+        # One session is never enough, even though the summary already shows it.
+        assert app.ocr_store.observations("stack")[0]["seen_sessions"] == 1
+
+        _open_monitor(app)
+        sid2 = str(app.ocr_monitor_status()["session_id"])
+        assert sid2 and sid2 != app.ocr_store.observations("stack")[0]["last_session"]
+        app.ocr_store.record_observation(
+            "stack", REF_A, 9, session_id=sid2, raw_name="engine"
+        )
+        before_token = app.ledger.stack_reconcile_token()
+        assert len(created) == 2
+        changed.clear()
+        _close_monitor(app)
+
+        assert app.ledger.state()["stack"] == {REF_A: 9}
+        assert changed, "normal stack reconcile refreshes the live inventory view"
+        status = app.ocr_monitor_status()
+        assert status["last_auto_applied"] == 1
+        assert status["last_auto_targets"] == {REF_A: 9}
+        assert status["last_auto_revision"] == before_token["revision"] + 1
+        assert status["changed_count"] == 0 and status["conflict_count"] == 0
+        assert status["last_summary"].startswith("OCR-инвентарь: авто-обновлено 1 строк")
+        assert notices[-1] == status["last_summary"]
+        assert summaries[-1]["text"] == status["last_summary"]
+        assert summaries[-1]["auto_applied"] == 1
+
+        row = app.ocr_store.observations("stack")[0]
+        assert row["qty"] == 9 and row["conflict"] == 0
+        assert row["seen_sessions"] == 1 and row["seen_count"] == 1
+        assert row["alt_qty"] is None and row["last_session"] == ""
+        event = app.db.query_one(
+            "SELECT * FROM ledger_events WHERE section='stack' AND ref=? "
+            "ORDER BY id DESC LIMIT 1",
+            (REF_A,),
+        )
+        assert event["delta"] == 7 and event["detail"] == "OCR-монитор (авто)"
+        assert event["resolved"] == 1
+        confirmation = app.ledger.stack_reconcile_status()
+        assert confirmation["changed_count"] == 1
+        assert confirmation["revision"] == before_token["revision"] + 1
+
+        opened = app.stack_reconcile_open()
+        assert opened is not None and opened["ok"] is True
+        assert opened["ocr_prefill"] == {}
+        assert opened["ocr_conflicts"] == []
+        assert opened["ocr_summary"]["changed_count"] == 0
+        assert app.ledger.state()["stack"] == {REF_A: 9}
+    finally:
+        app.shutdown()
+
+
+def test_auto_apply_disabled_keeps_ledger_unchanged_and_manual_prefill_works(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True, auto_apply=False)
+    _seed(app, {REF_A: 2})
+    _install_idle_worker(monkeypatch)
+    notices: list[str] = []
+    app.notice.connect(notices.append)
+    try:
+        assert app.ocr_auto_apply_enabled() is False
+        _record_session(app, {REF_A: 9})
+        last_sid = _record_session(app, {REF_A: 9})
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        status = app.ocr_monitor_status()
+        assert status["last_auto_applied"] == 0
+        assert status["last_auto_targets"] == {}
+        assert "изменений 1, спорных 0" in status["last_summary"]
+        row = app.ocr_store.observations("stack")[0]
+        assert row["qty"] == 9 and row["conflict"] == 0
+        assert row["seen_sessions"] == 2 and row["last_session"] == last_sid
+        assert notices[-1] == status["last_summary"]
+
+        opened = app.stack_reconcile_open()
+        assert opened is not None and opened["ok"] is True
+        assert opened["ocr_prefill"] == {REF_A: 9}
+        result = app.stack_reconcile_commit(opened["token"], {REF_A: 9})
+        assert result["ok"] is True and result["changed_count"] == 1
+        assert app.ledger.state()["stack"] == {REF_A: 9}
+    finally:
+        app.shutdown()
+
+
+def test_auto_apply_skips_ambiguous_conflict_and_implausible_outlier(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 3, REF_B: 2})
+    _install_idle_worker(monkeypatch)
+    try:
+        # Both A values have two distinct sessions each -> ambiguous conflict.
+        app.ocr_store.record_observation("stack", REF_A, 5, session_id="seed-s1")
+        app.ocr_store.record_observation("stack", REF_A, 5, session_id="seed-s2")
+        app.ocr_store.record_observation("stack", REF_A, 7, session_id="seed-s1")
+        app.ocr_store.record_observation("stack", REF_A, 7, session_id="seed-s2")
+        # B is clean and two-session, but 2 -> 201 is OCR-like noise.
+        app.ocr_store.record_observation("stack", REF_B, 201, session_id="seed-s1")
+        app.ocr_store.record_observation("stack", REF_B, 201, session_id="seed-s2")
+        row_a = next(
+            r for r in app.ocr_store.observations("stack") if r["ref"] == REF_A
+        )
+        assert row_a["conflict"] == 1
+        assert row_a["seen_sessions"] == 2 and row_a["alt_sessions"] == 2
+
+        # A normal announced session end triggers the automatic selection pass.
+        _record_session(app, {})
+
+        assert app.ledger.state()["stack"] == {REF_A: 3, REF_B: 2}
+        status = app.ocr_monitor_status()
+        assert status["last_auto_applied"] == 0
+        assert status["last_auto_targets"] == {}
+        assert status["changed_count"] == 1 and status["conflict_count"] == 1
+        assert "изменений 1, спорных 1" in status["last_summary"]
+        rows = {r["ref"]: r for r in app.ocr_store.observations("stack")}
+        assert rows[REF_A]["conflict"] == 1
+        assert rows[REF_A]["qty"] == 5 and rows[REF_A]["alt_qty"] == 7
+        assert rows[REF_A]["seen_sessions"] == 2 and rows[REF_A]["alt_sessions"] == 2
+        assert rows[REF_B]["conflict"] == 0 and rows[REF_B]["seen_sessions"] == 2
+        assert rows[REF_B]["qty"] == 201
+    finally:
+        app.shutdown()
+
+
+def test_auto_apply_defers_when_manual_stack_reconcile_session_is_open(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    _install_idle_worker(monkeypatch)
+    try:
+        _record_session(app, {REF_A: 9})
+        _open_monitor(app)
+        sid2 = str(app.ocr_monitor_status()["session_id"])
+        app.ocr_store.record_observation(
+            "stack", REF_A, 9, session_id=sid2, raw_name="engine"
+        )
+        opened = app.stack_reconcile_open()
+        assert opened is not None and opened["ok"] is True
+        assert opened["ocr_prefill"] == {REF_A: 9}
+        manual_sid = app._stack_reconcile_session
+        assert manual_sid
+
+        _close_monitor(app)
+        assert app._stack_reconcile_session == manual_sid  # auto path never consumed it
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        assert app.ocr_monitor_status()["last_auto_applied"] == 0
+        row = app.ocr_store.observations("stack")[0]
+        assert row["qty"] == 9 and row["conflict"] == 0
+        assert row["seen_sessions"] == 2
+
+        result = app.stack_reconcile_commit(opened["token"], {REF_A: 9})
+        assert result["ok"] is True and result["changed_count"] == 1
+        assert app.ledger.state()["stack"] == {REF_A: 9}
+        assert app.ocr_monitor_status()["conflict_count"] == 0
+        assert app.ocr_store.observations("stack")[0]["qty"] == 9
+    finally:
+        app.shutdown()
+
+
+def test_auto_apply_stale_token_conflict_leaves_observations_unconfirmed(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2, REF_B: 5})
+    _install_idle_worker(monkeypatch)
+    try:
+        _record_session(app, {REF_A: 9})
+        original = app.ocr_store.auto_apply_targets
+        raced = {"done": False}
+        conflicts: list[str] = []
+        real_reconcile = app.ledger.reconcile_stack
+
+        def recording_reconcile(*args, **kwargs):
+            try:
+                return real_reconcile(*args, **kwargs)
+            except StackReconcileConflict as exc:
+                conflicts.append(str(exc))
+                raise
+
+        monkeypatch.setattr(app.ledger, "reconcile_stack", recording_reconcile)
+
+        def racing_targets(rows, **kwargs):
+            targets = original(rows, **kwargs)
+            assert targets == {REF_A: 9}
+            if not raced["done"]:
+                raced["done"] = True
+                # Simulate another writer changing the book after the token read.
+                snap = InventorySnapshot()
+                snap.stacks = {REF_A: 2, REF_B: 6}
+                snap.platinum = 1
+                app.ledger.apply_snapshot(snap, "race", ts=20.0)
+            return targets
+
+        monkeypatch.setattr(app.ocr_store, "auto_apply_targets", racing_targets)
+        _open_monitor(app)
+        sid2 = str(app.ocr_monitor_status()["session_id"])
+        app.ocr_store.record_observation(
+            "stack", REF_A, 9, session_id=sid2, raw_name="engine"
+        )
+        before = app.ocr_store.observations("stack")
+        _close_monitor(app)
+
+        assert raced["done"] is True
+        assert conflicts, "the stale token must fail the optimistic check"
+        assert app.ledger.state()["stack"] == {REF_A: 2, REF_B: 6}
+        status = app.ocr_monitor_status()
+        assert status["last_auto_applied"] == 0
+        assert status["last_auto_targets"] == {}
+        assert "изменений 1, спорных 0" in status["last_summary"]
+        after = app.ocr_store.observations("stack")
+        assert after[0]["qty"] == 9 and after[0]["conflict"] == 0
+        assert after[0]["seen_sessions"] == 2
+        assert after[0]["first_seen"] == before[0]["first_seen"]
+        assert after[0]["last_seen"] == before[0]["last_seen"]
+    finally:
+        app.shutdown()
+
+
+def test_auto_apply_ledger_error_is_swallowed_and_keeps_observations(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    _install_idle_worker(monkeypatch)
+    try:
+        _record_session(app, {REF_A: 9})
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("ledger offline")
+
+        monkeypatch.setattr(app.ledger, "reconcile_stack", boom)
+        _open_monitor(app)
+        sid2 = str(app.ocr_monitor_status()["session_id"])
+        app.ocr_store.record_observation(
+            "stack", REF_A, 9, session_id=sid2, raw_name="engine"
+        )
+        before = app.ocr_store.observations("stack")
+        _close_monitor(app)
+
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        status = app.ocr_monitor_status()
+        assert status["last_auto_applied"] == 0
+        assert "изменений 1, спорных 0" in status["last_summary"]
+        after = app.ocr_store.observations("stack")
+        assert after[0]["qty"] == 9 and after[0]["conflict"] == 0
+        assert after[0]["seen_sessions"] == 2
+        assert after[0]["last_seen"] == before[0]["last_seen"]
+    finally:
+        app.shutdown()
+
+
+@pytest.mark.parametrize("action", ["reset", "disable", "mode"])
+def test_auto_apply_never_runs_on_silent_session_stops(
+    temp_data_dir, qapp, monkeypatch, action
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    created = _install_idle_worker(monkeypatch)
+    notices: list[str] = []
+    app.notice.connect(notices.append)
+    try:
+        # Eligible observations are already accumulated before the silent stop.
+        app.ocr_store.record_observation("stack", REF_A, 9, session_id="seed-s1")
+        app.ocr_store.record_observation("stack", REF_A, 9, session_id="seed-s2")
+        _open_monitor(app)
+        assert len(created) == 1 and app._ocr_monitor_active is True
+        if action == "reset":
+            app._handle_ocr_monitor_ee_event(EELogEvent("reset", "rotated"))
+        elif action == "disable":
+            app.set_ocr_auto_monitor_enabled(False)
+        else:
+            app.set_inventory_mode("alecaframe")
+        assert app._ocr_monitor_active is False
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        assert app.ocr_monitor_status()["last_auto_applied"] == 0
+        row = app.ocr_store.observations("stack")[0]
+        assert row["qty"] == 9 and row["conflict"] == 0
+        assert row["seen_sessions"] == 2
+        assert not any("авто-обновлено" in n for n in notices)
+    finally:
+        app.shutdown()
+
+
+def test_auto_apply_partial_result_reports_remaining_conflicts(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2, REF_B: 3})
+    _install_idle_worker(monkeypatch)
+    notices: list[str] = []
+    app.notice.connect(notices.append)
+    try:
+        # A is clean and two-session; both B values have two sessions each,
+        # making the B conflict ambiguous (it must stay untouched).
+        app.ocr_store.record_observation("stack", REF_A, 9, session_id="seed-s1")
+        app.ocr_store.record_observation("stack", REF_A, 9, session_id="seed-s2")
+        app.ocr_store.record_observation("stack", REF_B, 5, session_id="seed-s1")
+        app.ocr_store.record_observation("stack", REF_B, 5, session_id="seed-s2")
+        app.ocr_store.record_observation("stack", REF_B, 7, session_id="seed-s1")
+        app.ocr_store.record_observation("stack", REF_B, 7, session_id="seed-s2")
+        row_b = next(
+            r for r in app.ocr_store.observations("stack") if r["ref"] == REF_B
+        )
+        assert row_b["conflict"] == 1
+        assert row_b["seen_sessions"] == 2 and row_b["alt_sessions"] == 2
+
+        _record_session(app, {})
+
+        assert app.ledger.state()["stack"] == {REF_A: 9, REF_B: 3}
+        status = app.ocr_monitor_status()
+        assert status["last_auto_applied"] == 1
+        assert status["last_auto_targets"] == {REF_A: 9}
+        assert status["changed_count"] == 0 and status["conflict_count"] == 1
+        assert status["last_summary"] == (
+            "OCR-инвентарь: авто-обновлено 1 строк; осталось изменений 0, "
+            "спорных 1 — «Сверить стеки»."
+        )
+        assert notices[-1] == status["last_summary"]
+        rows = {r["ref"]: r for r in app.ocr_store.observations("stack")}
+        assert rows[REF_A]["qty"] == 9 and rows[REF_A]["conflict"] == 0
+        assert rows[REF_A]["seen_sessions"] == 1
+        assert rows[REF_B]["conflict"] == 1
+        assert rows[REF_B]["qty"] == 5 and rows[REF_B]["alt_qty"] == 7
+    finally:
+        app.shutdown()
+
+
+def test_ocr_auto_apply_config_default_getter_setter_and_persistence(temp_data_dir, tmp_path):
+    assert AppConfig().ocr_auto_apply is True
+    app = _app(temp_data_dir, monitor=False)
+    try:
+        assert app.ocr_auto_apply_enabled() is True
+        assert app.config.ocr_auto_apply is True
+        app.set_ocr_auto_apply_enabled(False)
+        assert app.ocr_auto_apply_enabled() is False
+        assert app.config.ocr_auto_apply is False
+        assert load_config().ocr_auto_apply is False
+        app.set_ocr_auto_apply_enabled(False)  # idempotent
+        app.set_ocr_auto_apply_enabled(True)
+        assert app.ocr_auto_apply_enabled() is True
+        assert load_config().ocr_auto_apply is True
+        assert app.ocr_monitor_status()["auto_apply"] is True
+    finally:
+        app.shutdown()
+
+    # Old config without the key -> default ON; strings are coerced; invalid -> ON.
+    path = tmp_path / "old.json"
+    path.write_text('{"inventory_mode": "alecaframe"}', encoding="utf-8")
+    assert load_config(path).ocr_auto_apply is True
+    path.write_text('{"ocr_auto_apply": "off"}', encoding="utf-8")
+    assert load_config(path).ocr_auto_apply is False
+    path.write_text('{"ocr_auto_apply": "maybe"}', encoding="utf-8")
+    assert load_config(path).ocr_auto_apply is True
+    cfg = AppConfig(ocr_auto_apply=False)
+    save_config(cfg, path)
+    assert load_config(path).ocr_auto_apply is False
+
+
+def test_settings_ocr_auto_apply_checkbox_syncs_default_and_is_gated(
+    temp_data_dir, qapp
+):
+    from havvframe.ui.pages_misc import SettingsPage
+
+    app = _app(temp_data_dir, monitor=True, mode="ledgerx")
+    widget = SettingsPage(app, None)
+    widget.resize(1000, 800)
+    widget.show()
+    widget.set_tab("ledger")
+    qapp.processEvents()
+    try:
+        cb = widget._ocr_auto_apply_cb
+        assert cb.isChecked() is True  # default ON
+        assert cb.isEnabled() is True
+        tip = cb.toolTip().casefold()
+        assert "двух" in tip and "сесси" in tip and "сверить стеки" in tip
+        assert "3" in tip and "10" in tip
+
+        cb.setChecked(False)
+        qapp.processEvents()
+        assert app.ocr_auto_apply_enabled() is False
+        assert app.config.ocr_auto_apply is False
+        assert load_config().ocr_auto_apply is False
+
+        app.set_ocr_auto_apply_enabled(True)
+        widget.sync_from_config()
+        qapp.processEvents()
+        assert cb.isChecked() is True
+
+        app.set_ocr_auto_monitor_enabled(False)
+        widget.sync_from_config()
+        qapp.processEvents()
+        assert cb.isEnabled() is False
+        assert "монитор" in widget._ocr_auto_apply_hint.text().casefold()
+        assert cb.isChecked() is True  # the stored preference is not lost
+
+        app.set_ocr_auto_monitor_enabled(True)
+        app.set_inventory_mode("alecaframe")
+        widget.sync_from_config()
+        qapp.processEvents()
+        assert cb.isEnabled() is False
+        assert "LedgerX" in widget._ocr_auto_apply_hint.text()
+        app.set_inventory_mode("ledgerx")
+        widget.sync_from_config()
+        qapp.processEvents()
+        assert cb.isEnabled() is True
+        assert widget._ocr_auto_apply_hint.text() == ""
+    finally:
+        widget.hide()
+        widget.deleteLater()
+        qapp.processEvents()
         app.shutdown()

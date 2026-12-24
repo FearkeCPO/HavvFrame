@@ -1460,9 +1460,10 @@ class SettingsPage(QWidget):
         self._ocr_auto_monitor_cb.setChecked(False)
         self._ocr_auto_monitor_cb.setToolTip(
             "Фоновый OCR-монитор стеков и реликвий LedgerX: при открытии инвентаря "
-            "или экрана реликвий Warframe снимает только изменившиеся кадры, копит "
-            "наблюдения и подставляет их в «Сверить стеки». Работает только в LedgerX; "
-            "изменения применяются только после подтверждения."
+            "или экрана реликвий Warframe снимает только изменившиеся кадры и копит "
+            "наблюдения. Надёжные наблюдения (две разные сессии, правдоподобное "
+            "количество) могут применяться автоматически; спорные и неоднозначные — "
+            "вручную в «Сверить стеки». Работает только в LedgerX."
         )
         self._ocr_auto_monitor_cb.toggled.connect(self._on_ocr_auto_monitor_toggled)
         l.addWidget(_check_row(self._ocr_auto_monitor_cb))
@@ -1470,6 +1471,25 @@ class SettingsPage(QWidget):
         self._ocr_auto_monitor_hint.setObjectName("hint")
         self._ocr_auto_monitor_hint.setWordWrap(True)
         l.addWidget(self._ocr_auto_monitor_hint)
+
+        # Stage 21: apply only reliable OCR observations automatically (on by
+        # default; meaningful only while the monitor is enabled in LedgerX).
+        self._ocr_auto_apply_cb = QCheckBox(
+            "Автоматически применять надёжные OCR-наблюдения"
+        )
+        self._ocr_auto_apply_cb.setChecked(True)
+        self._ocr_auto_apply_cb.setToolTip(
+            "После обычного закрытия экрана инвентаря или реликвий применяет к LedgerX "
+            "только наблюдения, подтверждённые минимум в двух разных сессиях и "
+            "правдоподобные по количеству (не более чем в 3 раза + 10). Спорные и "
+            "неоднозначные строки не применяются — их можно сверить в «Сверить стеки»."
+        )
+        self._ocr_auto_apply_cb.toggled.connect(self._on_ocr_auto_apply_toggled)
+        l.addWidget(_check_row(self._ocr_auto_apply_cb))
+        self._ocr_auto_apply_hint = QLabel("")
+        self._ocr_auto_apply_hint.setObjectName("hint")
+        self._ocr_auto_apply_hint.setWordWrap(True)
+        l.addWidget(self._ocr_auto_apply_hint)
 
         self._aleca_status_label = QLabel("")
         self._aleca_status_label.setObjectName("hint")
@@ -1921,11 +1941,35 @@ class SettingsPage(QWidget):
         if monitor_hint is not None:
             monitor_hint.setText(
                 "LedgerX: стеки и реликвии; отслеживание работает только при открытом "
-                "инвентаре или экране реликвий Warframe; найденные изменения применяются "
-                "вручную через «Сверить стеки»."
+                "инвентаре или экране реликвий Warframe; надёжные наблюдения за две "
+                "сессии применяются автоматически (если включено), спорные — вручную "
+                "через «Сверить стеки»."
                 if mode == "ledgerx"
                 else "Доступно только в режиме встроенного учёта LedgerX."
             )
+        auto_apply_on = bool(getattr(cfg, "ocr_auto_apply", True))
+        auto_apply_fn = getattr(self._controller, "ocr_auto_apply_enabled", None)
+        if callable(auto_apply_fn):
+            try:
+                auto_apply_on = bool(auto_apply_fn())
+            except Exception:  # noqa: BLE001
+                pass
+        auto_apply_cb = getattr(self, "_ocr_auto_apply_cb", None)
+        if auto_apply_cb is not None:
+            self._set_cb(auto_apply_cb, auto_apply_on)
+            auto_apply_cb.setEnabled(mode == "ledgerx" and monitor_on)
+        auto_apply_hint = getattr(self, "_ocr_auto_apply_hint", None)
+        if auto_apply_hint is not None:
+            if mode != "ledgerx":
+                auto_apply_hint.setText(
+                    "Доступно только в режиме встроенного учёта LedgerX."
+                )
+            elif not monitor_on:
+                auto_apply_hint.setText(
+                    "Доступно при включённом автоматическом OCR-мониторе."
+                )
+            else:
+                auto_apply_hint.setText("")
 
         aleca = health.get("alecaframe") or {}
         st = str(aleca.get("state") or "")
@@ -2352,6 +2396,15 @@ class SettingsPage(QWidget):
 
     def _on_ocr_auto_monitor_toggled(self, checked: bool) -> None:
         fn = getattr(self._controller, "set_ocr_auto_monitor_enabled", None)
+        if callable(fn):
+            try:
+                fn(bool(checked))
+            except Exception:  # noqa: BLE001
+                pass
+        self._refresh_ledger_status()
+
+    def _on_ocr_auto_apply_toggled(self, checked: bool) -> None:
+        fn = getattr(self._controller, "set_ocr_auto_apply_enabled", None)
         if callable(fn):
             try:
                 fn(bool(checked))

@@ -555,7 +555,12 @@ def test_inventory_page_ocr_label_uses_relic_wording():
     ) == "OCR-реликвии: изменений 2, спорных 1 — «Сверить стеки»"
     assert InventoryPage._ocr_monitor_label_text(
         {"active": True, "kind": "stack"}
-    ) == "OCR-монитор: идёт наблюдение…"
+    ) == "OCR-инвентарь: идёт наблюдение…"
+    assert InventoryPage._ocr_monitor_label_text(
+        {"active": False, "kind": "relic", "changed_count": 0,
+         "conflict_count": 0, "last_auto_applied": 1,
+         "last_summary": "OCR-реликвии: авто-обновлено 1 строк."}
+    ) == "OCR-реликвии: авто-обновлено 1 строк"
 
 
 def test_overlay_handler_ignores_relic_screen_kinds(temp_data_dir, qapp, monkeypatch):
@@ -631,5 +636,59 @@ def test_relic_conflict_observation_is_excluded_from_prefill(
         assert opened["ocr_prefill"] == {}
         assert opened["ocr_conflicts"] == [V10_BRONZE]
         assert app.ledger.state()["stack"][V10_BRONZE] == 10
+    finally:
+        app.shutdown()
+
+
+def test_relic_single_tier_auto_applies_after_two_sessions_multi_tier_stays_skipped(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir)
+    _seed(app, {T9_BRONZE: 3, V10_BRONZE: 10, V10_SILVER: 4})
+    created = _install_fake_worker(monkeypatch)
+    notices: list[str] = []
+    app.notice.connect(notices.append)
+    try:
+        for index in (1, 2):
+            app._handle_ocr_monitor_ee_event(EELogEvent("relic_open", ""))
+            assert _wait_until(qapp, lambda n=index: len(created) >= n)
+            token = app._ocr_monitor_token
+            app._handle_ocr_monitor_frame(
+                token,
+                _multi_result([("Lith T9", 12), ("Meso V10", 18)]),
+            )
+            rows = app.ocr_store.observations("stack")
+            # The single-owned-tier base maps to T9_BRONZE; the two-owned-tier
+            # Meso V10 base is skipped on every frame and never observed.
+            assert [r["ref"] for r in rows] == [T9_BRONZE]
+            assert rows[0]["qty"] == 12 and rows[0]["seen_sessions"] == index
+            assert app.ocr_monitor_status()["skipped_count"] == 1
+            assert app.ledger.state()["stack"][T9_BRONZE] == 3  # no write mid-session
+
+            app._handle_ocr_monitor_ee_event(EELogEvent("relic_close", ""))
+            if index == 1:
+                assert app.ledger.state()["stack"][T9_BRONZE] == 3  # one session: skip
+                assert app.ocr_monitor_status()["last_auto_applied"] == 0
+                assert notices[-1].startswith("OCR-реликвии: изменений 1")
+            else:
+                assert app.ledger.state()["stack"][T9_BRONZE] == 12
+                assert app.ocr_monitor_status()["last_auto_applied"] == 1
+
+        assert app.ledger.state()["stack"] == {
+            T9_BRONZE: 12, V10_BRONZE: 10, V10_SILVER: 4,
+        }
+        status = app.ocr_monitor_status()
+        assert status["kind"] == "relic" and status["active"] is False
+        assert status["last_auto_targets"] == {T9_BRONZE: 12}
+        assert status["total"] == 1 and status["changed_count"] == 0
+        assert status["conflict_count"] == 0
+        assert status["last_summary"].startswith("OCR-реликвии: авто-обновлено 1 строк")
+        assert notices[-1] == status["last_summary"]
+        assert [r["ref"] for r in app.ocr_store.observations("stack")] == [T9_BRONZE]
+        row = app.ocr_store.observations("stack")[0]
+        assert row["qty"] == 12 and row["conflict"] == 0 and row["seen_sessions"] == 1
+        opened = app.stack_reconcile_open()
+        assert opened is not None and opened["ok"] is True
+        assert opened["ocr_prefill"] == {} and opened["ocr_conflicts"] == []
     finally:
         app.shutdown()

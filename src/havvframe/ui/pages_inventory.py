@@ -1506,7 +1506,7 @@ class InventoryPage(QWidget):
 
     @staticmethod
     def _ocr_monitor_label_text(status: dict[str, Any]) -> str:
-        prefix = "OCR-реликвии" if str(status.get("kind") or "") == "relic" else "OCR-монитор"
+        prefix = "OCR-реликвии" if str(status.get("kind") or "") == "relic" else "OCR-инвентарь"
         if bool(status.get("active")):
             return f"{prefix}: идёт наблюдение…"
         try:
@@ -1520,6 +1520,20 @@ class InventoryPage(QWidget):
             "остановлен" in low or "не удалось" in low or "нет положительных строк" in low
         ):
             return last
+        raw_auto = status.get("last_auto_applied")
+        auto_applied = (
+            raw_auto
+            if isinstance(raw_auto, int) and not isinstance(raw_auto, bool) and raw_auto > 0
+            else 0
+        )
+        if auto_applied > 0:
+            text = f"{prefix}: авто-обновлено {auto_applied} строк"
+            if changed > 0 or conflicts > 0:
+                text += (
+                    f"; осталось изменений {changed}, спорных {conflicts} — "
+                    "«Сверить стеки»"
+                )
+            return text
         if changed > 0 or conflicts > 0:
             return (
                 f"{prefix}: изменений {changed}, спорных {conflicts} — "
@@ -1553,11 +1567,19 @@ class InventoryPage(QWidget):
         label.setText(text)
         label.setVisible(bool(text))
         if text:
-            label.setToolTip(
-                "OCR-монитор только копит наблюдения в отдельной таблице и ничего "
-                "не меняет в LedgerX автоматически. Подтвердите количества в "
-                "«Сверить стеки»."
-            )
+            if bool(status.get("auto_apply", True)):
+                label.setToolTip(
+                    "OCR-монитор копит наблюдения в отдельной таблице. Надёжные "
+                    "наблюдения (две разные сессии, правдоподобное количество) "
+                    "применяются к LedgerX автоматически после закрытия экрана; "
+                    "спорные и неоднозначные подтвердите в «Сверить стеки»."
+                )
+            else:
+                label.setToolTip(
+                    "OCR-монитор только копит наблюдения в отдельной таблице и ничего "
+                    "не меняет в LedgerX автоматически. Подтвердите количества в "
+                    "«Сверить стеки»."
+                )
 
     def _disconnect_ocr_monitor_signal(self) -> None:
         sig = getattr(self, "_ocr_monitor_signal", None)
