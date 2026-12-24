@@ -30,6 +30,22 @@ def _kinds(events):
         ("10500.010 Script [Info]: InventoryTest.lua: DBG: HudVis 1", "inventory_open", ""),
         ("10500.100 Script [Info]: InventoryTest.lua: DBG: HudVis 0", "inventory_close", ""),
         ("!10500.100 Script [Info]: InventoryTest.lua: DBG: HudVis 0", "inventory_close", ""),
+        # Stage 20B: strict relic screen (ThemedProjectionManager) open/close.
+        ("10520.000 Script [Info]: ThemedProjectionManager.lua: PopulateInventoryGrid", "relic_open", ""),
+        ("!10520.000 Script [Info]: ThemedProjectionManager.lua: PopulateInventoryGrid", "relic_open", ""),
+        ("10520.100 Script [Info]: Created /Lotus/Interface/TopMenu.swf", "relic_close", ""),
+        ("10520.110 Script [Info]: Created /Lotus/Interface/EpisodeStatus.swf", "relic_close", ""),
+        # Only the exact PopulateInventoryGrid line opens; other projection lines and
+        # other interfaces/Created screens do not.
+        ("10520.010 Script [Info]: ThemedProjectionManager.lua: PopulateInventoryGridEnd", None, ""),
+        ("10520.020 Script [Info]: ThemedProjectionManager.lua: LoadingComplete", None, ""),
+        ("10520.030 Script [Info]: ThemedProjectionManager.lua: LoadingCompleteEnd", None, ""),
+        ("10520.040 Script [Info]: ThemedProjectionManager.lua: PopulateInventoryGrid extra", None, ""),
+        ("10520.050 Script [Info]: wrapper ThemedProjectionManager.lua: PopulateInventoryGrid", None, ""),
+        ("10520.060 Script [Info]: Created /Lotus/Interface/ThemedProjectionManager.swf", None, ""),
+        ("10520.070 Script [Info]: Created /Lotus/Interface/InventoryTest.swf", None, ""),
+        ("10520.080 Script [Info]: FocusManager.lua: Created /Lotus/Interface/TopMenu.swf", None, ""),
+        ("10520.090 Script [Info]: Created /Lotus/Interface/EpisodeStatus.swf extra", None, ""),
         # FocusManager HudVis and the Selecting Enemies mode are NOT inventory markers.
         ("10500.020 Script [Info]: FocusManager.lua: DBG: HudVis 1", None, ""),
         ("10500.020 Script [Info]: FocusManager.lua: DBG: HudVis 0", None, ""),

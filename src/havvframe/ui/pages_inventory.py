@@ -1506,8 +1506,9 @@ class InventoryPage(QWidget):
 
     @staticmethod
     def _ocr_monitor_label_text(status: dict[str, Any]) -> str:
+        prefix = "OCR-реликвии" if str(status.get("kind") or "") == "relic" else "OCR-монитор"
         if bool(status.get("active")):
-            return "OCR-монитор: идёт наблюдение…"
+            return f"{prefix}: идёт наблюдение…"
         try:
             changed = int(status.get("changed_count") or 0)
             conflicts = int(status.get("conflict_count") or 0)
@@ -1521,13 +1522,13 @@ class InventoryPage(QWidget):
             return last
         if changed > 0 or conflicts > 0:
             return (
-                f"OCR-монитор: изменений {changed}, спорных {conflicts} — "
+                f"{prefix}: изменений {changed}, спорных {conflicts} — "
                 "«Сверить стеки»"
             )
         if last:
-            return "OCR-монитор: новых изменений нет"
+            return f"{prefix}: новых изменений нет"
         if bool(status.get("enabled")):
-            return "OCR-монитор: ждёт открытия инвентаря…"
+            return f"{prefix}: ждёт открытия инвентаря…"
         return ""
 
     def _update_ocr_monitor_label(self) -> None:

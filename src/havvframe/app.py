@@ -66,6 +66,13 @@ from .vision.inventory_scan import (
     grid_from_env,
     scan_inventory_stacks,
 )
+from .vision.inventory_relic_scan import (
+    RelicCandidate,
+    coerce_relic_candidates,
+    default_relic_grid,
+    relic_grid_from_env,
+    scan_inventory_relics,
+)
 from .vision.ocr import TesseractOcr, create_ocr
 from .vision.reward_parser import RewardRecognizer
 from .vision.screen import ScreenLayout, capture_screen
@@ -77,6 +84,12 @@ log = logging.getLogger("havvframe.app")
 SCAN_CAPTURE_DELAY_S = 0.5
 #: Automatic OCR monitor: pause between captures while the inventory is open.
 OCR_MONITOR_POLL_INTERVAL_S = 0.35
+_RELIC_TIER_RU = {
+    "Intact": "Неповреждённая",
+    "Exceptional": "Исключительная",
+    "Flawless": "Безупречная",
+    "Radiant": "Сияющая",
+}
 
 
 def _create_badge_ocr() -> Optional[Any]:
@@ -92,6 +105,21 @@ def _create_badge_ocr() -> Optional[Any]:
         return TesseractOcr(psm="10")
     except Exception:  # noqa: BLE001 - optional engine, never fatal
         log.debug("inventory badge OCR unavailable", exc_info=True)
+        return None
+
+
+def _create_relic_text_ocr() -> Optional[Any]:
+    """Best-effort Tesseract engine (PSM 6) for relic name/code OCR.
+
+    Relic screens need full-cell text/code OCR; the monitor worker supplies this
+    engine as the "badge" slot (kept alive for the session, closed in finally).
+    """
+    try:
+        if not TesseractOcr.is_available():
+            return None
+        return TesseractOcr(psm="6")
+    except Exception:  # noqa: BLE001 - optional engine, never fatal
+        log.debug("relic text OCR unavailable", exc_info=True)
         return None
 
 
@@ -444,8 +472,10 @@ class HavvFrameApp(QObject):
         self._ocr_monitor_token = 0
         self._ocr_monitor_session_id = ""
         self._ocr_monitor_seq = 0
+        self._ocr_monitor_kind = ""
         self._ocr_monitor_status: dict[str, Any] = {
             "active": False, "enabled": False, "session_id": "", "token": 0,
+            "kind": "", "skipped_count": 0,
             "total": 0, "changed_count": 0, "conflict_count": 0,
             "last_seen": None, "last_summary": "",
         }
@@ -746,7 +776,7 @@ class HavvFrameApp(QObject):
     def _handle_ee_event(self, ev: EELogEvent, source: str = "file") -> None:
         if self._shutdown or ev is None:
             return
-        if ev.kind in ("inventory_open", "inventory_close"):
+        if ev.kind in ("inventory_open", "inventory_close", "relic_open", "relic_close"):
             # Stage 19B: the dedicated OCR-monitor watcher owns these events; the
             # relic overlay path/state machine must not react to them.
             return
@@ -2165,6 +2195,7 @@ class HavvFrameApp(QObject):
         """Enrich the stack map with catalog names/categories (unknown refs never fail)."""
         refs = list(rows)
         catalog: dict[str, dict[str, Any]] = {}
+        relic_catalog: dict[str, dict[str, Any]] = {}
         try:
             for start in range(0, len(refs), 400):
                 chunk = refs[start:start + 400]
@@ -2177,17 +2208,49 @@ class HavvFrameApp(QObject):
                     tuple(chunk),
                 ):
                     catalog.setdefault(str(r.get("game_ref") or ""), r)
+                for r in self.db.query(
+                    "SELECT r.uid AS uid, r.base_name AS base_name, r.tier AS tier, "
+                    "i.ru_name AS ru_name, i.en_name AS en_name "
+                    "FROM relics r LEFT JOIN items i ON i.game_ref = substr(r.uid, 1, "
+                    "length(r.uid) - length(CASE r.tier WHEN 'Intact' THEN 'Bronze' "
+                    "WHEN 'Exceptional' THEN 'Silver' WHEN 'Flawless' THEN 'Gold' "
+                    "WHEN 'Radiant' THEN 'Platinum' ELSE '' END)) "
+                    f"WHERE r.uid IN ({marks})",
+                    tuple(chunk),
+                ):
+                    relic_catalog[str(r.get("uid") or "")] = r
         except Exception:  # noqa: BLE001
             log.debug("stack reconcile catalog lookup failed", exc_info=True)
         out: list[dict[str, Any]] = []
         for ref, qty in rows.items():
-            info = catalog.get(str(ref)) or {}
+            ref_s = str(ref)
+            relic = relic_catalog.get(ref_s)
+            if relic:
+                tier = str(relic.get("tier") or "").strip()
+                tier_ru = _RELIC_TIER_RU.get(tier, tier)
+                base_name = str(relic.get("base_name") or "").strip()
+                base_ru = str(relic.get("ru_name") or "").strip()
+                base_en = str(relic.get("en_name") or "").strip()
+                base_display = base_ru or base_en or base_name or ref_s
+                display_name = (
+                    f"{base_display} · {tier_ru}" if tier_ru else base_display
+                )
+                out.append({
+                    "ref": ref_s,
+                    "name": display_name,
+                    "en_name": base_en,
+                    "category": "relic",
+                    "qty": int(qty),
+                    "known": bool(base_ru or base_en or base_name),
+                })
+                continue
+            info = catalog.get(ref_s) or {}
             ru = info.get("ru_name")
             en = info.get("en_name")
             out.append(
                 {
-                    "ref": str(ref),
-                    "name": self._stack_row_display_name(str(ref), ru, en),
+                    "ref": ref_s,
+                    "name": self._stack_row_display_name(ref_s, ru, en),
                     "en_name": str(en or ""),
                     "category": str(info.get("category") or ""),
                     "qty": int(qty),
@@ -2601,9 +2664,22 @@ class HavvFrameApp(QObject):
         if self._shutdown or not isinstance(ev, EELogEvent):
             return
         if ev.kind == "inventory_open":
+            # Switching screens: a relic session belongs to the relic screen,
+            # never to the stack inventory.  Existing stack-on-stack behaviour
+            # (repeated open is a no-op) remains unchanged.
+            if self._ocr_monitor_active and self._ocr_monitor_kind == "relic":
+                self._stop_ocr_monitor_session(announce=False)
             self._start_ocr_monitor_session()
         elif ev.kind == "inventory_close":
             self._stop_ocr_monitor_session(announce=True)
+        elif ev.kind == "relic_open":
+            if self._ocr_monitor_should_watch():
+                if self._ocr_monitor_active:
+                    self._stop_ocr_monitor_session(announce=False)
+                self._start_ocr_monitor_session(kind="relic")
+        elif ev.kind == "relic_close":
+            if self._ocr_monitor_active and self._ocr_monitor_kind == "relic":
+                self._stop_ocr_monitor_session(announce=True)
         elif ev.kind == "reset":
             self._stop_ocr_monitor_session(announce=False)
 
@@ -2679,10 +2755,15 @@ class HavvFrameApp(QObject):
         except ValueError:
             return ()
 
-    def _start_ocr_monitor_session(self) -> None:
-        """Begin a monitor session while InventoryTest is open (main thread)."""
+    def _start_ocr_monitor_session(self, kind: str = "stack") -> None:
+        """Begin a monitor session while an OCR-screened UI is open (main thread)."""
+        if kind == "relic":
+            self._start_ocr_relic_monitor_session()
+            return
         if not self._ocr_monitor_should_watch() or self._ocr_monitor_active:
             return
+        self._ocr_monitor_kind = "stack"
+        self._ocr_monitor_status["kind"] = "stack"
         try:
             token = self.ledger.stack_reconcile_token()
         except Exception as exc:  # noqa: BLE001
@@ -2696,6 +2777,7 @@ class HavvFrameApp(QObject):
             self._ocr_monitor_status["last_summary"] = (
                 "OCR-инвентарь: в LedgerX нет положительных строк стеков."
             )
+            self._ocr_monitor_status["kind"] = "stack"
             self._emit_ocr_monitor_changed()
             return
         self._ocr_monitor_token += 1
@@ -2711,6 +2793,8 @@ class HavvFrameApp(QObject):
             "enabled": True,
             "session_id": session_id,
             "token": scan_token,
+            "kind": "stack",
+            "skipped_count": 0,
         })
         self._emit_ocr_monitor_changed()
 
@@ -2759,6 +2843,139 @@ class HavvFrameApp(QObject):
         self._ocr_monitor_thread = thread
         thread.start()
 
+    def _build_ocr_relic_candidates(self) -> tuple[RelicCandidate, ...]:
+        """Read-only relic base_name candidates with localized RU/EN aliases."""
+        try:
+            rows = self.db.query(
+                "SELECT r.base_name AS base_name, i.ru_name AS ru_name, i.en_name AS en_name "
+                "FROM relics r LEFT JOIN items i ON i.game_ref = substr(r.uid, 1, "
+                "length(r.uid) - length(CASE r.tier WHEN 'Intact' THEN 'Bronze' "
+                "WHEN 'Exceptional' THEN 'Silver' WHEN 'Flawless' THEN 'Gold' "
+                "WHEN 'Radiant' THEN 'Platinum' ELSE '' END))"
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("OCR relic candidates query failed: %s", type(exc).__name__)
+            return ()
+        names: dict[str, list[str]] = {}
+        for row in rows or []:
+            if not isinstance(row, Mapping):
+                continue
+            base = str(row.get("base_name") or "").strip()
+            if not base:
+                continue
+            entry = names.setdefault(base, ["", ""])
+            ru = str(row.get("ru_name") or "").strip()
+            en = str(row.get("en_name") or "").strip()
+            if not entry[0] and ru:
+                entry[0] = ru
+            if not entry[1] and en:
+                entry[1] = en
+        out: list[RelicCandidate] = []
+        for base, (ru, en) in names.items():
+            name = ru or en or base
+            aliases: list[str] = []
+            for alias in (en, base):
+                if alias and alias != name and alias not in aliases:
+                    aliases.append(alias)
+            try:
+                out.append(RelicCandidate(ref=base, name=name, aliases=tuple(aliases)))
+            except ValueError:
+                continue
+        try:
+            return coerce_relic_candidates(out)
+        except ValueError:
+            return ()
+
+    def _start_ocr_relic_monitor_session(self) -> None:
+        """Begin a relic-screen monitor session (main thread, LedgerX only)."""
+        if not self._ocr_monitor_should_watch() or self._ocr_monitor_active:
+            return
+        self._ocr_monitor_kind = "relic"
+        candidates = self._build_ocr_relic_candidates()
+        if not candidates:
+            self._ocr_monitor_status["last_summary"] = (
+                "OCR-реликвии: каталог реликвий недоступен или пуст."
+            )
+            self._ocr_monitor_status["kind"] = "relic"
+            self._emit_ocr_monitor_changed()
+            return
+        self._ocr_monitor_token += 1
+        scan_token = self._ocr_monitor_token
+        self._ocr_monitor_seq += 1
+        session_id = (
+            f"ocr-relic-monitor-{int(time.time() * 1000)}-{self._ocr_monitor_seq}"
+        )
+        stop_event = threading.Event()
+        self._ocr_monitor_stop = stop_event
+        self._ocr_monitor_active = True
+        self._ocr_monitor_session_id = session_id
+        self._ocr_monitor_status.update({
+            "active": True,
+            "enabled": True,
+            "session_id": session_id,
+            "token": scan_token,
+            "kind": "relic",
+            "skipped_count": 0,
+        })
+        self._emit_ocr_monitor_changed()
+
+        def emit_frame(result: Any) -> None:
+            if self._shutdown or stop_event.is_set():
+                return
+            try:
+                self._ocr_monitor_frame.emit(scan_token, result)
+            except RuntimeError:
+                pass
+
+        def emit_error(message: str) -> None:
+            if self._shutdown:
+                return
+            try:
+                self._ocr_monitor_error.emit(scan_token, str(message))
+            except RuntimeError:
+                pass
+
+        def grid_for(image: Any) -> Any:
+            grid = relic_grid_from_env()
+            if grid is None:
+                grid = default_relic_grid(image.width, image.height)
+            return grid
+
+        def relic_scan(image: Any, *, ocr: Any, candidates: Any, grid: Any,
+                       badge_ocr: Any) -> Any:
+            # Worker slots: create_ocr -> Windows-like fast_ocr;
+            # create_badge_ocr -> Tesseract PSM 6 full-cell text_ocr.
+            return scan_inventory_relics(
+                image,
+                text_ocr=badge_ocr,
+                fast_ocr=ocr,
+                candidates=candidates,
+                grid=grid,
+            )
+
+        def work() -> None:
+            worker = InventoryMonitorWorker(
+                stop_event=stop_event,
+                candidates=candidates,
+                capture=capture_screen,
+                create_ocr=create_ocr,
+                create_badge_ocr=_create_relic_text_ocr,
+                scan=relic_scan,
+                foreground_active=self._warframe_is_foreground,
+                grid_provider=grid_for,
+                on_frame=emit_frame,
+                on_error=emit_error,
+                poll_interval=OCR_MONITOR_POLL_INTERVAL_S,
+                diff_threshold=FRAME_DIFF_THRESHOLD,
+            )
+            worker.run()
+
+        thread = threading.Thread(
+            target=work, name="havvframe-ocr-relic-monitor", daemon=True
+        )
+        self._ocr_monitor_thread = thread
+        thread.start()
+
     def _stop_ocr_monitor_session(self, *, announce: bool = False) -> None:
         """End the active monitor session and drop every late frame/error.
 
@@ -2787,14 +3004,18 @@ class HavvFrameApp(QObject):
             return
         summary = self._compute_ocr_monitor_summary()
         if summary is None:
-            text = "OCR-инвентарь: не удалось вычислить сводку наблюдений."
+            text = (
+                "OCR-реликвии: не удалось вычислить сводку наблюдений."
+                if self._ocr_monitor_kind == "relic"
+                else "OCR-инвентарь: не удалось вычислить сводку наблюдений."
+            )
             self._ocr_monitor_status["last_summary"] = text
             self._emit_ocr_monitor_changed()
             if not self._shutdown:
                 self.error.emit(text)
             return
         self._apply_ocr_monitor_summary_status(summary)
-        text = self._ocr_monitor_summary_text(summary)
+        text = self._ocr_monitor_summary_text(summary, self._ocr_monitor_kind)
         self._ocr_monitor_status["last_summary"] = text
         payload = dict(summary)
         payload["text"] = text
@@ -2830,7 +3051,9 @@ class HavvFrameApp(QObject):
         })
 
     @staticmethod
-    def _ocr_monitor_summary_text(summary: Mapping[str, Any]) -> str:
+    def _ocr_monitor_summary_text(
+        summary: Mapping[str, Any], kind: str = "stack"
+    ) -> str:
         def count(key: str) -> int:
             try:
                 return int(summary.get(key) or 0)
@@ -2839,10 +3062,11 @@ class HavvFrameApp(QObject):
 
         changed = count("changed_count")
         conflicts = count("conflict_count")
+        prefix = "OCR-реликвии" if kind == "relic" else "OCR-инвентарь"
         if changed <= 0 and conflicts <= 0:
-            return "OCR-инвентарь: новых изменений нет."
+            return f"{prefix}: новых изменений нет."
         return (
-            f"OCR-инвентарь: изменений {changed}, спорных {conflicts}. "
+            f"{prefix}: изменений {changed}, спорных {conflicts}. "
             "Откройте «Сверить стеки»."
         )
 
@@ -2866,6 +3090,9 @@ class HavvFrameApp(QObject):
         if not isinstance(result, InventoryScanResult):
             self._handle_ocr_monitor_error(token, "Некорректный результат OCR-сканирования")
             return
+        if self._ocr_monitor_kind == "relic":
+            self._handle_ocr_monitor_relic_frame(token, result)
+            return
         observations: list[dict[str, Any]] = []
         for suggestion in result.suggestions:
             ref = getattr(suggestion, "ref", None)
@@ -2885,7 +3112,27 @@ class HavvFrameApp(QObject):
                 "qty": qty,
                 "raw_name": str(name),
             })
+        self._record_ocr_monitor_observations(token, observations)
+
+    def _record_ocr_monitor_observations(
+        self,
+        token: int,
+        observations: list[dict[str, Any]],
+        *,
+        skipped: int = 0,
+    ) -> None:
+        if skipped:
+            self._ocr_monitor_status["skipped_count"] = int(
+                self._ocr_monitor_status.get("skipped_count") or 0
+            ) + int(skipped)
+            log.info(
+                "OCR %s monitor: skipped %d suggestion(s) without a unique owned tier",
+                self._ocr_monitor_kind or "stack",
+                int(skipped),
+            )
         if not observations:
+            if skipped:
+                self._emit_ocr_monitor_changed()
             return
         try:
             self.ocr_store.record_observations(
@@ -2903,8 +3150,92 @@ class HavvFrameApp(QObject):
         if summary is None:
             return
         self._apply_ocr_monitor_summary_status(summary)
-        self._ocr_monitor_status["last_summary"] = self._ocr_monitor_summary_text(summary)
+        self._ocr_monitor_status["last_summary"] = self._ocr_monitor_summary_text(
+            summary, self._ocr_monitor_kind
+        )
         self._emit_ocr_monitor_changed()
+
+    def _ocr_relic_base_to_tiers(self) -> dict[str, tuple[str, ...]]:
+        """All four refinement tier uids by base_name (read-only catalog)."""
+        try:
+            rows = self.db.query("SELECT base_name, uid FROM relics")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("OCR relic tier map query failed: %s", type(exc).__name__)
+            return {}
+        out: dict[str, list[str]] = {}
+        for row in rows or []:
+            if not isinstance(row, Mapping):
+                continue
+            base = str(row.get("base_name") or "").strip()
+            uid = str(row.get("uid") or "").strip()
+            if base and uid:
+                out.setdefault(base, []).append(uid)
+        return {base: tuple(dict.fromkeys(uids)) for base, uids in out.items()}
+
+    def _handle_ocr_monitor_relic_frame(
+        self, token: int, result: InventoryScanResult
+    ) -> None:
+        """Map base-level relic cards to a single already-owned tier ref (or skip)."""
+        current_rows = self._ocr_current_stack_rows()
+        tiers_by_base = self._ocr_relic_base_to_tiers()
+        conflict_bases = {
+            str(ref) for ref in (getattr(result, "conflicts", ()) or ()) if str(ref)
+        }
+        skipped = len(conflict_bases)
+        per_base: dict[str, set[int]] = {}
+        meta_by_base: dict[str, Any] = {}
+        for suggestion in result.suggestions:
+            ref = getattr(suggestion, "ref", None)
+            qty = getattr(suggestion, "qty", None)
+            if not isinstance(ref, str) or not ref:
+                skipped += 1
+                continue
+            if isinstance(qty, bool) or not isinstance(qty, int) or qty <= 0:
+                skipped += 1
+                continue
+            per_base.setdefault(ref, set()).add(qty)
+            meta_by_base.setdefault(ref, suggestion)
+        tier_qtys: dict[str, set[int]] = {}
+        meta_by_tier: dict[str, Any] = {}
+        for base, quantities in per_base.items():
+            if base in conflict_bases:
+                continue
+            if len(quantities) != 1:
+                skipped += 1
+                continue
+            qty = next(iter(quantities))
+            owned = [
+                uid
+                for uid in tiers_by_base.get(base, ())
+                if current_rows.get(uid, 0) > 0
+            ]
+            if len(owned) != 1:
+                skipped += 1
+                log.debug(
+                    "OCR relic monitor: skip %s: owned_tiers=%d", base, len(owned)
+                )
+                continue
+            tier_ref = owned[0]
+            tier_qtys.setdefault(tier_ref, set()).add(qty)
+            meta_by_tier.setdefault(tier_ref, meta_by_base[base])
+        observations: list[dict[str, Any]] = []
+        for tier_ref, quantities in tier_qtys.items():
+            if len(quantities) != 1:
+                skipped += 1
+                continue
+            suggestion = meta_by_tier.get(tier_ref)
+            raw_name = (
+                getattr(suggestion, "ocr_name", "")
+                or getattr(suggestion, "name", "")
+                or ""
+            )
+            observations.append({
+                "section": "stack",
+                "ref": tier_ref,
+                "qty": next(iter(quantities)),
+                "raw_name": str(raw_name),
+            })
+        self._record_ocr_monitor_observations(token, observations, skipped=skipped)
 
     def _handle_ocr_monitor_error(self, token: int, message: str) -> None:
         if (
@@ -2914,7 +3245,12 @@ class HavvFrameApp(QObject):
         ):
             return
         self._stop_ocr_monitor_session(announce=False)
-        text = f"OCR-монитор инвентаря остановлен: {str(message or 'ошибка OCR-монитора')}"
+        prefix = (
+            "OCR-монитор реликвий"
+            if self._ocr_monitor_kind == "relic"
+            else "OCR-монитор инвентаря"
+        )
+        text = f"{prefix} остановлен: {str(message or 'ошибка OCR-монитора')}"
         self._ocr_monitor_status["last_summary"] = text
         self._emit_ocr_monitor_changed()
         self.error.emit(text)
@@ -2935,7 +3271,9 @@ class HavvFrameApp(QObject):
         summary = self._compute_ocr_monitor_summary()
         if summary is not None:
             self._apply_ocr_monitor_summary_status(summary)
-            self._ocr_monitor_status["last_summary"] = self._ocr_monitor_summary_text(summary)
+            self._ocr_monitor_status["last_summary"] = self._ocr_monitor_summary_text(
+                summary, self._ocr_monitor_kind
+            )
         self._emit_ocr_monitor_changed()
 
     # ------------------------------------------------------------------ Stage 9: manual upgrade/ranks reconcile

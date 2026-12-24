@@ -1,0 +1,635 @@
+"""Stage 20B offline tests: relic screen OCR monitor wiring + conservative tiers."""
+from __future__ import annotations
+
+import threading
+import time
+from pathlib import Path
+
+import pytest
+from PIL import Image, ImageDraw
+
+import havvframe.app as app_module
+from havvframe.app import HavvFrameApp
+from havvframe.core.config import AppConfig
+from havvframe.core.models import InventorySnapshot
+from havvframe.game.ee_log import EELogEvent, parse_ee_line
+from havvframe.vision.inventory_relic_scan import RelicCandidate, default_relic_grid
+from havvframe.vision.inventory_scan import (
+    InventoryScanResult,
+    ScanSuggestion,
+    ScannedCell,
+)
+
+# Real catalog bases/tier uids (catalog is part of the shipped read-only asset).
+V10_BRONZE = "/Lotus/Types/Game/Projections/T2VoidProjectionXakuPrimeDBronze"
+V10_SILVER = "/Lotus/Types/Game/Projections/T2VoidProjectionXakuPrimeDSilver"
+V10_GOLD = "/Lotus/Types/Game/Projections/T2VoidProjectionXakuPrimeDGold"
+V10_PLATINUM = "/Lotus/Types/Game/Projections/T2VoidProjectionXakuPrimeDPlatinum"
+T9_BRONZE = "/Lotus/Types/Game/Projections/T1VoidProjectionHarrowPrimeDBronze"
+Y2_BRONZE = "/Lotus/Types/Game/Projections/T2VoidProjectionStyanaxPrimeBBronze"
+REF_A = "/Lotus/Types/Items/MiscItems/OcrRelicMonA"
+
+
+def _app(data_dir, *, monitor: bool = True, mode: str = "ledgerx") -> HavvFrameApp:
+    cfg = AppConfig(
+        inventory_mode=mode,
+        ocr_auto_monitor=monitor,
+        overlay_enabled=False,
+        inventory_source="off",
+        ee_log_path=str(Path(data_dir) / "test-ee.log"),
+    )
+    return HavvFrameApp(cfg, create_overlay=False)
+
+
+def _wait_until(qapp, predicate, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        qapp.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.01)
+    qapp.processEvents()
+    return bool(predicate())
+
+
+def _seed(app: HavvFrameApp, stacks: dict[str, int]) -> None:
+    app.ledger.clear()
+    snap = InventorySnapshot()
+    snap.stacks = {str(k): int(v) for k, v in stacks.items()}
+    snap.platinum = 1
+    app.ledger.apply_snapshot(snap, "seed", ts=10.0)
+    app._apply_inventory_view()
+
+
+def _frame(offset: int = 0) -> Image.Image:
+    image = Image.new("RGB", (160, 90), (8, 8, 8))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((10 + offset, 10, 55 + offset, 60), fill=(250, 250, 250))
+    draw.rectangle((80, 20, 150, 80), fill=(60, 120, 200))
+    return image
+
+
+def _result(ref: str, qty: int, *, ocr_name: str | None = None,
+            conflicts: tuple[str, ...] = ()) -> InventoryScanResult:
+    suggestion = ScanSuggestion(
+        ref=ref,
+        name=ref,
+        qty=qty,
+        cell_indices=(0,),
+        score=100.0,
+        ocr_name=ocr_name if ocr_name is not None else ref,
+        match_via="fused",
+    )
+    cell = ScannedCell(
+        index=0,
+        box=(0, 0, 10, 10),
+        status="matched",
+        name=ref,
+        qty=qty,
+        ref=ref,
+        score=100.0,
+        match_via="fused",
+    )
+    return InventoryScanResult(
+        cells=(cell,),
+        suggestions=(suggestion,),
+        summary={
+            "scanned": 1, "empty": 0, "matched": 1, "ambiguous": 0,
+            "unknown": 0, "no_qty": 0, "error": 0,
+        },
+        conflicts=tuple(conflicts),
+    )
+
+
+def _multi_result(
+    items: list[tuple[str, int]], *, conflicts: tuple[str, ...] = ()
+) -> InventoryScanResult:
+    suggestions = []
+    cells = []
+    for i, (ref, qty) in enumerate(items):
+        suggestions.append(ScanSuggestion(
+            ref=ref, name=ref, qty=qty, cell_indices=(i,), score=100.0,
+            ocr_name=f"raw {ref}", match_via="fused",
+        ))
+        cells.append(ScannedCell(
+            index=i, box=(0, 0, 10, 10), status="matched", name=ref, qty=qty,
+            ref=ref, score=100.0, match_via="fused",
+        ))
+    return InventoryScanResult(
+        cells=tuple(cells),
+        suggestions=tuple(suggestions),
+        summary={
+            "scanned": len(cells), "empty": 0, "matched": len(cells),
+            "ambiguous": 0, "unknown": 0, "no_qty": 0, "error": 0,
+        },
+        conflicts=tuple(conflicts),
+    )
+
+
+class _FakeEngine:
+    def __init__(self):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+def _install_fake_worker(monkeypatch):
+    created = []
+
+    class _FakeWorker:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+            self.ran = False
+            created.append(self)
+
+        def run(self):
+            self.ran = True
+
+    monkeypatch.setattr(app_module, "InventoryMonitorWorker", _FakeWorker)
+    return created
+
+
+def _install_worker_fakes(
+    monkeypatch, *, frames, ref: str = "Meso V10", qty: int = 18,
+    ocr_name: str = "raw relic Meso V10",
+):
+    state = {
+        "captures": 0, "scans": 0, "engines": [], "badges": [],
+        "scan_kwargs": [], "capture_thread": "", "scan_thread": "",
+    }
+
+    def capture():
+        state["captures"] += 1
+        state["capture_thread"] = threading.current_thread().name
+        idx = min(state["captures"] - 1, len(frames) - 1)
+        return frames[idx]
+
+    def create_ocr():
+        engine = _FakeEngine()
+        state["engines"].append(engine)
+        return engine
+
+    def create_text_ocr():
+        engine = _FakeEngine()
+        state["badges"].append(engine)
+        return engine
+
+    def scan_relics(image, *, text_ocr=None, fast_ocr=None, candidates=None, grid=None):
+        state["scans"] += 1
+        state["scan_thread"] = threading.current_thread().name
+        state["scan_kwargs"].append({
+            "image": image, "text_ocr": text_ocr, "fast_ocr": fast_ocr,
+            "candidates": candidates, "grid": grid,
+        })
+        return _result(ref, qty, ocr_name=ocr_name)
+
+    def foreground_info():
+        return {"name": "Warframe.x64.exe"}
+
+    monkeypatch.setattr(app_module, "capture_screen", capture)
+    monkeypatch.setattr(app_module, "create_ocr", create_ocr)
+    monkeypatch.setattr(app_module, "_create_relic_text_ocr", create_text_ocr)
+    monkeypatch.setattr(app_module, "scan_inventory_relics", scan_relics)
+    monkeypatch.setattr(app_module, "foreground_info", foreground_info)
+    monkeypatch.setattr(app_module, "OCR_MONITOR_POLL_INTERVAL_S", 0.01)
+    return state
+
+
+# --------------------------------------------------------------------------- start / adapter / factory
+def test_relic_open_starts_relic_session_candidates_adapter_and_grid(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir)
+    created = _install_fake_worker(monkeypatch)
+    fast_marker = object()
+    text_marker = object()
+    monkeypatch.setattr(app_module, "capture_screen", lambda: _frame())
+    monkeypatch.setattr(app_module, "create_ocr", lambda: fast_marker)
+    monkeypatch.setattr(app_module, "_create_relic_text_ocr", lambda: text_marker)
+    try:
+        app._handle_ocr_monitor_ee_event(EELogEvent("relic_open", ""))
+        assert app._ocr_monitor_active is True
+        status = app.ocr_monitor_status()
+        assert status["active"] is True and status["kind"] == "relic"
+        assert status["session_id"].startswith("ocr-relic-monitor-")
+        assert app._stack_reconcile_session is None
+        assert _wait_until(qapp, lambda: bool(created) and created[0].ran)
+
+        work = created[0]
+        kwargs = work.kwargs
+        assert kwargs["stop_event"] is app._ocr_monitor_stop
+        assert kwargs["capture"] is app_module.capture_screen
+        assert kwargs["create_ocr"] is app_module.create_ocr
+        assert kwargs["create_badge_ocr"] is app_module._create_relic_text_ocr
+
+        candidates = kwargs["candidates"]
+        assert isinstance(candidates, tuple) and len(candidates) >= 800
+        assert all(isinstance(c, RelicCandidate) for c in candidates)
+        by_ref = {c.ref: c for c in candidates}
+        v10 = by_ref["Meso V10"]
+        assert v10.name == "Реликвия Мезо V10"
+        assert "Meso V10 Relic" in v10.aliases and "Meso V10" in v10.aliases
+        assert by_ref["Requiem III"].name == "Реликвия Реквием III"
+        assert app._stack_reconcile_session is None
+
+        frame = _frame()
+        assert kwargs["grid_provider"](frame) == default_relic_grid(frame.width, frame.height)
+        monkeypatch.setenv("HAVVFRAME_RELIC_SCAN_GRID", "2,2,1,2,30,40,2,3")
+        env_grid = kwargs["grid_provider"](frame)
+        assert (env_grid.columns, env_grid.rows, env_grid.left, env_grid.top,
+                env_grid.cell_width, env_grid.cell_height, env_grid.gap_x,
+                env_grid.gap_y) == (2, 2, 1, 2, 30, 40, 2, 3)
+
+        seen: dict = {}
+
+        def spy(image, *, text_ocr=None, fast_ocr=None, candidates=None, grid=None):
+            seen.update(image=image, text_ocr=text_ocr, fast_ocr=fast_ocr,
+                        candidates=candidates, grid=grid)
+            return _result("Meso V10", 18)
+
+        monkeypatch.setattr(app_module, "scan_inventory_relics", spy)
+        marker_grid = object()
+        out = kwargs["scan"](
+            frame, ocr=fast_marker, candidates=candidates, grid=marker_grid,
+            badge_ocr=text_marker,
+        )
+        assert out.suggestions[0].ref == "Meso V10"
+        assert seen == {
+            "image": frame, "text_ocr": text_marker, "fast_ocr": fast_marker,
+            "candidates": candidates, "grid": marker_grid,
+        }
+    finally:
+        app.shutdown()
+
+
+def test_create_relic_text_ocr_uses_tesseract_psm6(monkeypatch):
+    made: list[str] = []
+
+    class _FakeTess:
+        @staticmethod
+        def is_available():
+            return True
+
+        def __init__(self, *, psm):
+            made.append(psm)
+
+    monkeypatch.setattr(app_module, "TesseractOcr", _FakeTess)
+    engine = app_module._create_relic_text_ocr()
+    assert isinstance(engine, _FakeTess) and made == ["6"]
+
+    class _Unavailable:
+        @staticmethod
+        def is_available():
+            return False
+
+        def __init__(self, **_kwargs):
+            raise AssertionError("engine must not be created when unavailable")
+
+    monkeypatch.setattr(app_module, "TesseractOcr", _Unavailable)
+    assert app_module._create_relic_text_ocr() is None
+
+
+# --------------------------------------------------------------------------- real worker pipeline
+def test_real_worker_relic_pipeline_maps_summarizes_and_closes(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir)
+    _seed(app, {V10_BRONZE: 10})
+    frame = _frame()
+    state = _install_worker_fakes(monkeypatch, frames=[frame])
+    notices: list[str] = []
+    summaries: list[dict] = []
+    app.notice.connect(notices.append)
+    app.ocr_monitor_summary.connect(summaries.append)
+    try:
+        app._handle_ocr_monitor_ee_event(EELogEvent("relic_open", ""))
+        assert app._ocr_monitor_active is True
+        token = app._ocr_monitor_token
+        assert _wait_until(
+            qapp,
+            lambda: state["scans"] >= 1 and bool(app.ocr_store.observations("stack")),
+        )
+        assert state["scans"] == 1
+        call = state["scan_kwargs"][0]
+        assert call["text_ocr"] is state["badges"][0]
+        assert call["fast_ocr"] is state["engines"][0]
+        assert call["grid"] == default_relic_grid(frame.width, frame.height)
+        assert isinstance(call["candidates"], tuple) and len(call["candidates"]) >= 800
+        assert state["capture_thread"] == state["scan_thread"] == "havvframe-ocr-relic-monitor"
+
+        rows = app.ocr_store.observations("stack")
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["ref"] == V10_BRONZE and row["qty"] == 18
+        assert row["raw_name"] == "raw relic Meso V10"
+        assert row["source"] == "ocr"
+        live = app.ocr_monitor_status()
+        assert live["kind"] == "relic" and live["active"] is True
+        assert live["changed_count"] == 1 and live["skipped_count"] == 0
+        assert live["last_summary"].startswith("OCR-реликвии: изменений 1")
+
+        app._handle_ocr_monitor_ee_event(EELogEvent("relic_close", ""))
+        assert app._ocr_monitor_active is False
+        closed = app.ocr_monitor_status()
+        assert closed["active"] is False and closed["kind"] == "relic"
+        assert closed["last_summary"].startswith("OCR-реликвии: изменений 1")
+        assert any(n == closed["last_summary"] for n in notices)
+        assert summaries and summaries[-1]["text"] == closed["last_summary"]
+        assert _wait_until(
+            qapp,
+            lambda: state["engines"][0].closed and state["badges"][0].closed,
+        )
+        # Late frame for the closed session token is ignored.
+        app._handle_ocr_monitor_frame(token, _result("Meso V10", 99))
+        qapp.processEvents()
+        rows2 = app.ocr_store.observations("stack")
+        assert len(rows2) == 1 and rows2[0]["qty"] == 18
+    finally:
+        app.shutdown()
+
+
+# --------------------------------------------------------------------------- conservative mapping
+def test_relic_frame_maps_only_single_owned_tier_and_skips_ambiguous_zero(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir)
+    created = _install_fake_worker(monkeypatch)
+    _seed(app, {V10_BRONZE: 18, V10_SILVER: 4, T9_BRONZE: 3})
+    try:
+        app._handle_ocr_monitor_ee_event(EELogEvent("relic_open", ""))
+        assert _wait_until(qapp, lambda: bool(created) and created[0].ran)
+        token = app._ocr_monitor_token
+        session_id = app._ocr_monitor_session_id
+        result = _multi_result([
+            ("Meso V10", 18),   # owned Bronze + Silver -> ambiguous tier -> skip
+            ("Lith T9", 12),    # owned Bronze only -> map to that tier
+            ("Meso Y2", 15),    # no owned tier -> skip
+        ])
+        app._handle_ocr_monitor_frame(token, result)
+        rows = app.ocr_store.observations("stack")
+        assert [r["ref"] for r in rows] == [T9_BRONZE]
+        assert rows[0]["qty"] == 12 and rows[0]["last_session"] == session_id
+        assert app._stack_reconcile_session is None  # read-only token never opens a dialog
+        status = app.ocr_monitor_status()
+        assert status["kind"] == "relic"
+        assert status["skipped_count"] == 2
+        assert status["total"] == 1 and status["changed_count"] == 1
+        assert status["conflict_count"] == 0
+        assert status["last_summary"].startswith("OCR-реликвии: изменений 1")
+
+        # A scanner-reported conflict is skipped too; duplicate base qty conflict is
+        # defensive (scanner normally removes those suggestions already).
+        result2 = _multi_result(
+            [("Meso V10", 18), ("Meso V10", 17), ("Lith T9", 12)],
+            conflicts=("Meso V10",),
+        )
+        app._handle_ocr_monitor_frame(token, result2)
+        rows2 = app.ocr_store.observations("stack")
+        assert len(rows2) == 1 and rows2[0]["ref"] == T9_BRONZE
+        assert app.ocr_monitor_status()["skipped_count"] == 3
+    finally:
+        app.shutdown()
+
+
+# --------------------------------------------------------------------------- close/switch/silent stops
+def test_relic_close_via_topmenu_and_episodestatus_emits_relic_notice(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir)
+    created = _install_fake_worker(monkeypatch)
+    notices: list[str] = []
+    app.notice.connect(notices.append)
+    try:
+        for raw in (
+            "10520.100 Script [Info]: Created /Lotus/Interface/TopMenu.swf",
+            "10521.100 Script [Info]: Created /Lotus/Interface/EpisodeStatus.swf",
+        ):
+            ev = parse_ee_line(raw)
+            assert ev is not None and ev.kind == "relic_close"
+            expected = len(created) + 1
+            app._handle_ocr_monitor_ee_event(EELogEvent("relic_open", ""))
+            assert _wait_until(qapp, lambda n=expected: len(created) >= n)
+            stop_event = app._ocr_monitor_stop
+            app._handle_ocr_monitor_ee_event(ev)
+            assert app._ocr_monitor_active is False
+            assert stop_event is not None and stop_event.is_set()
+            status = app.ocr_monitor_status()
+            assert status["kind"] == "relic" and status["active"] is False
+            assert status["last_summary"].startswith("OCR-реликвии")
+            assert any(n == status["last_summary"] for n in notices)
+    finally:
+        app.shutdown()
+
+
+def test_inventory_open_switches_active_relic_session_to_stack_then_close_stops_it(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir)
+    created = _install_fake_worker(monkeypatch)
+    _seed(app, {REF_A: 2})
+    try:
+        app._handle_ocr_monitor_ee_event(EELogEvent("relic_open", ""))
+        assert _wait_until(qapp, lambda: len(created) == 1)
+        relic_stop = app._ocr_monitor_stop
+        relic_token = app._ocr_monitor_token
+        app._handle_ocr_monitor_ee_event(EELogEvent("inventory_open", ""))
+        assert relic_stop is not None and relic_stop.is_set()
+        assert _wait_until(qapp, lambda: len(created) == 2)
+        assert app._ocr_monitor_active is True
+        assert app.ocr_monitor_status()["kind"] == "stack"
+        assert app._ocr_monitor_token != relic_token
+        app._handle_ocr_monitor_ee_event(EELogEvent("inventory_close", ""))
+        assert app._ocr_monitor_active is False
+        assert app.ocr_monitor_status()["last_summary"].startswith("OCR-инвентарь")
+    finally:
+        app.shutdown()
+
+
+def test_inventory_close_while_relic_active_stops_relic_with_relic_summary(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir)
+    created = _install_fake_worker(monkeypatch)
+    notices: list[str] = []
+    app.notice.connect(notices.append)
+    try:
+        app._handle_ocr_monitor_ee_event(EELogEvent("relic_open", ""))
+        assert _wait_until(qapp, lambda: len(created) == 1)
+        app._handle_ocr_monitor_ee_event(EELogEvent("inventory_close", ""))
+        assert app._ocr_monitor_active is False
+        status = app.ocr_monitor_status()
+        assert status["kind"] == "relic"
+        assert status["last_summary"].startswith("OCR-реликвии")
+        assert any(n == status["last_summary"] for n in notices)
+        assert len(created) == 1  # no stack session was started
+    finally:
+        app.shutdown()
+
+
+@pytest.mark.parametrize("action", ["disable", "mode", "shutdown"])
+def test_relic_session_stops_silently_on_disable_mode_or_shutdown(
+    temp_data_dir, qapp, monkeypatch, action
+):
+    app = _app(temp_data_dir)
+    created = _install_fake_worker(monkeypatch)
+    summaries: list[dict] = []
+    app.ocr_monitor_summary.connect(summaries.append)
+    try:
+        app._handle_ocr_monitor_ee_event(EELogEvent("relic_open", ""))
+        assert _wait_until(qapp, lambda: len(created) == 1)
+        token = app._ocr_monitor_token
+        stop_event = app._ocr_monitor_stop
+        if action == "disable":
+            app.set_ocr_auto_monitor_enabled(False)
+        elif action == "mode":
+            app.set_inventory_mode("alecaframe")
+        else:
+            app.shutdown()
+        assert stop_event is not None and stop_event.is_set()
+        assert app._ocr_monitor_active is False
+        assert app.ocr_monitor_status()["active"] is False
+        assert summaries == []
+        app._handle_ocr_monitor_frame(token, _result("Meso V10", 18))
+        qapp.processEvents()
+        if action != "shutdown":  # DB is closed after shutdown; the guard returns first
+            assert app.ocr_store.observations("stack") == []
+    finally:
+        if action != "shutdown":
+            app.shutdown()
+
+
+def test_relic_open_while_active_restarts_cleanly(temp_data_dir, qapp, monkeypatch):
+    app = _app(temp_data_dir)
+    created = _install_fake_worker(monkeypatch)
+    try:
+        app._handle_ocr_monitor_ee_event(EELogEvent("relic_open", ""))
+        assert _wait_until(qapp, lambda: len(created) == 1)
+        old_stop = app._ocr_monitor_stop
+        old_token = app._ocr_monitor_token
+        old_sid = app._ocr_monitor_session_id
+        app._handle_ocr_monitor_ee_event(EELogEvent("relic_open", ""))
+        assert old_stop is not None and old_stop.is_set()
+        assert _wait_until(qapp, lambda: len(created) == 2)
+        assert app._ocr_monitor_active is True
+        assert app.ocr_monitor_status()["kind"] == "relic"
+        assert app._ocr_monitor_token != old_token
+        assert app._ocr_monitor_session_id != old_sid
+    finally:
+        app.shutdown()
+
+
+# --------------------------------------------------------------------------- names / UI / prefill
+def test_stack_rows_meta_relic_tier_friendly_names(temp_data_dir, qapp):
+    app = _app(temp_data_dir, monitor=False)
+    try:
+        meta = {
+            r["ref"]: r
+            for r in app._stack_rows_meta({
+                V10_BRONZE: 18, V10_GOLD: 2, V10_PLATINUM: 1,
+                T9_BRONZE: 3, REF_A: 2,
+            })
+        }
+        bronze = meta[V10_BRONZE]
+        assert bronze["name"] == "Реликвия Мезо V10 · Неповреждённая"
+        assert bronze["category"] == "relic" and bronze["known"] is True
+        assert bronze["en_name"] == "Meso V10 Relic"
+        assert meta[V10_GOLD]["name"] == "Реликвия Мезо V10 · Безупречная"
+        assert meta[V10_PLATINUM]["name"] == "Реликвия Мезо V10 · Сияющая"
+        assert meta[T9_BRONZE]["name"] == "Реликвия Лит T9 · Неповреждённая"
+        # Non-relic refs keep the existing basename fallback/category behavior.
+        assert meta[REF_A]["category"] == "" and meta[REF_A]["known"] is False
+    finally:
+        app.shutdown()
+
+
+def test_inventory_page_ocr_label_uses_relic_wording():
+    from havvframe.ui.pages_inventory import InventoryPage
+
+    assert InventoryPage._ocr_monitor_label_text(
+        {"active": True, "kind": "relic"}
+    ) == "OCR-реликвии: идёт наблюдение…"
+    assert InventoryPage._ocr_monitor_label_text(
+        {"active": False, "kind": "relic", "changed_count": 2,
+         "conflict_count": 1, "last_summary": "OCR-реликвии: изменений 2"}
+    ) == "OCR-реликвии: изменений 2, спорных 1 — «Сверить стеки»"
+    assert InventoryPage._ocr_monitor_label_text(
+        {"active": True, "kind": "stack"}
+    ) == "OCR-монитор: идёт наблюдение…"
+
+
+def test_overlay_handler_ignores_relic_screen_kinds(temp_data_dir, qapp, monkeypatch):
+    app = _app(temp_data_dir, monitor=False)
+    try:
+        def boom(*_args, **_kwargs):
+            raise AssertionError("overlay must not process relic screen kinds")
+
+        monkeypatch.setattr(app_module, "event_timestamp", boom)
+        app._handle_ee_event(EELogEvent("relic_open", "10520.000 Script [Info]: ThemedProjectionManager.lua: PopulateInventoryGrid"))
+        app._handle_ee_event(EELogEvent("relic_close", "10520.100 Script [Info]: Created /Lotus/Interface/TopMenu.swf"))
+    finally:
+        app.shutdown()
+
+
+def test_relic_tier_observation_prefills_and_confirm_works_via_stack_commit(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir)
+    _seed(app, {V10_BRONZE: 10})
+    created = _install_fake_worker(monkeypatch)
+    try:
+        app._handle_ocr_monitor_ee_event(EELogEvent("relic_open", ""))
+        assert _wait_until(qapp, lambda: bool(created) and created[0].ran)
+        token = app._ocr_monitor_token
+        app._handle_ocr_monitor_frame(token, _result("Meso V10", 18, ocr_name="raw relic"))
+        assert [r["ref"] for r in app.ocr_store.observations("stack")] == [V10_BRONZE]
+        app._handle_ocr_monitor_ee_event(EELogEvent("relic_close", ""))
+
+        opened = app.stack_reconcile_open()
+        assert opened is not None and opened["ok"] is True
+        assert opened["ocr_prefill"] == {V10_BRONZE: 18}
+        assert opened["ocr_conflicts"] == []
+        rows = {r["ref"]: r for r in opened["rows"]}
+        assert rows[V10_BRONZE]["name"] == "Реликвия Мезо V10 · Неповреждённая"
+        assert rows[V10_BRONZE]["category"] == "relic"
+        # Nothing was auto-applied.
+        assert app.ledger.state()["stack"][V10_BRONZE] == 10
+
+        result = app.stack_reconcile_commit(opened["token"], {V10_BRONZE: 18})
+        assert result["ok"] is True and result["changed_count"] == 1
+        assert app.ledger.state()["stack"][V10_BRONZE] == 18
+        status = app.ocr_monitor_status()
+        assert status["kind"] == "relic"
+        assert status["changed_count"] == 0 and status["conflict_count"] == 0
+        assert status["last_summary"].startswith("OCR-реликвии")
+
+        opened2 = app.stack_reconcile_open()
+        assert opened2 is not None and opened2["ok"] is True
+        assert opened2["ocr_prefill"] == {}
+        assert opened2["ocr_conflicts"] == []
+    finally:
+        app.shutdown()
+
+
+def test_relic_conflict_observation_is_excluded_from_prefill(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir)
+    _seed(app, {V10_BRONZE: 10})
+    created = _install_fake_worker(monkeypatch)
+    try:
+        app._handle_ocr_monitor_ee_event(EELogEvent("relic_open", ""))
+        assert _wait_until(qapp, lambda: bool(created) and created[0].ran)
+        token = app._ocr_monitor_token
+        app._handle_ocr_monitor_frame(token, _result("Meso V10", 18))
+        app._handle_ocr_monitor_frame(token, _result("Meso V10", 17))
+        rows = app.ocr_store.observations("stack")
+        assert len(rows) == 1 and rows[0]["conflict"] == 1
+        app._handle_ocr_monitor_ee_event(EELogEvent("relic_close", ""))
+        opened = app.stack_reconcile_open()
+        assert opened is not None and opened["ok"] is True
+        assert opened["ocr_prefill"] == {}
+        assert opened["ocr_conflicts"] == [V10_BRONZE]
+        assert app.ledger.state()["stack"][V10_BRONZE] == 10
+    finally:
+        app.shutdown()

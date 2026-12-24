@@ -1459,10 +1459,10 @@ class SettingsPage(QWidget):
         )
         self._ocr_auto_monitor_cb.setChecked(False)
         self._ocr_auto_monitor_cb.setToolTip(
-            "Фоновый OCR-монитор стеков LedgerX: при открытии инвентаря Warframe "
-            "снимает только изменившиеся кадры, копит наблюдения и подставляет их "
-            "в «Сверить стеки». Работает только в LedgerX; изменения применяются "
-            "только после подтверждения."
+            "Фоновый OCR-монитор стеков и реликвий LedgerX: при открытии инвентаря "
+            "или экрана реликвий Warframe снимает только изменившиеся кадры, копит "
+            "наблюдения и подставляет их в «Сверить стеки». Работает только в LedgerX; "
+            "изменения применяются только после подтверждения."
         )
         self._ocr_auto_monitor_cb.toggled.connect(self._on_ocr_auto_monitor_toggled)
         l.addWidget(_check_row(self._ocr_auto_monitor_cb))
@@ -1920,8 +1920,9 @@ class SettingsPage(QWidget):
         monitor_hint = getattr(self, "_ocr_auto_monitor_hint", None)
         if monitor_hint is not None:
             monitor_hint.setText(
-                "LedgerX: отслеживание работает только при открытом инвентаре Warframe; "
-                "найденные изменения применяются вручную через «Сверить стеки»."
+                "LedgerX: стеки и реликвии; отслеживание работает только при открытом "
+                "инвентаре или экране реликвий Warframe; найденные изменения применяются "
+                "вручную через «Сверить стеки»."
                 if mode == "ledgerx"
                 else "Доступно только в режиме встроенного учёта LedgerX."
             )

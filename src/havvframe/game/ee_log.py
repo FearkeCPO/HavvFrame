@@ -63,6 +63,8 @@ EVENT_KINDS = (
     "focus_gained",
     "inventory_open",
     "inventory_close",
+    "relic_open",
+    "relic_close",
 )
 
 # Optional "!" right before the timestamp: lines logged while Warframe was unfocused.
@@ -94,6 +96,8 @@ _INVENTORY_OPEN_TAILS = (
     "DBG: HudVis 1",
 )
 _INVENTORY_CLOSE_TAILS = ("DBG: HudVis 0",)
+_RELIC_OPEN_BODY = "ThemedProjectionManager.lua: PopulateInventoryGrid"
+_RELIC_CLOSE_RE = re.compile(r"^Created /Lotus/Interface/(?:TopMenu|EpisodeStatus)\.swf$")
 
 
 @dataclass(frozen=True)
@@ -123,6 +127,16 @@ def _parse_inventory_kind(body: str) -> Optional[str]:
     return None
 
 
+def _parse_relic_screen_kind(body: str) -> Optional[str]:
+    """Strict ThemedProjectionManager open / TopMenu|EpisodeStatus close markers."""
+    stripped = body.strip()
+    if stripped == _RELIC_OPEN_BODY:
+        return "relic_open"
+    if _RELIC_CLOSE_RE.fullmatch(stripped):
+        return "relic_close"
+    return None
+
+
 def parse_ee_line(line: str) -> Optional[EELogEvent]:
     """Return the event for one raw log line, or ``None`` if it is not a marker."""
     raw = line.rstrip("\r\n")
@@ -135,6 +149,11 @@ def parse_ee_line(line: str) -> Optional[EELogEvent]:
     inventory_kind = _parse_inventory_kind(body)
     if inventory_kind is not None:
         return EELogEvent(inventory_kind, raw)
+
+    # --- relic screen monitor (stage 20B): strict exact lines only -----------
+    relic_kind = _parse_relic_screen_kind(body)
+    if relic_kind is not None:
+        return EELogEvent(relic_kind, raw)
 
     # --- local player reward (needs the path) --------------------------------
     lm = _LOCAL_RE.search(body)
