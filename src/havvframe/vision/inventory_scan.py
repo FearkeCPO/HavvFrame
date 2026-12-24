@@ -9,14 +9,16 @@ reconciliation (``StackReconcileDialog`` -> ``stack_reconcile_commit``).
 
 Geometry
 --------
-The inventory grid is not calibrated.  :func:`default_stack_grid` is a
-preliminary proportional guess for the game's inventory screen; real layouts
-should be supplied through ``HAVVFRAME_SCAN_GRID`` (see :func:`parse_grid_spec`)
-or an explicit :class:`InventoryGridGeometry`::
+The default grid is calibrated on real RU Warframe inventory screenshots at
+2560x1440 (UI scale 100%): 6 columns x 4 rows, 240x240 px cells starting at
+(128, 264), gaps 35/40 px.  :func:`default_stack_grid` scales those proportions
+proportionally (reference for 16:9); other layouts/UI scales should be
+calibrated through ``HAVVFRAME_SCAN_GRID`` (see :func:`parse_grid_spec`) or an
+explicit :class:`InventoryGridGeometry`::
 
     HAVVFRAME_SCAN_GRID="columns,rows,left,top,cell_width,cell_height,gap_x,gap_y"
     # gap_x / gap_y are optional and default to 0
-    HAVVFRAME_SCAN_GRID="8,5,154,216,218,108,12,10"
+    HAVVFRAME_SCAN_GRID="6,4,128,264,240,240,35,40"
 
 Each cell is cropped from the screenshot and passed to the injected OCR engine
 as ``recognize(crop, variant="mask")`` (or simply ``ocr(crop)`` when the engine
@@ -24,6 +26,17 @@ is a plain callable).  The OCR text is split into lines; the *last* line may be
 a quantity (``12``, ``x12``, ``× 12``, ``1 200``) and is stripped before the
 item name is matched.  Digits inside the item name are never treated as the
 quantity.
+
+Quantity badges
+---------------
+In the real inventory a stack quantity above 1 is shown only as a small badge
+in the top-left corner of the tile; the full-cell OCR pass usually does not
+read it.  Pass a separate ``badge_ocr`` engine (e.g. Tesseract with
+``psm="10"``) to :func:`scan_inventory_stacks`: the badge region (see
+:func:`extract_badge_region`) is cropped from the same cell and only a single
+integer 2..9999 is accepted (:func:`parse_badge_quantity`).  A valid badge
+quantity overrides the cell quantity; without one the cell stays ``no_qty``
+(quantity 1 is never inferred).  Badge OCR failures are ignored per cell.
 
 Matching
 --------
@@ -72,6 +85,12 @@ __all__ = [
     "SCAN_ACCEPT_SCORE",
     "SCAN_AMBIGUITY_MARGIN",
     "ICON_REGION_FRACTION",
+    "BADGE_X0_FRACTION",
+    "BADGE_X1_FRACTION",
+    "BADGE_Y0_FRACTION",
+    "BADGE_Y1_FRACTION",
+    "BADGE_MIN_QTY",
+    "BADGE_MAX_QTY",
     "SUMMARY_KEYS",
     "InventoryScanError",
     "InventoryGridGeometry",
@@ -85,9 +104,11 @@ __all__ = [
     "InventoryScanResult",
     "normalize_scan_text",
     "parse_stack_cell_text",
+    "parse_badge_quantity",
     "match_stack_name",
     "coerce_scan_candidates",
     "extract_icon_region",
+    "extract_badge_region",
     "IconMatch",
     "IconTemplateIndex",
     "scan_inventory_stacks",
@@ -105,6 +126,15 @@ SCAN_ACCEPT_SCORE = 88.0
 SCAN_AMBIGUITY_MARGIN = 5.0
 #: Upper part of a cell (icon area) used for optional icon matching.
 ICON_REGION_FRACTION = 0.7
+#: Top-left quantity-badge box, relative to the cell (calibrated at 240x240:
+#: x 48..78, y 8..44).  The narrow box avoids reading neighbouring art.
+BADGE_X0_FRACTION = 0.200
+BADGE_X1_FRACTION = 0.325
+BADGE_Y0_FRACTION = 0.033
+BADGE_Y1_FRACTION = 0.183
+#: A badge exists only for quantities above 1 (1 is never inferred).
+BADGE_MIN_QTY = 2
+BADGE_MAX_QTY = 9999
 #: Keys always present in :attr:`InventoryScanResult.summary`.
 SUMMARY_KEYS = (
     "scanned", "empty", "matched", "ambiguous", "unknown", "no_qty", "error",
@@ -202,20 +232,23 @@ class InventoryGridGeometry:
 
 
 def default_stack_grid(width: int, height: int) -> InventoryGridGeometry:
-    """Preliminary proportional stack-grid guess for a screen size (UNVERIFIED).
+    """Calibrated proportional stack grid (6x4; reference 2560x1440 RU UI 100%).
 
-    Not calibrated against the game: 8 columns x 5 rows anchored at ~6% from
-    the left and ~15% from the top.  Override with ``HAVVFRAME_SCAN_GRID``.
+    The real-screen calibration is left=0.05W, top=0.18333H, cell_w=0.09375W,
+    cell_h=0.16667H, gap_x=0.013672W, gap_y=0.02778H, giving
+    ``6,4,128,264,240,240,35,40`` at 2560x1440.  Fractions are rounded per
+    screen size (geometries in other aspect ratios/UI scales may need explicit
+    calibration via ``HAVVFRAME_SCAN_GRID``).
     """
     if not _plain_int(width) or not _plain_int(height) or width <= 0 or height <= 0:
         raise ValueError(f"screen size must be positive integers, got {width!r}x{height!r}")
-    left = int(round(width * 0.06))
-    top = int(round(height * 0.15))
-    cell_width = max(1, int(round(width * 0.085)))
-    cell_height = max(1, int(round(height * 0.075)))
-    gap_x = max(0, int(round(width * 0.005)))
-    gap_y = max(0, int(round(height * 0.006)))
-    return InventoryGridGeometry(8, 5, left, top, cell_width, cell_height, gap_x, gap_y)
+    left = int(round(width * 0.05))
+    top = int(round(height * 0.18333))
+    cell_width = max(1, int(round(width * 0.09375)))
+    cell_height = max(1, int(round(height * 0.16667)))
+    gap_x = max(0, int(round(width * 0.013672)))
+    gap_y = max(0, int(round(height * 0.02778)))
+    return InventoryGridGeometry(6, 4, left, top, cell_width, cell_height, gap_x, gap_y)
 
 
 def parse_grid_spec(spec: str) -> InventoryGridGeometry:
@@ -418,6 +451,10 @@ _QTY_VALID_RE = re.compile(
 _QTY_LIKE_RE = re.compile(
     r"^(?:" + _QTY_PREFIX + r")?[+-]?\d[\d\s.,\u00a0]*[xXхХ×]?$"
 )
+#: Punctuation Tesseract may glue around a badge digit ("2.", ":3,"); a
+#: leading sign is deliberately NOT stripped so "-3"/"+3" are rejected.
+_BADGE_EDGE_CHARS = " \t\r\n\u00a0.,;:!?'\"«»()[]{}"
+_BADGE_DIGITS_RE = re.compile(r"^[0-9]+$")
 
 
 def normalize_scan_text(value: Any) -> str:
@@ -496,6 +533,32 @@ def parse_stack_cell_text(text: Any) -> tuple[str, Optional[int]]:
     over ``text``) is accepted.
     """
     return _parse_lines(_normalized_lines(text))
+
+
+def parse_badge_quantity(text: Any) -> Optional[int]:
+    """Strictly parse a top-left badge read: a single integer 2..9999.
+
+    Accepts a string or an ``OcrResult``-like object.  Every non-empty line is
+    stripped of surrounding whitespace/punctuation; the whole result must
+    contain exactly one token consisting only of ASCII digits and representing
+    an integer in :data:`BADGE_MIN_QTY`..:data:`BADGE_MAX_QTY`.  Garbage
+    (``—``, ``-=``, ``=``, ``р``), 0/1, negatives, multiple numbers, booleans
+    and out-of-range values return ``None`` (quantity 1 is never inferred).
+    """
+    tokens: list[str] = []
+    for line in _normalized_lines(text):
+        token = line.strip(_BADGE_EDGE_CHARS)
+        if token:
+            tokens.append(token)
+    if len(tokens) != 1:
+        return None
+    token = tokens[0]
+    if not _BADGE_DIGITS_RE.fullmatch(token) or len(token) > 4:
+        return None
+    value = int(token)
+    if value < BADGE_MIN_QTY or value > BADGE_MAX_QTY:
+        return None
+    return value
 
 
 # --------------------------------------------------------------------------- name matching
@@ -734,14 +797,38 @@ def extract_icon_region(
     return cell_crop.crop((0, 0, cell_crop.width, height))
 
 
+def extract_badge_region(cell_crop: Image.Image) -> Optional[Image.Image]:
+    """Return the top-left quantity-badge crop of a cell, or ``None`` if tiny.
+
+    The box is proportional to the actual cell size (x 0.200..0.325,
+    y 0.033..0.183; at 240x240 this is x 48..78, y 8..44), rounded and then
+    clamped to the cell.  A cell whose badge box collapses to zero width or
+    height yields ``None`` so the caller can skip badge OCR safely.
+    """
+    if not isinstance(cell_crop, Image.Image):
+        raise TypeError("cell_crop must be a PIL.Image.Image")
+    width, height = cell_crop.width, cell_crop.height
+    if width <= 0 or height <= 0:
+        return None
+    x1 = max(0, min(width, int(round(width * BADGE_X0_FRACTION))))
+    x2 = max(0, min(width, int(round(width * BADGE_X1_FRACTION))))
+    y1 = max(0, min(height, int(round(height * BADGE_Y0_FRACTION))))
+    y2 = max(0, min(height, int(round(height * BADGE_Y1_FRACTION))))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return cell_crop.crop((x1, y1, x2, y2))
+
+
 # --------------------------------------------------------------------------- the scan
-def _call_ocr(ocr: Any, crop: Image.Image) -> Any:
+def _call_ocr(ocr: Any, crop: Image.Image, variant: str = "mask") -> Any:
     recognize = getattr(ocr, "recognize", None)
     if callable(recognize):
-        return recognize(crop, variant="mask")
+        return recognize(crop, variant=variant)
     if callable(ocr):
         return ocr(crop)
-    raise TypeError("ocr must provide recognize(image, variant='mask') or be callable")
+    raise TypeError(
+        f"ocr must provide recognize(image, variant={variant!r}) or be callable"
+    )
 
 
 def _read_ocr_result(value: Any) -> tuple[str, tuple[str, ...]]:
@@ -780,6 +867,7 @@ def scan_inventory_stacks(
     candidates: Any,
     grid: Optional[InventoryGridGeometry] = None,
     icon_index: Optional[IconTemplateIndex] = None,
+    badge_ocr: Any = None,
 ) -> InventoryScanResult:
     """Crop grid cells, OCR them and return read-only stack suggestions.
 
@@ -791,6 +879,13 @@ def scan_inventory_stacks(
     caller owns its engine.  ``grid=None`` uses :func:`default_stack_grid`;
     geometry outside the image simply yields fewer cells.  The function is
     stateless and does no DB/UI/network access.
+
+    ``badge_ocr`` is an optional separate engine for the top-left quantity
+    badge (called with ``variant="mask3"``); with the default ``None`` no badge
+    OCR is attempted and behaviour/call counts are unchanged.  A valid badge
+    quantity (2..9999, see :func:`parse_badge_quantity`) overrides the cell's
+    parsed quantity; badge errors only lose that quantity, never the cell.
+    The caller owns and closes ``badge_ocr`` (the scanner never closes it).
     """
     if not isinstance(image, Image.Image):
         raise TypeError("image must be a PIL.Image.Image")
@@ -815,7 +910,12 @@ def scan_inventory_stacks(
             ) from exc
     try:
         return _scan_with_ocr(
-            image, ocr=ocr, cands=cands, grid=grid, icon_index=icon_index
+            image,
+            ocr=ocr,
+            cands=cands,
+            grid=grid,
+            icon_index=icon_index,
+            badge_ocr=badge_ocr,
         )
     finally:
         if owned_ocr:
@@ -834,6 +934,7 @@ def _scan_with_ocr(
     cands: tuple[StackCandidate, ...],
     grid: InventoryGridGeometry,
     icon_index: Optional[IconTemplateIndex],
+    badge_ocr: Any = None,
 ) -> InventoryScanResult:
     """Body of :func:`scan_inventory_stacks` over an already resolved engine."""
     entries, exact = _build_name_index(cands)
@@ -857,6 +958,16 @@ def _scan_with_ocr(
             )
             continue
         name, qty = _parse_lines(lines) if lines else ("", None)
+        if badge_ocr is not None:
+            badge_crop = extract_badge_region(cell_crop)
+            if badge_crop is not None:
+                try:
+                    badge_raw = _call_ocr(badge_ocr, badge_crop, variant="mask3")
+                    badge_qty = parse_badge_quantity(badge_raw)
+                except Exception:  # noqa: BLE001 - optional badge read; keep the name
+                    badge_qty = None
+                if badge_qty is not None:
+                    qty = badge_qty
         name_match = (
             _match_in_index(name, entries, exact, SCAN_ACCEPT_SCORE, SCAN_AMBIGUITY_MARGIN)
             if name

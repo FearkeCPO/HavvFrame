@@ -64,11 +64,27 @@ from .vision.inventory_scan import (
     grid_from_env,
     scan_inventory_stacks,
 )
-from .vision.ocr import create_ocr
+from .vision.ocr import TesseractOcr, create_ocr
 from .vision.reward_parser import RewardRecognizer
 from .vision.screen import ScreenLayout, capture_screen
 
 log = logging.getLogger("havvframe.app")
+
+
+def _create_badge_ocr() -> Optional[Any]:
+    """Best-effort Tesseract engine (PSM 10) for top-left quantity badges.
+
+    Badge OCR is optional auxiliary evidence: ``None`` is returned when
+    Tesseract / the rus model is unavailable or the engine cannot be created.
+    A failure here must never fail the name-OCR stack scan.
+    """
+    try:
+        if not TesseractOcr.is_available():
+            return None
+        return TesseractOcr(psm="10")
+    except Exception:  # noqa: BLE001 - optional engine, never fatal
+        log.debug("inventory badge OCR unavailable", exc_info=True)
+        return None
 
 
 def ocr_attempt_rank(
@@ -2312,23 +2328,39 @@ class HavvFrameApp(QObject):
     def _inventory_stack_scan_job(
         self, candidates: tuple[StackCandidate, ...]
     ) -> InventoryScanResult:
-        """Worker-thread body: capture -> OCR engine -> pure scan (no DB/widgets)."""
+        """Worker-thread body: capture -> OCR engines -> pure scan (no DB/widgets).
+
+        The main OCR reads names; an optional Tesseract ``psm="10"`` engine
+        reads the tiny top-left quantity badges.  Both engines are created and
+        closed in this worker; a badge-engine failure only drops the badge
+        evidence (``badge_ocr=None``), never the scan.
+        """
         image = capture_screen()
         ocr = create_ocr()
+        try:
+            badge_ocr = _create_badge_ocr()
+        except Exception:  # noqa: BLE001 - optional engine, never fatal
+            log.debug("inventory badge OCR creation failed", exc_info=True)
+            badge_ocr = None
         try:
             grid = grid_from_env()
             if grid is None:
                 grid = default_stack_grid(image.width, image.height)
             return scan_inventory_stacks(
-                image, ocr=ocr, candidates=candidates, grid=grid
+                image,
+                ocr=ocr,
+                candidates=candidates,
+                grid=grid,
+                badge_ocr=badge_ocr,
             )
         finally:
-            close = getattr(ocr, "close", None)
-            if callable(close):
-                try:
-                    close()
-                except Exception:  # noqa: BLE001
-                    pass
+            for engine in (badge_ocr, ocr):
+                close = getattr(engine, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:  # noqa: BLE001
+                        pass
 
     @staticmethod
     def _inventory_scan_problem(result: Any) -> str:

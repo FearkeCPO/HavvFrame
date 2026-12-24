@@ -157,6 +157,7 @@ def test_worker_job_captures_builds_ocr_scans_with_default_or_env_grid(
         calls: dict = {}
         image = Image.new("RGB", (128, 128), (1, 2, 3))
         engine = _FakeEngine()
+        badge_engine = _FakeEngine()
 
         def fake_capture():
             calls["capture"] = calls.get("capture", 0) + 1
@@ -166,15 +167,23 @@ def test_worker_job_captures_builds_ocr_scans_with_default_or_env_grid(
             calls["create_ocr"] = calls.get("create_ocr", 0) + 1
             return engine
 
-        def fake_scan(img, *, ocr=None, candidates=None, grid=None, icon_index=None):
+        def fake_create_badge_ocr():
+            calls["create_badge_ocr"] = calls.get("create_badge_ocr", 0) + 1
+            return badge_engine
+
+        def fake_scan(
+            img, *, ocr=None, candidates=None, grid=None, icon_index=None,
+            badge_ocr=None,
+        ):
             calls["scan"] = {
                 "image": img, "ocr": ocr, "candidates": candidates,
-                "grid": grid, "icon_index": icon_index,
+                "grid": grid, "icon_index": icon_index, "badge_ocr": badge_ocr,
             }
             return _scan_result()
 
         monkeypatch.setattr(app_module, "capture_screen", fake_capture)
         monkeypatch.setattr(app_module, "create_ocr", fake_create_ocr)
+        monkeypatch.setattr(app_module, "_create_badge_ocr", fake_create_badge_ocr)
         monkeypatch.setattr(app_module, "scan_inventory_stacks", fake_scan)
         monkeypatch.delenv("HAVVFRAME_SCAN_GRID", raising=False)
         results: list[tuple[int, object]] = []
@@ -184,23 +193,139 @@ def test_worker_job_captures_builds_ocr_scans_with_default_or_env_grid(
         assert token > 0
         assert _wait_until(qapp, lambda: bool(results))
         assert calls["capture"] == 1 and calls["create_ocr"] == 1
+        assert calls["create_badge_ocr"] == 1
         scan_call = calls["scan"]
         assert scan_call["image"] is image and scan_call["ocr"] is engine
+        assert scan_call["badge_ocr"] is badge_engine
         assert tuple(scan_call["candidates"]) == tuple(_candidates())
         assert scan_call["icon_index"] is None
         assert scan_call["grid"] == default_stack_grid(128, 128)
         assert engine.closed is True
+        assert badge_engine.closed is True
         assert results[0][0] == token
 
         # Geometry is calibratable without code changes via HAVVFRAME_SCAN_GRID.
         monkeypatch.setenv("HAVVFRAME_SCAN_GRID", "2,1,0,0,64,64,0,0")
         results.clear()
         engine.closed = False
+        badge_engine.closed = False
         token2 = app.start_inventory_stack_scan(_candidates())
         assert token2 > token
         assert _wait_until(qapp, lambda: len(results) == 1 and results[0][0] == token2)
         assert calls["scan"]["grid"] == InventoryGridGeometry(2, 1, 0, 0, 64, 64, 0, 0)
         assert engine.closed is True
+        assert badge_engine.closed is True
+        assert calls["scan"]["badge_ocr"] is badge_engine
+    finally:
+        app.shutdown()
+
+
+def test_create_badge_ocr_uses_tesseract_psm10_only_when_available(monkeypatch):
+    created: list[dict] = []
+
+    class Unavailable:
+        @staticmethod
+        def is_available():
+            return False
+
+        def __init__(self, **kwargs):
+            created.append(kwargs)
+            raise AssertionError("must not be constructed when unavailable")
+
+    monkeypatch.setattr(app_module, "TesseractOcr", Unavailable)
+    assert app_module._create_badge_ocr() is None
+    assert created == []
+
+    class Available:
+        @staticmethod
+        def is_available():
+            return True
+
+        def __init__(self, **kwargs):
+            created.append(kwargs)
+            self.kwargs = kwargs
+
+    monkeypatch.setattr(app_module, "TesseractOcr", Available)
+    engine = app_module._create_badge_ocr()
+    assert isinstance(engine, Available)
+    assert created == [{"psm": "10"}]
+
+    class Broken:
+        @staticmethod
+        def is_available():
+            return True
+
+        def __init__(self, **kwargs):
+            raise RuntimeError("tesseract boom")
+
+    monkeypatch.setattr(app_module, "TesseractOcr", Broken)
+    assert app_module._create_badge_ocr() is None
+
+
+def test_worker_job_tolerates_missing_badge_engine_and_closes_both_on_error(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app()
+    try:
+        image = Image.new("RGB", (64, 64))
+        engine = _FakeEngine()
+        badge_engine = _FakeEngine()
+        seen: dict = {}
+        monkeypatch.setattr(app_module, "capture_screen", lambda: image)
+        monkeypatch.setattr(app_module, "create_ocr", lambda: engine)
+        results: list[int] = []
+        failures: list[tuple[int, str]] = []
+        app.inventory_scan_done.connect(lambda token, result: results.append(token))
+        app.inventory_scan_failed.connect(
+            lambda token, msg: failures.append((token, msg))
+        )
+
+        def fake_scan(
+            img, *, ocr=None, candidates=None, grid=None, icon_index=None,
+            badge_ocr=None,
+        ):
+            seen["badge_ocr"] = badge_ocr
+            return _scan_result()
+
+        monkeypatch.setattr(app_module, "scan_inventory_stacks", fake_scan)
+
+        # Badge engine helper raising must not fail the scan: badge_ocr=None.
+        def broken_badge():
+            raise RuntimeError("badge engine constructor boom")
+
+        monkeypatch.setattr(app_module, "_create_badge_ocr", broken_badge)
+        token = app.start_inventory_stack_scan(_candidates())
+        assert token > 0
+        assert _wait_until(qapp, lambda: results == [token])
+        assert failures == []
+        assert seen["badge_ocr"] is None
+        assert engine.closed is True
+
+        # Helper returning None (Tesseract unavailable) is passed through too.
+        monkeypatch.setattr(app_module, "_create_badge_ocr", lambda: None)
+        engine.closed = False
+        results.clear()
+        token2 = app.start_inventory_stack_scan(_candidates())
+        assert token2 > token
+        assert _wait_until(qapp, lambda: results == [token2])
+        assert failures == []
+        assert seen["badge_ocr"] is None
+        assert engine.closed is True
+
+        # Both engines are closed in finally even when the scan itself raises.
+        monkeypatch.setattr(app_module, "_create_badge_ocr", lambda: badge_engine)
+
+        def boom_scan(*_args, **_kwargs):
+            raise RuntimeError("scan boom")
+
+        monkeypatch.setattr(app_module, "scan_inventory_stacks", boom_scan)
+        engine.closed = False
+        badge_engine.closed = False
+        token3 = app.start_inventory_stack_scan(_candidates())
+        assert token3 > token2
+        assert _wait_until(qapp, lambda: len(failures) == 1)
+        assert failures[0][0] == token3 and "RuntimeError: scan boom" in failures[0][1]
+        assert engine.closed is True and badge_engine.closed is True
     finally:
         app.shutdown()
 

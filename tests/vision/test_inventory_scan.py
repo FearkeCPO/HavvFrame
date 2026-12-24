@@ -11,6 +11,12 @@ import pytest
 from PIL import Image, ImageDraw
 
 from havvframe.vision.inventory_scan import (
+    BADGE_MAX_QTY,
+    BADGE_MIN_QTY,
+    BADGE_X0_FRACTION,
+    BADGE_X1_FRACTION,
+    BADGE_Y0_FRACTION,
+    BADGE_Y1_FRACTION,
     ICON_REGION_FRACTION,
     MAX_SCAN_CANDIDATES,
     MAX_SCAN_CELLS,
@@ -24,10 +30,12 @@ from havvframe.vision.inventory_scan import (
     StackCandidate,
     coerce_scan_candidates,
     default_stack_grid,
+    extract_badge_region,
     extract_icon_region,
     grid_from_env,
     match_stack_name,
     normalize_scan_text,
+    parse_badge_quantity,
     parse_grid_spec,
     parse_stack_cell_text,
     scan_inventory_stacks,
@@ -104,11 +112,17 @@ def test_geometry_accepts_exactly_the_cell_cap():
     assert len(grid.cell_boxes((MAX_SCAN_CELLS, 1))) == MAX_SCAN_CELLS
 
 
-def test_default_stack_grid_is_proportional_and_clamped():
+def test_default_stack_grid_is_calibrated_and_scales_proportionally():
+    reference = default_stack_grid(2560, 1440)
+    assert reference == InventoryGridGeometry(6, 4, 128, 264, 240, 240, 35, 40)
     small = default_stack_grid(1920, 1080)
     large = default_stack_grid(2560, 1440)
-    assert small.columns == large.columns == 8
-    assert small.rows == large.rows == 5
+    assert small.columns == large.columns == 6
+    assert small.rows == large.rows == 4
+    assert (
+        small.left, small.top, small.cell_width, small.cell_height,
+        small.gap_x, small.gap_y,
+    ) == (96, 198, 180, 180, 26, 30)
     assert large.cell_width > small.cell_width
     assert large.left > small.left
     for grid, size in ((small, (1920, 1080)), (large, (2560, 1440))):
@@ -222,6 +236,80 @@ def test_normalize_scan_text():
     # Latin OCR look-alikes fold to Cyrillic so mixed-script OCR still matches.
     assert normalize_scan_text("Mорфиды") == "морфиды"  # Latin M + Cyrillic
     assert normalize_scan_text("MORPHICS") == normalize_scan_text("morphics")
+
+
+# --------------------------------------------------------------------------- quantity badges
+def test_badge_region_fractions_at_reference_scale_and_scaled_cells():
+    assert (
+        BADGE_X0_FRACTION, BADGE_X1_FRACTION, BADGE_Y0_FRACTION, BADGE_Y1_FRACTION
+    ) == (0.200, 0.325, 0.033, 0.183)
+    cell = Image.new("RGB", (240, 240), (0, 0, 0))
+    px = cell.load()
+    px[48, 8] = (255, 0, 0)  # calibrated box corners: x 48..78, y 8..44
+    px[77, 8] = (0, 0, 255)
+    px[48, 43] = (255, 255, 0)
+    px[77, 43] = (0, 255, 0)
+    for outside in ((47, 8), (78, 8), (48, 7), (48, 44), (0, 0), (239, 239)):
+        px[outside] = (9, 9, 9)
+    region = extract_badge_region(cell)
+    assert region is not None
+    assert region.size == (30, 36)
+    assert [region.getpixel(p) for p in ((0, 0), (29, 0), (0, 35), (29, 35))] == [
+        (255, 0, 0), (0, 0, 255), (255, 255, 0), (0, 255, 0),
+    ]
+    assert region.getpixel((15, 15)) == (0, 0, 0)  # no pixel from outside the box
+
+    scaled = extract_badge_region(Image.new("RGB", (120, 120)))
+    assert scaled is not None and scaled.size == (15, 18)  # x 24..39, y 4..22
+    with pytest.raises(TypeError):
+        extract_badge_region("not-an-image")  # type: ignore[arg-type]
+
+
+def test_badge_region_is_safe_for_tiny_cells():
+    for size in ((1, 1), (2, 2), (3, 3), (4, 4)):
+        assert extract_badge_region(Image.new("RGB", size)) is None
+    tiny = extract_badge_region(Image.new("RGB", (5, 5)))
+    assert tiny is not None and tiny.size == (1, 1)
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("3", 3),
+        (" 2. ", 2),
+        ("12", 12),
+        ("9999", 9999),
+        (":3,", 3),
+        ("2\n", 2),
+        ("  2  ", 2),
+    ],
+)
+def test_parse_badge_quantity_accepts_a_single_integer_2_to_9999(text, expected):
+    assert parse_badge_quantity(text) == expected
+
+
+def test_parse_badge_quantity_accepts_ocr_result_and_mapping_text():
+    assert parse_badge_quantity(OcrResult(text="2", lines=["2"])) == 2
+    assert parse_badge_quantity({"text": "3"}) == 3
+    assert parse_badge_quantity(OcrResult(text="  4  ", lines=[])) == 4
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "", "   ", "—", "-=", "=", "р", "3 4", "3\n4", "2\n2", "0", "1", "0001",
+        "-3", "+3", "10000", "3.5", "2a", "x2", "--2", "2,000", "9 999",
+    ],
+)
+def test_parse_badge_quantity_rejects_garbage_multi_number_and_bad_range(text):
+    assert parse_badge_quantity(text) is None
+
+
+def test_parse_badge_quantity_rejects_bool_and_none():
+    assert parse_badge_quantity(True) is None
+    assert parse_badge_quantity(False) is None
+    assert parse_badge_quantity(None) is None
+    assert (BADGE_MIN_QTY, BADGE_MAX_QTY) == (2, 9999)
 
 
 # --------------------------------------------------------------------------- name matching
@@ -559,6 +647,108 @@ def test_scan_validates_inputs_and_default_grid_crops_only_grid_cells():
     assert result.summary["scanned"] == expected_cells
     assert result.summary["empty"] == expected_cells
     assert result.suggestions == ()
+
+
+# --------------------------------------------------------------------------- optional quantity badges
+class _FakeBadgeOcr:
+    """Fake top-left badge OCR: one canned result per cell (str/OcrResult/exception)."""
+
+    def __init__(self, results):
+        self._results = list(results)
+        self.calls: list[tuple[tuple[int, int], str]] = []
+        self.closed = False
+
+    def recognize(self, image, variant="mask"):
+        self.calls.append((image.size, variant))
+        item = self._results.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        if isinstance(item, OcrResult):
+            return item
+        text = str(item)
+        return OcrResult(text=text, lines=text.splitlines(), variant=variant)
+
+    def close(self):
+        self.closed = True
+
+
+def _badge_grid(columns: int = 2):
+    return InventoryGridGeometry(columns, 1, 0, 0, 20, 20)
+
+
+def test_badge_ocr_overrides_name_ocr_qty_and_skips_cells_without_a_badge():
+    image = Image.new("RGB", (40, 20))
+    names = _FakeOcr([["Морфиды", "7"], ["Нейроды"]])
+    badge = _FakeBadgeOcr(["3", "—"])
+    result = scan_inventory_stacks(
+        image, ocr=names, candidates=_scan_candidates(), grid=_badge_grid(),
+        badge_ocr=badge,
+    )
+    assert [(s.ref, s.qty) for s in result.suggestions] == [("morphics", 3)]
+    assert [cell.status for cell in result.cells] == ["matched", "no_qty"]
+    assert result.cells[0].qty == 3  # the valid badge overrides the last-line "7"
+    assert result.cells[1].ref == "neurodes" and result.cells[1].qty is None
+    # no badge is NOT read as quantity 1: quantity 1 is never inferred
+    assert result.summary["matched"] == 1 and result.summary["no_qty"] == 1
+    assert result.summary["error"] == 0
+    assert len(names.calls) == 2 and all(v == "mask" for _s, v in names.calls)
+    assert len(badge.calls) == 2
+    assert all(variant == "mask3" for _size, variant in badge.calls)
+    assert all(size == (2, 3) for size, _variant in badge.calls)
+    assert badge.closed is False  # the caller owns and closes the badge engine
+
+
+def test_badge_ocr_garbage_one_or_error_keeps_no_qty_without_failing_the_cell():
+    image = Image.new("RGB", (60, 20))
+    names = _FakeOcr([["Морфиды"], ["Нейроды"], ["Галлий"]])
+    badge = _FakeBadgeOcr(["1", "—", RuntimeError("badge boom")])
+    result = scan_inventory_stacks(
+        image, ocr=names, candidates=_scan_candidates(), grid=_badge_grid(3),
+        badge_ocr=badge,
+    )
+    assert [cell.status for cell in result.cells] == ["no_qty", "no_qty", "no_qty"]
+    assert [cell.ref for cell in result.cells] == ["morphics", "neurodes", "gallium"]
+    assert all(cell.qty is None for cell in result.cells)
+    assert result.suggestions == ()
+    assert result.summary["no_qty"] == 3 and result.summary["error"] == 0
+    assert len(badge.calls) == 3
+    assert len(names.calls) == 3
+
+
+def test_badge_ocr_plain_callable_is_supported():
+    image = Image.new("RGB", (20, 20))
+    names = _FakeOcr([["Морфиды"]])
+    seen: list[tuple[int, int]] = []
+
+    def badge_engine(crop):
+        seen.append(crop.size)
+        return "2"
+
+    result = scan_inventory_stacks(
+        image, ocr=names, candidates=_scan_candidates(),
+        grid=InventoryGridGeometry(1, 1, 0, 0, 20, 20), badge_ocr=badge_engine,
+    )
+    assert [(s.ref, s.qty) for s in result.suggestions] == [("morphics", 2)]
+    assert seen == [(2, 3)]
+
+
+def test_badge_ocr_none_adds_no_extra_calls_and_keeps_existing_behavior():
+    image = Image.new("RGB", (40, 20))
+    names = _FakeOcr([["Морфиды", "5"], ["Нейроды"]])
+    result = scan_inventory_stacks(
+        image, ocr=names, candidates=_scan_candidates(), grid=_badge_grid(),
+    )
+    assert len(names.calls) == 2  # name OCR only: no badge calls were made
+    assert [(s.ref, s.qty) for s in result.suggestions] == [("morphics", 5)]
+    assert result.cells[1].status == "no_qty"
+    names2 = _FakeOcr([["Морфиды", "5"], ["Нейроды"]])
+    result2 = scan_inventory_stacks(
+        image, ocr=names2, candidates=_scan_candidates(), grid=_badge_grid(),
+        badge_ocr=None,
+    )
+    assert len(names2.calls) == 2
+    assert result2.summary == result.summary
+    assert result2.suggestions == result.suggestions
 
 
 # --------------------------------------------------------------------------- optional icon matching
