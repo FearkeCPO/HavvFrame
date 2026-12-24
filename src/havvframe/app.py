@@ -28,7 +28,7 @@ from .core.config import AppConfig, clamp_hud_offset, load_config, save_config
 from .core.db import Database
 from .core.matching import RewardMatcher
 from .core.models import InventorySnapshot, RewardCard
-from .game.ee_log import EELogEvent, EELogWatcher
+from .game.ee_log import EELogEvent, EELogWatcher, read_recent_screen_state
 from .game.debug_output import DebugOutputWatcher, event_timestamp
 from .game.state_machine import OPEN, READY, RewardStateMachine
 from .inventory.alecaframe import AlecaFrameWatcher, read_alecaframe
@@ -2729,6 +2729,25 @@ class HavvFrameApp(QObject):
             self._ocr_monitor_watcher = None
             return
         self._ocr_monitor_watcher = watcher
+        # start() positioned the tail at EOF.  If a monitored screen was ALREADY
+        # open before the watcher came up (enable, app start, mode switch), its
+        # opening marker is behind us: replay a bounded recent tail once and
+        # start the session for the screen still open there.  Stop the replay
+        # at the watcher's initial EOF boundary: lines appended after start()
+        # belong exclusively to the watcher, never to this snapshot.
+        try:
+            recent_kind = read_recent_screen_state(
+                self._ee_log_file, end_offset=watcher.start_offset
+            )
+            if (
+                recent_kind is not None
+                and self._ocr_monitor_watcher is watcher
+                and self._ocr_monitor_should_watch()
+                and not self._ocr_monitor_active
+            ):
+                self._start_ocr_monitor_session(recent_kind)
+        except Exception as exc:  # noqa: BLE001 - resume must never break the watcher
+            log.warning("OCR monitor resume failed: %s", type(exc).__name__)
 
     def _stop_ocr_monitor_watcher(self) -> None:
         watcher = self._ocr_monitor_watcher

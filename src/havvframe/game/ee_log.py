@@ -44,6 +44,7 @@ __all__ = [
     "EELogWatcher",
     "parse_ee_line",
     "read_events",
+    "read_recent_screen_state",
     "EVENT_KINDS",
 ]
 
@@ -224,6 +225,87 @@ def read_events(path: Union[str, Path], *, start_at_end: bool = False) -> list[E
     return events
 
 
+def read_recent_screen_state(
+    path: Union[str, Path],
+    *,
+    max_bytes: int = 256 * 1024,
+    now: Optional[float] = None,
+    max_age_s: float = 600,
+    end_offset: Optional[int] = None,
+) -> Optional[str]:
+    """Return the OCR-monitored screen still open at the end of a fresh EE.log tail.
+
+    ``"stack"`` / ``"relic"`` mirror what the app's monitor handler would be
+    tracking after replaying the same markers in order; ``None`` means no screen
+    is known to be open.  Only the last ``max_bytes`` are read: when the tail
+    starts mid-file its first (possibly partial) line is discarded, and the
+    final line is parsed only once it is newline-terminated.  A log untouched
+    for more than ``max_age_s`` is treated as stale, so a screen marker left
+    over from a crashed session never starts a monitor.
+
+    ``end_offset`` limits the snapshot to bytes before that offset (the EOF
+    boundary captured by a tail watcher before it started polling).  Lines
+    appended after the boundary then belong only to the watcher.  If the file
+    has since become shorter than the boundary, that snapshot is gone and
+    ``None`` is returned.
+    """
+    if max_bytes <= 0:
+        return None
+    p = Path(path)
+    try:
+        st = os.stat(p)
+    except OSError:
+        return None
+    current = time.time() if now is None else now
+    if current - st.st_mtime > max_age_s:
+        return None
+    size = st.st_size if end_offset is None else int(end_offset)
+    if size < 0 or size > st.st_size:
+        return None
+    if size <= 0:
+        return None
+    start = max(0, size - max_bytes)
+    try:
+        with open(p, "rb") as fh:
+            # A window that starts right after a newline is already on a line
+            # boundary; only a genuine mid-line cut needs its first line dropped.
+            at_boundary = True
+            if start > 0:
+                fh.seek(start - 1)
+                at_boundary = fh.read(1) == b"\n"
+            fh.seek(start)
+            data = fh.read(size - start)
+    except OSError:
+        return None
+    if not data:
+        return None
+    if not at_boundary:
+        nl = data.find(b"\n")
+        if nl < 0:
+            return None
+        data = data[nl + 1:]
+    # The last split segment has no terminating newline (or is the empty tail
+    # after one): ignore it so a line still being written cannot count.
+    lines = data.split(b"\n")[:-1]
+    state: Optional[str] = None
+    for raw in lines:
+        text = raw.decode("utf-8", "replace").lstrip("\ufeff").rstrip("\r")
+        ev = parse_ee_line(text)
+        if ev is None:
+            continue
+        if ev.kind == "inventory_open":
+            state = "stack"
+        elif ev.kind == "inventory_close":
+            state = None
+        elif ev.kind == "relic_open":
+            state = "relic"
+        elif ev.kind == "relic_close" and state == "relic":
+            state = None
+        elif ev.kind == "reset":
+            state = None
+    return state
+
+
 class EELogWatcher:
     """Polling tail of EE.log with EOF, partial-line, truncation and rotation support.
 
@@ -265,6 +347,7 @@ class EELogWatcher:
         self._thread: Optional[threading.Thread] = None
         self._initialized = False
         self._offset = 0
+        self._start_offset: Optional[int] = None
         self._identity: Optional[tuple[int, int]] = None
         self._partial = b""
         self._skip_partial = False
@@ -276,6 +359,11 @@ class EELogWatcher:
     @property
     def offset(self) -> int:
         return self._offset
+
+    @property
+    def start_offset(self) -> Optional[int]:
+        """Byte offset this watcher started reading from (None until initialized)."""
+        return self._start_offset
 
     @property
     def is_running(self) -> bool:
@@ -299,6 +387,7 @@ class EELogWatcher:
         if st is None:
             # Log does not exist yet: when it appears later, read it from the start.
             self._offset = 0
+            self._start_offset = 0
             self._identity = None
             self._had_file = False
             return
@@ -310,6 +399,7 @@ class EELogWatcher:
             self._skip_partial = self._ends_mid_line(st.st_size)
         else:
             self._offset = 0
+        self._start_offset = self._offset
 
     def _ends_mid_line(self, size: int) -> bool:
         if size <= 0:

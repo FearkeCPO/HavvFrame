@@ -1,6 +1,7 @@
 """Stage 19B offline tests: automatic OCR inventory monitor, UI, prefill/confirm."""
 from __future__ import annotations
 
+import os
 import threading
 import time
 from pathlib import Path
@@ -26,6 +27,10 @@ REF_A = "/Lotus/Types/Items/MiscItems/OcrMonA"
 REF_B = "/Lotus/Types/Items/MiscItems/OcrMonB"
 REF_C = "/Lotus/Types/Items/MiscItems/OcrMonC"
 REF_ABSENT = "/Lotus/Types/Items/MiscItems/OcrMonAbsent"
+_STACK_OPEN_LINE = "10501.000 Script [Info]: InventoryTest.lua: DBG: HudVis 1"
+_STACK_CLOSE_LINE = "10502.000 Script [Info]: InventoryTest.lua: DBG: HudVis 0"
+_RELIC_OPEN_LINE = "10520.000 Script [Info]: ThemedProjectionManager.lua: PopulateInventoryGrid"
+_RELIC_CLOSE_LINE = "10520.100 Script [Info]: Created /Lotus/Interface/TopMenu.swf"
 
 
 def _app(
@@ -174,6 +179,29 @@ def _install_idle_worker(monkeypatch):
 
     monkeypatch.setattr(app_module, "InventoryMonitorWorker", _IdleWorker)
     return created
+
+
+def _append_lines_after_watcher_start(
+    monkeypatch, log_path: Path, text: str
+) -> None:
+    """Feed the log right after the watcher captures its initial EOF boundary.
+
+    Reproduces lines arriving between ``EELogWatcher.start()`` and the app's
+    one-time replay read: they must be delivered only by the watcher.
+    """
+    real_watcher = app_module.EELogWatcher
+    done = {"value": False}
+
+    class _AppendOnStartWatcher(real_watcher):
+        def start(self):
+            watcher = super().start()
+            if not done["value"]:
+                done["value"] = True
+                with log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(text)
+            return watcher
+
+    monkeypatch.setattr(app_module, "EELogWatcher", _AppendOnStartWatcher)
 
 
 def _record_session(app: HavvFrameApp, observations: dict[str, int]) -> str:
@@ -475,6 +503,195 @@ def test_monitor_watcher_startup_and_mode_switch_gating(temp_data_dir):
         assert app2._ocr_monitor_watcher.is_running is True
     finally:
         app2.shutdown()
+
+
+def test_recent_inventory_open_resumes_on_app_start_and_eof_close_stops_it(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    created = _install_idle_worker(monkeypatch)
+    notices: list[str] = []
+    app.notice.connect(notices.append)
+    log_path = Path(app._ee_log_file)
+    log_path.write_bytes((_STACK_OPEN_LINE + "\n").encode("utf-8"))
+    app.start()
+    try:
+        watcher = app._ocr_monitor_watcher
+        assert watcher is not None and watcher.is_running
+        assert app._ocr_monitor_active is True
+        status = app.ocr_monitor_status()
+        assert status["kind"] == "stack"
+        assert status["session_id"].startswith("ocr-monitor-")
+        assert _wait_until(qapp, lambda: bool(created) and created[0].ran)
+        assert len(created) == 1
+        # The watcher still tails from EOF: a line appended after start works.
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(_STACK_CLOSE_LINE + "\n")
+        assert _wait_until(qapp, lambda: app._ocr_monitor_active is False)
+        assert any("OCR-инвентарь" in n for n in notices)
+        assert watcher.is_running
+        assert len(created) == 1  # one-time replay, not a second session
+    finally:
+        app.shutdown()
+
+
+def test_recent_inventory_open_resumes_on_enable_and_mode_switch(
+    temp_data_dir, qapp, monkeypatch
+):
+    created = _install_idle_worker(monkeypatch)
+    log_path = Path(temp_data_dir) / "test-ee.log"
+    log_path.write_bytes((_STACK_OPEN_LINE + "\n").encode("utf-8"))
+
+    app = _app(temp_data_dir, monitor=False)
+    _seed(app, {REF_A: 2})
+    app.start()
+    try:
+        assert app._ocr_monitor_watcher is None and created == []
+        app.set_ocr_auto_monitor_enabled(True)
+        assert app._ocr_monitor_active is True
+        assert app.ocr_monitor_status()["kind"] == "stack"
+        assert len(created) == 1
+    finally:
+        app.shutdown()
+
+    app2 = _app(temp_data_dir, monitor=True, mode="alecaframe")
+    _seed(app2, {REF_A: 2})
+    app2.start()
+    try:
+        assert app2._ocr_monitor_watcher is None and len(created) == 1
+        app2.set_inventory_mode("ledgerx")
+        assert app2._ocr_monitor_active is True
+        assert app2.ocr_monitor_status()["kind"] == "stack"
+        assert len(created) == 2
+    finally:
+        app2.shutdown()
+
+
+def test_recent_inventory_close_does_not_resume_but_new_open_does(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    created = _install_idle_worker(monkeypatch)
+    log_path = Path(app._ee_log_file)
+    log_path.write_bytes(
+        (_STACK_OPEN_LINE + "\n" + _STACK_CLOSE_LINE + "\n").encode("utf-8")
+    )
+    app.start()
+    try:
+        assert app._ocr_monitor_watcher is not None
+        assert app._ocr_monitor_active is False and created == []
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(_STACK_OPEN_LINE + "\n")
+        assert _wait_until(qapp, lambda: app._ocr_monitor_active is True)
+        assert len(created) == 1
+    finally:
+        app.shutdown()
+
+
+def test_stale_inventory_open_does_not_resume_but_new_open_does(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    created = _install_idle_worker(monkeypatch)
+    log_path = Path(app._ee_log_file)
+    log_path.write_bytes((_STACK_OPEN_LINE + "\n").encode("utf-8"))
+    old = time.time() - 3600
+    os.utime(log_path, (old, old))
+    app.start()
+    try:
+        assert app._ocr_monitor_watcher is not None
+        assert app._ocr_monitor_active is False and created == []
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(_STACK_OPEN_LINE + "\n")
+        assert _wait_until(qapp, lambda: app._ocr_monitor_active is True)
+        assert len(created) == 1
+    finally:
+        app.shutdown()
+
+
+def test_resumed_session_stops_silently_on_log_truncation_reset(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    created = _install_idle_worker(monkeypatch)
+    notices: list[str] = []
+    app.notice.connect(notices.append)
+    log_path = Path(app._ee_log_file)
+    log_path.write_bytes((_STACK_OPEN_LINE + "\n").encode("utf-8"))
+    app.start()
+    try:
+        assert app._ocr_monitor_active is True
+        stop_event = app._ocr_monitor_stop
+        log_path.write_bytes(b"")  # truncation -> watcher emits reset
+        assert _wait_until(qapp, lambda: app._ocr_monitor_active is False)
+        assert stop_event is not None and stop_event.is_set()
+        assert not any("OCR-инвентарь" in n for n in notices)
+        assert len(created) == 1
+        watcher = app._ocr_monitor_watcher
+        assert watcher is not None and watcher.is_running
+    finally:
+        app.shutdown()
+
+
+def test_resumed_stack_ignores_relic_close_lines(temp_data_dir, qapp, monkeypatch):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    created = _install_idle_worker(monkeypatch)
+    log_path = Path(app._ee_log_file)
+    log_path.write_bytes(
+        (_STACK_OPEN_LINE + "\n" + _RELIC_CLOSE_LINE + "\n").encode("utf-8")
+    )
+    app.start()
+    try:
+        assert app._ocr_monitor_active is True
+        assert app.ocr_monitor_status()["kind"] == "stack"
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(_RELIC_CLOSE_LINE + "\n")
+        assert _wait_until(
+            qapp, lambda: app._ocr_monitor_active is False, timeout=0.25
+        ) is False
+        assert app._ocr_monitor_active is True
+        assert len(created) == 1
+    finally:
+        app.shutdown()
+
+
+def test_lines_appended_after_eof_are_delivered_once_by_the_watcher(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    created = _install_idle_worker(monkeypatch)
+    notices: list[str] = []
+    app.notice.connect(notices.append)
+    log_path = Path(app._ee_log_file)
+    log_path.write_bytes(b"")
+    _append_lines_after_watcher_start(
+        monkeypatch, log_path, _STACK_OPEN_LINE + "\n" + _RELIC_OPEN_LINE + "\n"
+    )
+    app.start()
+    try:
+        assert _wait_until(
+            qapp,
+            lambda: app._ocr_monitor_active is True
+            and app.ocr_monitor_status()["kind"] == "relic",
+        )
+        assert _wait_until(
+            qapp, lambda: len(created) == 2 and all(w.ran for w in created)
+        )
+        assert _wait_until(qapp, lambda: False, timeout=0.25) is False
+        # One stack session then one relic session, each from its own watcher
+        # event; the replay at the empty EOF boundary must not duplicate them.
+        assert len(created) == 2
+        assert notices == []
+        assert app._ocr_monitor_active is True
+        assert app.ocr_monitor_status()["kind"] == "relic"
+    finally:
+        app.shutdown()
 
 
 def test_dedicated_ee_watcher_handles_inventory_open_close_and_ignores_false_markers(

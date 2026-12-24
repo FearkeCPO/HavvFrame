@@ -28,6 +28,8 @@ V10_PLATINUM = "/Lotus/Types/Game/Projections/T2VoidProjectionXakuPrimeDPlatinum
 T9_BRONZE = "/Lotus/Types/Game/Projections/T1VoidProjectionHarrowPrimeDBronze"
 Y2_BRONZE = "/Lotus/Types/Game/Projections/T2VoidProjectionStyanaxPrimeBBronze"
 REF_A = "/Lotus/Types/Items/MiscItems/OcrRelicMonA"
+_RELIC_OPEN_LINE = "10520.000 Script [Info]: ThemedProjectionManager.lua: PopulateInventoryGrid"
+_RELIC_CLOSE_LINE = "10520.100 Script [Info]: Created /Lotus/Interface/TopMenu.swf"
 
 
 def _app(data_dir, *, monitor: bool = True, mode: str = "ledgerx") -> HavvFrameApp:
@@ -150,6 +152,29 @@ def _install_fake_worker(monkeypatch):
     return created
 
 
+def _append_lines_after_watcher_start(
+    monkeypatch, log_path: Path, text: str
+) -> None:
+    """Feed the log right after the watcher captures its initial EOF boundary.
+
+    Reproduces lines arriving between ``EELogWatcher.start()`` and the app's
+    one-time replay read: they must be delivered only by the watcher.
+    """
+    real_watcher = app_module.EELogWatcher
+    done = {"value": False}
+
+    class _AppendOnStartWatcher(real_watcher):
+        def start(self):
+            watcher = super().start()
+            if not done["value"]:
+                done["value"] = True
+                with log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(text)
+            return watcher
+
+    monkeypatch.setattr(app_module, "EELogWatcher", _AppendOnStartWatcher)
+
+
 def _install_worker_fakes(
     monkeypatch, *, frames, ref: str = "Meso V10", qty: int = 18,
     ocr_name: str = "raw relic Meso V10",
@@ -259,6 +284,102 @@ def test_relic_open_starts_relic_session_candidates_adapter_and_grid(
             "image": frame, "text_ocr": text_marker, "fast_ocr": fast_marker,
             "candidates": candidates, "grid": marker_grid,
         }
+    finally:
+        app.shutdown()
+
+
+def test_recent_relic_open_resumes_relic_session_on_app_start_and_close_stops_it(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    created = _install_fake_worker(monkeypatch)
+    notices: list[str] = []
+    app.notice.connect(notices.append)
+    log_path = Path(app._ee_log_file)
+    log_path.write_bytes((_RELIC_OPEN_LINE + "\n").encode("utf-8"))
+    app.start()
+    try:
+        watcher = app._ocr_monitor_watcher
+        assert watcher is not None and watcher.is_running
+        assert app._ocr_monitor_active is True
+        status = app.ocr_monitor_status()
+        assert status["kind"] == "relic"
+        assert status["session_id"].startswith("ocr-relic-monitor-")
+        assert _wait_until(qapp, lambda: bool(created) and created[0].ran)
+        assert len(created) == 1
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(_RELIC_CLOSE_LINE + "\n")
+        assert _wait_until(qapp, lambda: app._ocr_monitor_active is False)
+        assert any(n.startswith("OCR-реликвии") for n in notices)
+        assert app.ocr_monitor_status()["kind"] == "relic"
+        assert watcher.is_running
+        assert len(created) == 1
+    finally:
+        app.shutdown()
+
+
+def test_recent_closed_relic_log_does_not_resume(temp_data_dir, qapp, monkeypatch):
+    app = _app(temp_data_dir, monitor=True)
+    created = _install_fake_worker(monkeypatch)
+    log_path = Path(app._ee_log_file)
+    log_path.write_bytes(
+        (_RELIC_OPEN_LINE + "\n" + _RELIC_CLOSE_LINE + "\n").encode("utf-8")
+    )
+    app.start()
+    try:
+        assert app._ocr_monitor_watcher is not None
+        assert app._ocr_monitor_active is False and created == []
+    finally:
+        app.shutdown()
+
+
+def test_post_eof_relic_open_is_delivered_only_by_the_watcher(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    created = _install_fake_worker(monkeypatch)
+    notices: list[str] = []
+    app.notice.connect(notices.append)
+    log_path = Path(app._ee_log_file)
+    log_path.write_bytes(b"")
+    _append_lines_after_watcher_start(
+        monkeypatch, log_path, _RELIC_OPEN_LINE + "\n"
+    )
+    app.start()
+    try:
+        assert _wait_until(qapp, lambda: app._ocr_monitor_active is True)
+        assert app.ocr_monitor_status()["kind"] == "relic"
+        assert _wait_until(qapp, lambda: bool(created) and created[0].ran)
+        assert _wait_until(qapp, lambda: False, timeout=0.25) is False
+        assert len(created) == 1
+        assert notices == []
+    finally:
+        app.shutdown()
+
+
+def test_replay_stops_at_watcher_eof_boundary_and_close_is_seen_once(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    created = _install_fake_worker(monkeypatch)
+    notices: list[str] = []
+    app.notice.connect(notices.append)
+    log_path = Path(app._ee_log_file)
+    log_path.write_bytes((_RELIC_OPEN_LINE + "\n").encode("utf-8"))
+    _append_lines_after_watcher_start(
+        monkeypatch, log_path, _RELIC_CLOSE_LINE + "\n"
+    )
+    app.start()
+    try:
+        # The line already present before start() is replayed synchronously...
+        assert app._ocr_monitor_active is True
+        assert app.ocr_monitor_status()["kind"] == "relic"
+        # ...and the line appended after the EOF boundary only arrives once.
+        assert _wait_until(qapp, lambda: app._ocr_monitor_active is False)
+        assert _wait_until(qapp, lambda: False, timeout=0.2) is False
+        assert len(created) == 1
+        assert len(notices) == 1 and notices[0].startswith("OCR-реликвии")
+        assert app.ocr_monitor_status()["last_summary"].startswith("OCR-реликвии")
     finally:
         app.shutdown()
 

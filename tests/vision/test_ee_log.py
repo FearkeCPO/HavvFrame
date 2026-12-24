@@ -1,12 +1,19 @@
 """EE.log marker parsing and EELogWatcher robustness (EOF, '!', rotation, batches)."""
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 
 import pytest
 
-from havvframe.game.ee_log import EELogEvent, EELogWatcher, parse_ee_line, read_events
+from havvframe.game.ee_log import (
+    EELogEvent,
+    EELogWatcher,
+    parse_ee_line,
+    read_events,
+    read_recent_screen_state,
+)
 
 # Fixtures live in a uniquely named module (not conftest.py) so that a full
 # `pytest tests` run never shadows tests/core or tests/market conftest modules.
@@ -338,3 +345,143 @@ def test_watcher_tolerates_utf8_bom_and_crlf(tmp_path):
     batch = w.poll_once()
     assert _kinds(batch) == ["open"]
     assert batch[0].text == OPEN
+
+
+# --------------------------------------------------------------------------- recent screen state
+INV_OPEN = "10500.000 Script [Info]: InventoryTest.lua: InventoryTest - CurrMode: Inventory"
+INV_CLOSE = "10500.100 Script [Info]: InventoryTest.lua: DBG: HudVis 0"
+RELIC_OPEN = "10520.000 Script [Info]: ThemedProjectionManager.lua: PopulateInventoryGrid"
+RELIC_CLOSE = "10520.100 Script [Info]: Created /Lotus/Interface/TopMenu.swf"
+RESET = "10544.927 Net [Info]: MatchingService::EndSession"
+
+
+@pytest.mark.parametrize(
+    ("lines", "expected"),
+    [
+        ([INV_OPEN], "stack"),
+        ([INV_OPEN, INV_CLOSE], None),
+        ([INV_CLOSE], None),
+        ([RELIC_OPEN], "relic"),
+        ([RELIC_OPEN, RELIC_CLOSE], None),
+        # relic_close ends only a relic screen, never the stack inventory.
+        ([INV_OPEN, RELIC_CLOSE], "stack"),
+        # inventory_close ends whatever monitor session was active.
+        ([RELIC_OPEN, INV_CLOSE], None),
+        ([RELIC_OPEN, INV_OPEN], "stack"),
+        ([INV_OPEN, RELIC_OPEN], "relic"),
+        # relic_open replaces the stack session, so closing it leaves nothing.
+        ([INV_OPEN, RELIC_OPEN, RELIC_CLOSE], None),
+        ([RELIC_OPEN, RELIC_CLOSE, INV_OPEN], "stack"),
+        ([INV_OPEN, INV_CLOSE, INV_OPEN], "stack"),
+        ([INV_OPEN, RELIC_OPEN, INV_CLOSE, INV_OPEN], "stack"),
+        # reset (EE.log truncation / EndSession) ends any screen.
+        ([INV_OPEN, RESET], None),
+        ([RELIC_OPEN, RESET], None),
+        ([INV_OPEN, RESET, RELIC_OPEN], "relic"),
+        # Unrelated markers do not change the tracked screen.
+        ([INV_OPEN, READY, CLOSE, "10544.000 Sys [Info]: WM_ACTIVATEAPP 0"], "stack"),
+        ([INV_OPEN, "10520.100 Script [Info]: Created /Lotus/Interface/EpisodeStatus.swf"], "stack"),
+    ],
+)
+def test_read_recent_screen_state_replays_markers(tmp_path, lines, expected):
+    log = tmp_path / "EE.log"
+    log.write_bytes(_lines(*lines))
+    assert read_recent_screen_state(log) == expected
+
+
+def test_read_recent_screen_state_missing_empty_and_no_open(tmp_path):
+    log = tmp_path / "EE.log"
+    assert read_recent_screen_state(log) is None
+    log.write_bytes(b"")
+    assert read_recent_screen_state(log) is None
+    log.write_bytes(_lines(
+        READY, CLOSE, RESET,
+        "10500.020 Script [Info]: FocusManager.lua: DBG: HudVis 1",
+        "10500.030 Script [Info]: InventoryTest.lua: InventoryTest - CurrMode: Selecting Enemies",
+    ))
+    assert read_recent_screen_state(log) is None
+
+
+def test_read_recent_screen_state_mtime_freshness(tmp_path):
+    log = tmp_path / "EE.log"
+    log.write_bytes(_lines(INV_OPEN))
+    mtime = 1_700_000_000.0
+    os.utime(log, (mtime, mtime))
+    assert read_recent_screen_state(log, now=mtime, max_age_s=600) == "stack"
+    assert read_recent_screen_state(log, now=mtime + 600, max_age_s=600) == "stack"
+    assert read_recent_screen_state(log, now=mtime + 600.001, max_age_s=600) is None
+    assert read_recent_screen_state(log, now=mtime + 601) is None
+
+
+def test_read_recent_screen_state_bom_crlf_and_bang_prefix(tmp_path):
+    log = tmp_path / "EE.log"
+    payload = b"\xef\xbb\xbf" + ("!" + INV_OPEN + "\r\n").encode("utf-8")
+    log.write_bytes(payload)
+    assert read_recent_screen_state(log) == "stack"
+    log.write_bytes(payload + ("!" + INV_CLOSE + "\r\n").encode("utf-8"))
+    assert read_recent_screen_state(log) is None
+
+
+def test_read_recent_screen_state_ignores_partial_first_and_last_lines(tmp_path):
+    log = tmp_path / "EE.log"
+    # The tail starts inside a non-marker line; its suffix alone would look like
+    # an inventory_open, so the partial first line must be discarded.
+    first = "9.000 Script [Info]: noise InventoryTest.lua: DBG: HudVis 1"
+    tail_start = first.index("InventoryTest.lua:")
+    payload = _lines(first, RELIC_CLOSE)
+    log.write_bytes(payload)
+    max_bytes = len(payload) - tail_start
+    assert read_recent_screen_state(log, max_bytes=max_bytes) is None
+    # The last line counts only after its terminating newline arrives.
+    log.write_bytes((INV_OPEN + "\n" + INV_CLOSE).encode("utf-8"))
+    assert read_recent_screen_state(log) == "stack"
+    log.write_bytes(INV_OPEN.encode("utf-8"))
+    assert read_recent_screen_state(log) is None
+    # A bounded tail that starts exactly at a line boundary keeps that line.
+    prefix = _lines("1.000 Sys [Info]: filler " + "x" * 100)
+    log.write_bytes(prefix + _lines(INV_OPEN))
+    assert read_recent_screen_state(log, max_bytes=len(_lines(INV_OPEN))) == "stack"
+
+
+def test_read_recent_screen_state_reads_only_a_bounded_tail(tmp_path):
+    log = tmp_path / "EE.log"
+    noise = "\n".join("1.000 Sys [Info]: filler " + "x" * 200 for _ in range(20))
+    log.write_bytes(_lines(INV_OPEN) + noise.encode("utf-8") + b"\n")
+    assert read_recent_screen_state(log) == "stack"
+    assert read_recent_screen_state(log, max_bytes=512) is None
+    assert read_recent_screen_state(log, max_bytes=0) is None
+    assert read_recent_screen_state(log, max_bytes=-1) is None
+
+
+def test_read_recent_screen_state_honours_end_offset(tmp_path):
+    log = tmp_path / "EE.log"
+    snapshot = _lines(INV_OPEN)
+    log.write_bytes(snapshot + _lines(INV_CLOSE))
+    assert read_recent_screen_state(log) is None
+    assert read_recent_screen_state(log, end_offset=len(snapshot)) == "stack"
+    # A boundary inside a line leaves that line incomplete, so it is ignored.
+    assert read_recent_screen_state(log, end_offset=len(snapshot) - 1) is None
+    assert read_recent_screen_state(log, end_offset=0) is None
+    assert read_recent_screen_state(log, end_offset=-1) is None
+    assert read_recent_screen_state(log, end_offset=log.stat().st_size + 1) is None
+
+
+def test_watcher_start_offset_is_the_initial_eof_boundary(tmp_path):
+    log = tmp_path / "EE.log"
+    payload = _lines(OPEN)
+    log.write_bytes(payload)
+    w = EELogWatcher(log, lambda e: None, start_at_end=True)
+    assert w.start_offset is None
+    w.start()
+    try:
+        boundary = len(payload)
+        assert w.start_offset == boundary
+        with log.open("ab") as fh:
+            fh.write(_lines(READY))
+        deadline = time.time() + 3.0
+        while time.time() < deadline and w.offset <= boundary:
+            time.sleep(0.02)
+        assert w.offset > boundary
+        assert w.start_offset == boundary  # never advances with the tail
+    finally:
+        w.stop()
