@@ -751,6 +751,38 @@ def test_badge_ocr_none_adds_no_extra_calls_and_keeps_existing_behavior():
     assert result2.suggestions == result.suggestions
 
 
+def test_badge_ocr_runs_only_for_cells_resolved_to_a_candidate():
+    image = Image.new("RGB", (60, 20))
+    names = _FakeOcr([["Морфиды", "7"], ["Орокин"], ["Абракадабра"]])
+    badge = _FakeBadgeOcr(["3"])  # only one badge call is expected
+    result = scan_inventory_stacks(
+        image, ocr=names, candidates=_scan_candidates(), grid=_badge_grid(3),
+        badge_ocr=badge,
+    )
+    assert len(badge.calls) == 1
+    assert result.cells[0].status == "matched" and result.cells[0].qty == 3
+    assert result.cells[1].status == "ambiguous" and result.cells[1].qty is None
+    assert result.cells[2].status == "unknown" and result.cells[2].qty is None
+    assert [(s.ref, s.qty) for s in result.suggestions] == [("morphics", 3)]
+    assert result.summary["matched"] == 1 and result.summary["no_qty"] == 0
+
+
+def test_badge_ocr_still_runs_for_a_cell_resolved_by_icon():
+    index = IconTemplateIndex({"catalyst": _ICONS["red"], "reactor": _ICONS["green"]})
+    image, grid = _icon_image([_ICONS["red"]])
+    names = _FakeOcr([["Орокин", "2"]])  # ambiguous OCR name; icon picks catalyst
+    badge = _FakeBadgeOcr(["4"])
+    result = scan_inventory_stacks(
+        image, ocr=names, candidates=_icon_candidates(), grid=grid,
+        icon_index=index, badge_ocr=badge,
+    )
+    cell = result.cells[0]
+    assert len(badge.calls) == 1
+    assert cell.status == "matched" and cell.ref == "catalyst"
+    assert cell.qty == 4 and cell.match_via == "icon"
+    assert [(s.ref, s.qty) for s in result.suggestions] == [("catalyst", 4)]
+
+
 # --------------------------------------------------------------------------- optional icon matching
 def _icon(kind: str) -> Image.Image:
     image = Image.new("RGB", (48, 34), (18, 22, 30))

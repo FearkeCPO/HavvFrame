@@ -885,7 +885,10 @@ def scan_inventory_stacks(
     OCR is attempted and behaviour/call counts are unchanged.  A valid badge
     quantity (2..9999, see :func:`parse_badge_quantity`) overrides the cell's
     parsed quantity; badge errors only lose that quantity, never the cell.
-    The caller owns and closes ``badge_ocr`` (the scanner never closes it).
+    Badge OCR is only called for cells that resolved to a candidate (unique
+    name match or confident icon); ambiguous/unknown/empty cells are skipped
+    for speed.  The caller owns and closes ``badge_ocr`` (the scanner never
+    closes it).
     """
     if not isinstance(image, Image.Image):
         raise TypeError("image must be a PIL.Image.Image")
@@ -958,16 +961,6 @@ def _scan_with_ocr(
             )
             continue
         name, qty = _parse_lines(lines) if lines else ("", None)
-        if badge_ocr is not None:
-            badge_crop = extract_badge_region(cell_crop)
-            if badge_crop is not None:
-                try:
-                    badge_raw = _call_ocr(badge_ocr, badge_crop, variant="mask3")
-                    badge_qty = parse_badge_quantity(badge_raw)
-                except Exception:  # noqa: BLE001 - optional badge read; keep the name
-                    badge_qty = None
-                if badge_qty is not None:
-                    qty = badge_qty
         name_match = (
             _match_in_index(name, entries, exact, SCAN_ACCEPT_SCORE, SCAN_AMBIGUITY_MARGIN)
             if name
@@ -1003,6 +996,20 @@ def _scan_with_ocr(
                     final_ref, match_via = icon_key, "icon"
                     if icon_distance is not None:
                         score = round(max(0.0, 1.0 - float(icon_distance)) * 100.0, 2)
+        # Badge OCR is the expensive part (one Tesseract process per cell), so
+        # it only runs for cells that already resolved to a candidate by name or
+        # by a confident icon.  Ambiguous/unknown/empty cells keep qty=None and
+        # are never proposed (they could not produce a suggestion anyway).
+        if final_ref is not None and badge_ocr is not None:
+            badge_crop = extract_badge_region(cell_crop)
+            if badge_crop is not None:
+                try:
+                    badge_raw = _call_ocr(badge_ocr, badge_crop, variant="mask3")
+                    badge_qty = parse_badge_quantity(badge_raw)
+                except Exception:  # noqa: BLE001 - optional badge read; keep the name
+                    badge_qty = None
+                if badge_qty is not None:
+                    qty = badge_qty
         if final_ref is not None:
             if isinstance(qty, int) and not isinstance(qty, bool) and qty > 0:
                 cells.append(

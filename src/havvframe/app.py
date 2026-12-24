@@ -32,6 +32,8 @@ from .game.ee_log import EELogEvent, EELogWatcher
 from .game.debug_output import DebugOutputWatcher, event_timestamp
 from .game.state_machine import OPEN, READY, RewardStateMachine
 from .inventory.alecaframe import AlecaFrameWatcher, read_alecaframe
+from .inventory.ocr_monitor import FRAME_DIFF_THRESHOLD, InventoryMonitorWorker
+from .inventory.ocr_observations import OcrObservationStore
 from .inventory.ledger import (
     EQUIP_RECONCILE_MAX_QTY,
     FOUNDRY_RECONCILE_MAX_COMPLETION_MS,
@@ -55,7 +57,7 @@ from .inventory.service import InventoryService
 from .market.account import MarketAccount, MarketAccountError, validate_orders_list
 from .market.client import MarketClient
 from .market.wf_order_store import WfOrderStore, sale_total
-from .overlay.hud import HudOverlay
+from .overlay.hud import HudOverlay, foreground_info
 from .vision.inventory_scan import (
     InventoryScanResult,
     StackCandidate,
@@ -73,6 +75,8 @@ log = logging.getLogger("havvframe.app")
 #: Worker-thread pause after the dialog hides its windows and before the screen
 #: grab, so the compositor has time to remove the app from the monitor image.
 SCAN_CAPTURE_DELAY_S = 0.5
+#: Automatic OCR monitor: pause between captures while the inventory is open.
+OCR_MONITOR_POLL_INTERVAL_S = 0.35
 
 
 def _create_badge_ocr() -> Optional[Any]:
@@ -204,6 +208,11 @@ class HavvFrameApp(QObject):
     inventory_scan_done = Signal(int, object)
     #: Assisted OCR/icon stack scan failed on the main thread: (token, message).
     inventory_scan_failed = Signal(int, str)
+    #: Stage 19B: automatic OCR monitor status/state changed (worker thread hop
+    #: happens through the private signals below; this one is main-thread only).
+    ocr_monitor_changed = Signal()
+    #: Stage 19B: final summary of an inventory-open session (dict; main thread).
+    ocr_monitor_summary = Signal(object)
 
     # Internal signals used to hop from worker threads to the Qt main thread.
     _ee_event = Signal(object)
@@ -222,6 +231,9 @@ class HavvFrameApp(QObject):
     _retention_preview_done = Signal(int, object)
     _inventory_scan_done = Signal(int, object)
     _inventory_scan_failed = Signal(int, str)
+    _ocr_monitor_ee_event = Signal(object)
+    _ocr_monitor_frame = Signal(int, object)
+    _ocr_monitor_error = Signal(int, str)
     #: 0.4.0: worker -> main thread for account calls (kind, payload).
     _account_result = Signal(str, object)
 
@@ -247,6 +259,8 @@ class HavvFrameApp(QObject):
         self.snapshot: InventorySnapshot = self.inventory.load_snapshot()
         # 0.6.0 LedgerX: собственный учёт инвентаря (shadow ledger) + переключение источника.
         self.ledger = InventoryLedger(self.db)
+        # Stage 19B: persistent accumulating OCR observations (non-ledger table).
+        self.ocr_store = OcrObservationStore(self.db)
         # 0.6.3: рецепты крафта (assets/recipes.json) для авто-списания ингредиентов.
         try:
             from .core.recipes import load_recipes
@@ -422,6 +436,19 @@ class HavvFrameApp(QObject):
         self._retention_preview_token = 0
         #: Assisted OCR/icon stack scan: latest-wins request token.
         self._inventory_scan_token = 0
+        #: Stage 19B: automatic background OCR monitor (own EE.log watcher).
+        self._ocr_monitor_watcher: Optional[EELogWatcher] = None
+        self._ocr_monitor_thread: Optional[threading.Thread] = None
+        self._ocr_monitor_stop: Optional[threading.Event] = None
+        self._ocr_monitor_active = False
+        self._ocr_monitor_token = 0
+        self._ocr_monitor_session_id = ""
+        self._ocr_monitor_seq = 0
+        self._ocr_monitor_status: dict[str, Any] = {
+            "active": False, "enabled": False, "session_id": "", "token": 0,
+            "total": 0, "changed_count": 0, "conflict_count": 0,
+            "last_seen": None, "last_summary": "",
+        }
         #: Stage 8: the one currently open manual stack-reconcile session (single-use).
         self._stack_reconcile_session: Optional[str] = None
         #: Stage 9: the one currently open manual upgrade/ranks-reconcile session.
@@ -473,6 +500,9 @@ class HavvFrameApp(QObject):
         self._retention_preview_done.connect(self._handle_ledger_retention_preview_done)
         self._inventory_scan_done.connect(self._handle_inventory_stack_scan_done)
         self._inventory_scan_failed.connect(self._handle_inventory_stack_scan_failed)
+        self._ocr_monitor_ee_event.connect(self._handle_ocr_monitor_ee_event)
+        self._ocr_monitor_frame.connect(self._handle_ocr_monitor_frame)
+        self._ocr_monitor_error.connect(self._handle_ocr_monitor_error)
 
     # ------------------------------------------------------------------ lifecycle
     def start(self) -> None:
@@ -482,6 +512,7 @@ class HavvFrameApp(QObject):
         self._apply_tesseract_env()
         if self.config.overlay_enabled:
             self._start_ee_watcher()
+        self._sync_ocr_monitor_watcher()
         if self.config.inventory_source in ("auto", "alecaframe"):
             self._start_aleca_watcher()
         if self.account is not None and self.account.is_logged_in:
@@ -496,6 +527,8 @@ class HavvFrameApp(QObject):
         self._selfcheck_token += 1
         self._report_token += 1  # invalidate in-flight report workers
         self._inventory_scan_token += 1  # invalidate in-flight stack scans
+        self._stop_ocr_monitor_session(announce=False)
+        self._stop_ocr_monitor_watcher()
         self._tick_timer.stop()
         self._open_watchdog.stop()
         if self._demo_timer is not None:
@@ -712,6 +745,10 @@ class HavvFrameApp(QObject):
     # ------------------------------------------------------------------ EE.log / screen
     def _handle_ee_event(self, ev: EELogEvent, source: str = "file") -> None:
         if self._shutdown or ev is None:
+            return
+        if ev.kind in ("inventory_open", "inventory_close"):
+            # Stage 19B: the dedicated OCR-monitor watcher owns these events; the
+            # relic overlay path/state machine must not react to them.
             return
         # If DBWIN already delivered this line (or anything newer), the delayed
         # EE.log file copy is a duplicate - skip it to avoid ghost screens.
@@ -1203,6 +1240,10 @@ class HavvFrameApp(QObject):
         # An assisted OCR scan belongs to the LedgerX call that started it: any
         # late worker result (done or failed) must be dropped after a mode switch.
         self.cancel_inventory_stack_scan()
+        # Stage 19B: the automatic OCR monitor (own EE.log watcher + session)
+        # only runs while LedgerX is the active source and the option is on.
+        self._sync_ocr_monitor_watcher()
+        self._emit_ocr_monitor_changed()
         # LedgerX does not read AlecaFrame: stop the watcher while ledgerx is active
         # and start it again on return (only when the app is running and the source
         # allows AlecaFrame).  A repeated same-mode call is a no-op above.
@@ -2171,11 +2212,42 @@ class HavvFrameApp(QObject):
             rows = []
         sid = str(token.get("session_id") or "")
         self._stack_reconcile_session = sid
+        # Stage 19B: persistent OCR observations prefill only safe changed rows
+        # (non-conflict, positive, existing in the book); nothing is committed.
+        try:
+            token_rows = token.get("rows") if isinstance(token.get("rows"), Mapping) else {}
+            full = self.ocr_store.summary(token_rows, section="stack")
+            ocr_prefill = {
+                row["ref"]: row["qty"]
+                for row in (full.get("changed") or [])
+                if isinstance(row, Mapping) and row.get("ref")
+            }
+            ocr_summary = {
+                "total": int(full.get("total") or 0),
+                "changed_count": int(full.get("changed_count") or 0),
+                "conflict_count": int(full.get("conflict_count") or 0),
+                "unchanged_count": int(full.get("unchanged_count") or 0),
+                "absent_count": int(full.get("absent_count") or 0),
+                "last_seen": full.get("last_seen"),
+            }
+            ocr_conflicts = [
+                str(row.get("ref"))
+                for row in (full.get("conflicts") or [])
+                if isinstance(row, Mapping) and row.get("ref")
+            ]
+        except Exception:  # noqa: BLE001 - prefill is optional, never break open
+            log.debug("stack reconcile OCR prefill failed", exc_info=True)
+            ocr_prefill = {}
+            ocr_summary = None
+            ocr_conflicts = []
         return {
             "ok": True,
             "token": token,
             "session_id": sid,
             "rows": rows,
+            "ocr_prefill": ocr_prefill,
+            "ocr_summary": ocr_summary,
+            "ocr_conflicts": ocr_conflicts,
             "event_hi": int(token.get("event_hi") or 0),
             "revision": int(token.get("revision") or 0),
         }
@@ -2262,6 +2334,33 @@ class HavvFrameApp(QObject):
         self.notice.emit(
             f"Стеки сверены вручную: проверено {checked}, изменено {changed}. Только стеки."
         )
+        # Stage 19B: confirm OCR observations only for refs whose accepted target
+        # actually differs from the token rows (positive targets only; a conflict
+        # ref left at the current value is never marked as applied).
+        confirmed_targets: dict[str, int] = {}
+        for raw_ref, raw_qty in targets.items():
+            if isinstance(raw_qty, bool):
+                continue
+            try:
+                target_qty = int(raw_qty)
+            except (TypeError, ValueError):
+                continue
+            if target_qty <= 0:
+                continue
+            ref = str(raw_ref)
+            old = expected_rows.get(raw_ref)
+            if old is None:
+                old = expected_rows.get(ref)
+            if isinstance(old, bool):
+                old = None
+            try:
+                old_qty = int(old) if old is not None else None
+            except (TypeError, ValueError):
+                old_qty = None
+            if old_qty is not None and old_qty == target_qty:
+                continue
+            confirmed_targets[ref] = target_qty
+        self._confirm_ocr_monitor_observations(confirmed_targets)
         return {
             "ok": True,
             "conflict": False,
@@ -2420,6 +2519,424 @@ class HavvFrameApp(QObject):
         self.inventory_scan_failed.emit(
             int(token), str(message or "Не удалось просканировать экран")
         )
+
+    # ------------------------------------------------------------------ Stage 19B: automatic OCR monitor
+    def ocr_auto_monitor_enabled(self) -> bool:
+        """Whether the opt-in automatic OCR inventory monitor is enabled."""
+        return bool(getattr(self.config, "ocr_auto_monitor", False))
+
+    def ocr_monitor_status(self) -> dict[str, Any]:
+        """Copy of the latest monitor state/summary (persists across page reloads)."""
+        status = dict(self._ocr_monitor_status)
+        status["enabled"] = self.ocr_auto_monitor_enabled()
+        return status
+
+    def set_ocr_auto_monitor_enabled(self, enabled: bool) -> None:
+        """Persist the opt-in flag and start/stop the monitor watcher accordingly."""
+        enabled = bool(enabled)
+        if self.ocr_auto_monitor_enabled() == enabled:
+            return
+        self.config.ocr_auto_monitor = enabled
+        self._persist_config()
+        self._sync_ocr_monitor_watcher()
+        self.ocr_monitor_changed.emit()
+        self.notice.emit(
+            "Автоматический OCR-монитор инвентаря: "
+            + ("включён (только LedgerX)" if enabled else "выключен")
+        )
+        self.status_changed.emit()
+
+    def _ocr_monitor_should_watch(self) -> bool:
+        return bool(
+            not self._shutdown
+            and self.ocr_auto_monitor_enabled()
+            and self.inventory_mode() == "ledgerx"
+        )
+
+    def _sync_ocr_monitor_watcher(self) -> None:
+        """Start the monitor watcher only for enabled + ledgerx; else stop it."""
+        if self._ocr_monitor_should_watch():
+            self._start_ocr_monitor_watcher()
+        else:
+            self._stop_ocr_monitor_session(announce=False)
+            self._stop_ocr_monitor_watcher()
+
+    def _start_ocr_monitor_watcher(self) -> None:
+        if not self._ocr_monitor_should_watch() or self._ocr_monitor_watcher is not None:
+            return
+        try:
+            watcher = EELogWatcher(
+                self._ee_log_file,
+                self._on_ocr_monitor_ee_thread,
+                start_at_end=True,
+            )
+            watcher.start()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("OCR monitor watcher start failed: %s", type(exc).__name__)
+            self._ocr_monitor_watcher = None
+            return
+        self._ocr_monitor_watcher = watcher
+
+    def _stop_ocr_monitor_watcher(self) -> None:
+        watcher = self._ocr_monitor_watcher
+        self._ocr_monitor_watcher = None
+        if watcher is None:
+            return
+        try:
+            watcher.stop()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_ocr_monitor_ee_thread(self, ev: EELogEvent) -> None:
+        # Dedicated watcher thread: hop to the main thread via a private queued
+        # signal.  The monitor intentionally does no stale/dedupe filtering.
+        if self._shutdown:
+            return
+        try:
+            self._ocr_monitor_ee_event.emit(ev)
+        except RuntimeError:
+            pass
+
+    def _handle_ocr_monitor_ee_event(self, ev: Any) -> None:
+        if self._shutdown or not isinstance(ev, EELogEvent):
+            return
+        if ev.kind == "inventory_open":
+            self._start_ocr_monitor_session()
+        elif ev.kind == "inventory_close":
+            self._stop_ocr_monitor_session(announce=True)
+        elif ev.kind == "reset":
+            self._stop_ocr_monitor_session(announce=False)
+
+    @staticmethod
+    def _warframe_is_foreground() -> bool:
+        try:
+            info = foreground_info() or {}
+            name = str(dict(info).get("name") or "").strip().casefold()
+            return bool(name) and name == launcher.WARFRAME_EXE.strip().casefold()
+        except Exception:  # noqa: BLE001 - unknown foreground is not the game
+            return False
+
+    def _ocr_current_stack_rows(self) -> dict[str, int]:
+        """Read-only positive stack map for summaries (never opens a dialog session)."""
+        try:
+            token = self.ledger.stack_reconcile_token()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("OCR monitor current rows failed: %s", type(exc).__name__)
+            return {}
+        rows = token.get("rows") if isinstance(token, Mapping) else None
+        if not isinstance(rows, Mapping):
+            return {}
+        out: dict[str, int] = {}
+        for ref, raw in rows.items():
+            if isinstance(raw, bool):
+                continue
+            try:
+                qty = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(ref, str) and ref and qty > 0:
+                out[ref] = qty
+        return out
+
+    def _build_ocr_monitor_candidates(self, token_rows: Mapping[str, Any]) -> tuple[StackCandidate, ...]:
+        rows: dict[str, int] = {}
+        for ref, raw in token_rows.items():
+            if isinstance(raw, bool):
+                continue
+            try:
+                qty = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(ref, str) and ref and qty > 0:
+                rows[ref] = qty
+        if not rows:
+            return ()
+        try:
+            meta = self._stack_rows_meta(rows)
+        except Exception:  # noqa: BLE001
+            meta = []
+        by_ref = {
+            str(item.get("ref") or ""): item
+            for item in meta
+            if isinstance(item, Mapping)
+        }
+        out: list[StackCandidate] = []
+        for ref in rows:
+            info = by_ref.get(ref) or {}
+            name = str(info.get("name") or "").strip() or (
+                ref.rsplit("/", 1)[-1] or "Неизвестный предмет"
+            )
+            en_name = str(info.get("en_name") or "").strip()
+            aliases = (en_name,) if en_name and en_name != name else ()
+            try:
+                out.append(
+                    StackCandidate(ref=ref, name=name, aliases=aliases, section="stack")
+                )
+            except ValueError:
+                continue
+        try:
+            return coerce_scan_candidates(out)
+        except ValueError:
+            return ()
+
+    def _start_ocr_monitor_session(self) -> None:
+        """Begin a monitor session while InventoryTest is open (main thread)."""
+        if not self._ocr_monitor_should_watch() or self._ocr_monitor_active:
+            return
+        try:
+            token = self.ledger.stack_reconcile_token()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("OCR monitor: ledger token failed: %s", type(exc).__name__)
+            return
+        token_rows = token.get("rows") if isinstance(token, Mapping) else None
+        if not isinstance(token_rows, Mapping):
+            token_rows = {}
+        candidates = self._build_ocr_monitor_candidates(token_rows)
+        if not candidates:
+            self._ocr_monitor_status["last_summary"] = (
+                "OCR-инвентарь: в LedgerX нет положительных строк стеков."
+            )
+            self._emit_ocr_monitor_changed()
+            return
+        self._ocr_monitor_token += 1
+        scan_token = self._ocr_monitor_token
+        self._ocr_monitor_seq += 1
+        session_id = f"ocr-monitor-{int(time.time() * 1000)}-{self._ocr_monitor_seq}"
+        stop_event = threading.Event()
+        self._ocr_monitor_stop = stop_event
+        self._ocr_monitor_active = True
+        self._ocr_monitor_session_id = session_id
+        self._ocr_monitor_status.update({
+            "active": True,
+            "enabled": True,
+            "session_id": session_id,
+            "token": scan_token,
+        })
+        self._emit_ocr_monitor_changed()
+
+        def emit_frame(result: Any) -> None:
+            if self._shutdown or stop_event.is_set():
+                return
+            try:
+                self._ocr_monitor_frame.emit(scan_token, result)
+            except RuntimeError:
+                pass
+
+        def emit_error(message: str) -> None:
+            if self._shutdown:
+                return
+            try:
+                self._ocr_monitor_error.emit(scan_token, str(message))
+            except RuntimeError:
+                pass
+
+        def grid_for(image: Any) -> Any:
+            grid = grid_from_env()
+            if grid is None:
+                grid = default_stack_grid(image.width, image.height)
+            return grid
+
+        def work() -> None:
+            worker = InventoryMonitorWorker(
+                stop_event=stop_event,
+                candidates=candidates,
+                capture=capture_screen,
+                create_ocr=create_ocr,
+                create_badge_ocr=_create_badge_ocr,
+                scan=scan_inventory_stacks,
+                foreground_active=self._warframe_is_foreground,
+                grid_provider=grid_for,
+                on_frame=emit_frame,
+                on_error=emit_error,
+                poll_interval=OCR_MONITOR_POLL_INTERVAL_S,
+                diff_threshold=FRAME_DIFF_THRESHOLD,
+            )
+            worker.run()
+
+        thread = threading.Thread(
+            target=work, name="havvframe-ocr-monitor", daemon=True
+        )
+        self._ocr_monitor_thread = thread
+        thread.start()
+
+    def _stop_ocr_monitor_session(self, *, announce: bool = False) -> None:
+        """End the active monitor session and drop every late frame/error.
+
+        ``announce=True`` is used only for a real inventory-close event: it
+        computes the persistent summary, emits ``ocr_monitor_summary`` and the
+        ``notice`` text.  Disable/mode switch/shutdown/reset end silently.
+        """
+        was_active = self._ocr_monitor_active
+        stop_event = self._ocr_monitor_stop
+        self._ocr_monitor_active = False
+        self._ocr_monitor_stop = None
+        self._ocr_monitor_token += 1
+        self._ocr_monitor_session_id = ""
+        if stop_event is not None:
+            stop_event.set()
+        self._ocr_monitor_status.update({
+            "active": False,
+            "session_id": "",
+            "token": self._ocr_monitor_token,
+            "enabled": self.ocr_auto_monitor_enabled(),
+        })
+        if not was_active:
+            return
+        if not announce:
+            self._emit_ocr_monitor_changed()
+            return
+        summary = self._compute_ocr_monitor_summary()
+        if summary is None:
+            text = "OCR-инвентарь: не удалось вычислить сводку наблюдений."
+            self._ocr_monitor_status["last_summary"] = text
+            self._emit_ocr_monitor_changed()
+            if not self._shutdown:
+                self.error.emit(text)
+            return
+        self._apply_ocr_monitor_summary_status(summary)
+        text = self._ocr_monitor_summary_text(summary)
+        self._ocr_monitor_status["last_summary"] = text
+        payload = dict(summary)
+        payload["text"] = text
+        self._emit_ocr_monitor_changed()
+        if not self._shutdown:
+            self.ocr_monitor_summary.emit(payload)
+            self.notice.emit(text)
+
+    def _compute_ocr_monitor_summary(self) -> Optional[dict[str, Any]]:
+        try:
+            summary = self.ocr_store.summary(
+                self._ocr_current_stack_rows(), section="stack"
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("OCR monitor summary failed: %s", type(exc).__name__)
+            return None
+        if not isinstance(summary, Mapping):
+            return None
+        return dict(summary)
+
+    def _apply_ocr_monitor_summary_status(self, summary: Mapping[str, Any]) -> None:
+        def count(key: str) -> int:
+            try:
+                return int(summary.get(key) or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        self._ocr_monitor_status.update({
+            "total": count("total"),
+            "changed_count": count("changed_count"),
+            "conflict_count": count("conflict_count"),
+            "last_seen": summary.get("last_seen"),
+        })
+
+    @staticmethod
+    def _ocr_monitor_summary_text(summary: Mapping[str, Any]) -> str:
+        def count(key: str) -> int:
+            try:
+                return int(summary.get(key) or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        changed = count("changed_count")
+        conflicts = count("conflict_count")
+        if changed <= 0 and conflicts <= 0:
+            return "OCR-инвентарь: новых изменений нет."
+        return (
+            f"OCR-инвентарь: изменений {changed}, спорных {conflicts}. "
+            "Откройте «Сверить стеки»."
+        )
+
+    def _emit_ocr_monitor_changed(self) -> None:
+        try:
+            self.ocr_monitor_changed.emit()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _handle_ocr_monitor_frame(self, token: int, result: object) -> None:
+        # Main thread: validate the session, persist only unique suggestions,
+        # then refresh counts.  Never commits LedgerX changes.
+        if (
+            self._shutdown
+            or not self._ocr_monitor_active
+            or token != self._ocr_monitor_token
+            or self.inventory_mode() != "ledgerx"
+            or not self.ocr_auto_monitor_enabled()
+        ):
+            return
+        if not isinstance(result, InventoryScanResult):
+            self._handle_ocr_monitor_error(token, "Некорректный результат OCR-сканирования")
+            return
+        observations: list[dict[str, Any]] = []
+        for suggestion in result.suggestions:
+            ref = getattr(suggestion, "ref", None)
+            qty = getattr(suggestion, "qty", None)
+            name = (
+                getattr(suggestion, "ocr_name", "")
+                or getattr(suggestion, "name", "")
+                or ""
+            )
+            if not isinstance(ref, str) or not ref:
+                continue
+            if isinstance(qty, bool) or not isinstance(qty, int) or qty <= 0:
+                continue
+            observations.append({
+                "section": "stack",
+                "ref": ref,
+                "qty": qty,
+                "raw_name": str(name),
+            })
+        if not observations:
+            return
+        try:
+            self.ocr_store.record_observations(
+                observations,
+                session_id=self._ocr_monitor_session_id,
+                source="ocr",
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("OCR monitor observation write failed: %s", type(exc).__name__)
+            self._handle_ocr_monitor_error(
+                token, f"Не удалось сохранить OCR-наблюдения: {type(exc).__name__}"
+            )
+            return
+        summary = self._compute_ocr_monitor_summary()
+        if summary is None:
+            return
+        self._apply_ocr_monitor_summary_status(summary)
+        self._ocr_monitor_status["last_summary"] = self._ocr_monitor_summary_text(summary)
+        self._emit_ocr_monitor_changed()
+
+    def _handle_ocr_monitor_error(self, token: int, message: str) -> None:
+        if (
+            self._shutdown
+            or not self._ocr_monitor_active
+            or token != self._ocr_monitor_token
+        ):
+            return
+        self._stop_ocr_monitor_session(announce=False)
+        text = f"OCR-монитор инвентаря остановлен: {str(message or 'ошибка OCR-монитора')}"
+        self._ocr_monitor_status["last_summary"] = text
+        self._emit_ocr_monitor_changed()
+        self.error.emit(text)
+
+    def _confirm_ocr_monitor_observations(self, changed_targets: Mapping[str, int]) -> None:
+        """After a successful reconcile: confirm only the truly changed refs."""
+        if not changed_targets:
+            return
+        try:
+            updated = self.ocr_store.confirm_applied(
+                dict(changed_targets), section="stack"
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("OCR observation confirm failed: %s", type(exc).__name__)
+            return
+        if not updated:
+            return
+        summary = self._compute_ocr_monitor_summary()
+        if summary is not None:
+            self._apply_ocr_monitor_summary_status(summary)
+            self._ocr_monitor_status["last_summary"] = self._ocr_monitor_summary_text(summary)
+        self._emit_ocr_monitor_changed()
 
     # ------------------------------------------------------------------ Stage 9: manual upgrade/ranks reconcile
     def _upgrade_rows_meta(self, rows: Mapping[str, Any]) -> list[dict[str, Any]]:

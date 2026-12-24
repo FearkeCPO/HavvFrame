@@ -1,0 +1,767 @@
+"""Stage 19B offline tests: automatic OCR inventory monitor, UI, prefill/confirm."""
+from __future__ import annotations
+
+import threading
+import time
+from pathlib import Path
+
+import pytest
+from PIL import Image, ImageDraw
+
+import havvframe.app as app_module
+from havvframe.app import HavvFrameApp
+from havvframe.core.config import AppConfig, load_config
+from havvframe.core.models import InventorySnapshot
+from havvframe.game.ee_log import EELogEvent
+from havvframe.vision.inventory_scan import (
+    InventoryScanResult,
+    ScanSuggestion,
+    ScannedCell,
+    StackCandidate,
+    default_stack_grid,
+)
+
+REF_A = "/Lotus/Types/Items/MiscItems/OcrMonA"
+REF_B = "/Lotus/Types/Items/MiscItems/OcrMonB"
+REF_C = "/Lotus/Types/Items/MiscItems/OcrMonC"
+REF_ABSENT = "/Lotus/Types/Items/MiscItems/OcrMonAbsent"
+
+
+def _app(data_dir, *, monitor: bool = False, mode: str = "ledgerx") -> HavvFrameApp:
+    cfg = AppConfig(
+        inventory_mode=mode,
+        ocr_auto_monitor=monitor,
+        overlay_enabled=False,
+        inventory_source="off",
+        ee_log_path=str(Path(data_dir) / "test-ee.log"),
+    )
+    return HavvFrameApp(cfg, create_overlay=False)
+
+
+def _wait_until(qapp, predicate, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        qapp.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.01)
+    qapp.processEvents()
+    return bool(predicate())
+
+
+def _seed(app: HavvFrameApp, stacks: dict[str, int]) -> None:
+    app.ledger.clear()
+    snap = InventorySnapshot()
+    snap.stacks = {str(k): int(v) for k, v in stacks.items()}
+    snap.platinum = 1
+    app.ledger.apply_snapshot(snap, "seed", ts=10.0)
+    app._apply_inventory_view()
+
+
+def _frame(offset: int = 0) -> Image.Image:
+    image = Image.new("RGB", (160, 90), (8, 8, 8))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((10 + offset, 10, 55 + offset, 60), fill=(250, 250, 250))
+    draw.rectangle((80, 20, 150, 80), fill=(60, 120, 200))
+    draw.ellipse((55 + offset, 25, 85 + offset, 55), fill=(220, 80, 50))
+    return image
+
+
+def _result(ref: str, qty: int, *, ocr_name: str | None = None) -> InventoryScanResult:
+    name = ref.rsplit("/", 1)[-1]
+    suggestion = ScanSuggestion(
+        ref=ref, name=name, qty=qty, cell_indices=(0,), score=100.0,
+        ocr_name=ocr_name if ocr_name is not None else name, match_via="ocr",
+    )
+    cell = ScannedCell(
+        index=0, box=(0, 0, 10, 10), status="matched", name=name, qty=qty,
+        ref=ref, score=100.0, match_via="ocr",
+    )
+    return InventoryScanResult(
+        cells=(cell,),
+        suggestions=(suggestion,),
+        summary={"scanned": 1, "empty": 0, "matched": 1, "ambiguous": 0,
+                 "unknown": 0, "no_qty": 0, "error": 0},
+        conflicts=(),
+    )
+
+
+class _FakeEngine:
+    def __init__(self):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+def _install_monitor_fakes(
+    monkeypatch, *, frames, ref: str = REF_A, qty: int = 3,
+    foreground: bool = True, scan_error: Exception | None = None,
+    ocr_name: str | None = None,
+):
+    state = {
+        "captures": 0, "scans": 0, "engines": [], "badges": [],
+        "scan_candidates": None, "grid": None, "scan_ocr": None,
+        "scan_badge": None, "capture_thread": "", "scan_thread": "",
+        "fg_calls": 0,
+    }
+    fg = {"name": "Warframe.x64.exe" if foreground else "explorer.exe"}
+
+    def capture():
+        state["captures"] += 1
+        state["capture_thread"] = threading.current_thread().name
+        idx = min(state["captures"] - 1, len(frames) - 1)
+        return frames[idx]
+
+    def create_ocr():
+        engine = _FakeEngine()
+        state["engines"].append(engine)
+        return engine
+
+    def create_badge():
+        engine = _FakeEngine()
+        state["badges"].append(engine)
+        return engine
+
+    def scan(image, *, ocr=None, candidates=None, grid=None, badge_ocr=None):
+        state["scans"] += 1
+        state["scan_thread"] = threading.current_thread().name
+        state["scan_candidates"] = tuple(candidates or ())
+        state["grid"] = grid
+        state["scan_ocr"] = ocr
+        state["scan_badge"] = badge_ocr
+        if scan_error is not None:
+            raise scan_error
+        return _result(ref, qty, ocr_name=ocr_name)
+
+    def foreground_info():
+        state["fg_calls"] += 1
+        return {"name": fg["name"]}
+
+    monkeypatch.setattr(app_module, "capture_screen", capture)
+    monkeypatch.setattr(app_module, "create_ocr", create_ocr)
+    monkeypatch.setattr(app_module, "_create_badge_ocr", create_badge)
+    monkeypatch.setattr(app_module, "scan_inventory_stacks", scan)
+    monkeypatch.setattr(app_module, "foreground_info", foreground_info)
+    monkeypatch.setattr(app_module, "OCR_MONITOR_POLL_INTERVAL_S", 0.01)
+    return state, fg
+
+
+def _open_monitor(app: HavvFrameApp) -> None:
+    app._handle_ocr_monitor_ee_event(EELogEvent("inventory_open", ""))
+
+
+def _close_monitor(app: HavvFrameApp) -> None:
+    app._handle_ocr_monitor_ee_event(EELogEvent("inventory_close", ""))
+
+
+# --------------------------------------------------------------------------- monitor session (worker)
+def test_monitor_session_records_suggestions_for_changed_frames_only(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2, REF_B: 5})
+    frame1 = _frame()
+    frame2 = _frame(offset=50)
+    state, _fg = _install_monitor_fakes(
+        monkeypatch, frames=[frame1, frame1.copy(), frame2],
+        ocr_name="raw OCR Morphy",
+    )
+    notices: list[str] = []
+    summaries: list[dict] = []
+    app.notice.connect(notices.append)
+    app.ocr_monitor_summary.connect(summaries.append)
+    try:
+        assert app._ocr_monitor_watcher is None
+        _open_monitor(app)
+        assert app._ocr_monitor_active is True
+        status = app.ocr_monitor_status()
+        assert status["active"] is True and status["token"] > 0
+        assert status["session_id"].startswith("ocr-monitor-")
+        session_id = status["session_id"]
+        token = status["token"]
+        # candidates come from the LedgerX stack token, never a dialog session
+        assert app._stack_reconcile_session is None
+
+        assert _wait_until(qapp, lambda: state["scans"] >= 2)
+        assert _wait_until(qapp, lambda: state["captures"] >= 8)
+        assert state["scans"] == 2  # initial frame + one changed frame, static ones skipped
+        assert state["captures"] > state["scans"]
+        assert _wait_until(
+            qapp, lambda: app.ocr_store.observations("stack")
+            and app.ocr_store.observations("stack")[0]["seen_count"] == 2
+        )
+        candidates = state["scan_candidates"]
+        assert isinstance(candidates, tuple)
+        assert all(isinstance(c, StackCandidate) and c.section == "stack" for c in candidates)
+        assert {c.ref for c in candidates} == {REF_A, REF_B}
+        assert {c.name for c in candidates} == {"OcrMonA", "OcrMonB"}
+        assert state["grid"] == default_stack_grid(160, 90)
+        assert state["scan_ocr"] is state["engines"][0]
+        assert state["scan_badge"] is state["badges"][0]
+        assert state["capture_thread"] == state["scan_thread"] == "havvframe-ocr-monitor"
+
+        rows = app.ocr_store.observations("stack")
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["ref"] == REF_A and row["qty"] == 3 and row["conflict"] == 0
+        assert row["seen_count"] == 2 and row["seen_sessions"] == 1
+        assert row["last_session"] == session_id
+        # raw_name prefers the raw OCR evidence, not the catalog display name
+        assert row["raw_name"] == "raw OCR Morphy"
+        live = app.ocr_monitor_status()
+        assert live["active"] is True and live["total"] == 1
+        assert live["changed_count"] == 1 and live["conflict_count"] == 0
+        assert live["last_seen"] is not None
+
+        stop_event = app._ocr_monitor_stop
+        _close_monitor(app)
+        assert stop_event is not None and stop_event.is_set()
+        assert app._ocr_monitor_active is False
+        closed = app.ocr_monitor_status()
+        assert closed["active"] is False
+        assert closed["total"] == 1 and closed["changed_count"] == 1
+        assert closed["conflict_count"] == 0
+        assert "изменений 1" in closed["last_summary"]
+        assert "спорных 0" in closed["last_summary"]
+        assert any(n == closed["last_summary"] for n in notices)
+        assert summaries and summaries[-1]["text"] == closed["last_summary"]
+        assert summaries[-1]["changed_count"] == 1
+        assert _wait_until(
+            qapp, lambda: state["engines"][0].closed and state["badges"][0].closed
+        )
+        scans_now = state["scans"]
+        qapp.processEvents()
+        time.sleep(0.05)
+        qapp.processEvents()
+        assert state["scans"] == scans_now  # no OCR after close
+
+        # a late frame for the closed session token is ignored
+        app._handle_ocr_monitor_frame(token, _result(REF_B, 9))
+        qapp.processEvents()
+        assert [r["ref"] for r in app.ocr_store.observations("stack")] == [REF_A]
+        assert app.ocr_store.observations("stack")[0]["seen_count"] == 2
+    finally:
+        app.shutdown()
+
+
+def test_monitor_foreground_gate_skips_capture_until_warframe_is_foreground(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    state, fg = _install_monitor_fakes(
+        monkeypatch, frames=[_frame()], foreground=False
+    )
+    try:
+        _open_monitor(app)
+        assert _wait_until(qapp, lambda: state["fg_calls"] >= 3)
+        assert state["captures"] == 0 and state["scans"] == 0
+        assert app.ocr_monitor_status()["active"] is True
+        fg["name"] = "Warframe.x64.exe"
+        assert _wait_until(qapp, lambda: state["scans"] >= 1)
+        assert _wait_until(qapp, lambda: bool(app.ocr_store.observations("stack")))
+        _close_monitor(app)
+        assert _wait_until(qapp, lambda: bool(state["engines"] and state["engines"][0].closed))
+    finally:
+        app.shutdown()
+
+
+def test_monitor_late_frames_ignored_after_disable_and_mode_switch(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2, REF_B: 5})
+    state, _fg = _install_monitor_fakes(monkeypatch, frames=[_frame()])
+    try:
+        _open_monitor(app)
+        assert _wait_until(qapp, lambda: state["scans"] >= 1)
+        assert _wait_until(qapp, lambda: bool(app.ocr_store.observations("stack")))
+        token1 = app.ocr_monitor_status()["token"]
+        app.set_ocr_auto_monitor_enabled(False)
+        assert app.ocr_auto_monitor_enabled() is False
+        assert app._ocr_monitor_active is False
+        app._handle_ocr_monitor_frame(token1, _result(REF_B, 7))
+        qapp.processEvents()
+        assert {r["ref"] for r in app.ocr_store.observations("stack")} == {REF_A}
+
+        app.set_ocr_auto_monitor_enabled(True)
+        assert app._ocr_monitor_watcher is not None
+        _open_monitor(app)
+        assert _wait_until(
+            qapp, lambda: app._ocr_monitor_active
+            and app.ocr_monitor_status()["token"] > token1
+        )
+        token2 = app.ocr_monitor_status()["token"]
+        app.set_inventory_mode("alecaframe")
+        assert app._ocr_monitor_active is False
+        assert app._ocr_monitor_watcher is None
+        app._handle_ocr_monitor_frame(token2, _result(REF_B, 8))
+        qapp.processEvents()
+        assert {r["ref"] for r in app.ocr_store.observations("stack")} == {REF_A}
+
+        app.set_inventory_mode("ledgerx")  # config on -> watcher returns
+        assert app._ocr_monitor_watcher is not None
+    finally:
+        app.shutdown()
+
+
+def test_monitor_error_stops_session_emits_error_and_closes_engines(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    state, _fg = _install_monitor_fakes(
+        monkeypatch, frames=[_frame()], scan_error=RuntimeError("ocr boom")
+    )
+    errors: list[str] = []
+    notices: list[str] = []
+    summaries: list[dict] = []
+    app.error.connect(errors.append)
+    app.notice.connect(notices.append)
+    app.ocr_monitor_summary.connect(summaries.append)
+    try:
+        _open_monitor(app)
+        assert _wait_until(qapp, lambda: bool(errors))
+        assert "OCR-монитор инвентаря остановлен" in errors[0]
+        assert "ocr boom" in errors[0]
+        status = app.ocr_monitor_status()
+        assert status["active"] is False
+        assert "остановлен" in status["last_summary"]
+        assert not any("OCR-инвентарь" in n for n in notices)
+        assert summaries == []
+        assert _wait_until(
+            qapp, lambda: bool(state["engines"]) and bool(state["badges"])
+            and state["engines"][0].closed and state["badges"][0].closed
+        )
+        scans_now = state["scans"]
+        qapp.processEvents()
+        time.sleep(0.03)
+        qapp.processEvents()
+        assert state["scans"] == scans_now
+    finally:
+        app.shutdown()
+
+
+def test_monitor_reset_event_stops_the_session_silently(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    state, _fg = _install_monitor_fakes(monkeypatch, frames=[_frame()])
+    notices: list[str] = []
+    summaries: list[dict] = []
+    app.notice.connect(notices.append)
+    app.ocr_monitor_summary.connect(summaries.append)
+    try:
+        _open_monitor(app)
+        assert _wait_until(qapp, lambda: state["scans"] >= 1)
+        stop_event = app._ocr_monitor_stop
+        app._handle_ocr_monitor_ee_event(
+            EELogEvent("reset", "EE.log rotated or truncated")
+        )
+        assert stop_event is not None and stop_event.is_set()
+        assert app._ocr_monitor_active is False
+        assert not any("OCR-инвентарь" in n for n in notices)
+        assert summaries == []
+        assert _wait_until(qapp, lambda: bool(state["engines"]) and state["engines"][0].closed)
+    finally:
+        app.shutdown()
+
+
+def test_shutdown_stops_monitor_session_and_late_frame_is_ignored(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    state, _fg = _install_monitor_fakes(monkeypatch, frames=[_frame()])
+    _open_monitor(app)
+    assert _wait_until(qapp, lambda: state["scans"] >= 1)
+    assert _wait_until(qapp, lambda: bool(app.ocr_store.observations("stack")))
+    token = app.ocr_monitor_status()["token"]
+    stop_event = app._ocr_monitor_stop
+    app.shutdown()
+    assert stop_event is not None and stop_event.is_set()
+    assert app._ocr_monitor_active is False
+    # must return at the shutdown guard, before touching the closed DB
+    app._handle_ocr_monitor_frame(token, _result(REF_B, 9))
+    assert _wait_until(
+        qapp, lambda: bool(state["engines"]) and bool(state["badges"])
+        and state["engines"][0].closed and state["badges"][0].closed
+    )
+
+
+# --------------------------------------------------------------------------- watcher / config lifecycle
+def test_ocr_auto_monitor_setting_persists_and_controls_watcher(temp_data_dir):
+    app = _app(temp_data_dir, monitor=False)
+    try:
+        assert app.ocr_auto_monitor_enabled() is False
+        assert app.config.ocr_auto_monitor is False
+        assert app._ocr_monitor_watcher is None
+        app.set_ocr_auto_monitor_enabled(True)
+        assert app.ocr_auto_monitor_enabled() is True
+        assert app.config.ocr_auto_monitor is True
+        assert load_config().ocr_auto_monitor is True
+        watcher = app._ocr_monitor_watcher
+        assert watcher is not None and watcher.is_running
+        assert app._ee_watcher is None  # overlay is off in this test: monitor is independent
+        app.set_ocr_auto_monitor_enabled(False)
+        assert app.config.ocr_auto_monitor is False
+        assert load_config().ocr_auto_monitor is False
+        assert app._ocr_monitor_watcher is None
+        assert watcher.is_running is False
+    finally:
+        app.shutdown()
+
+
+def test_monitor_watcher_startup_and_mode_switch_gating(temp_data_dir):
+    app = _app(temp_data_dir, monitor=True, mode="alecaframe")
+    try:
+        assert app._ocr_monitor_watcher is None
+        app.start()
+        assert app._ocr_monitor_watcher is None  # enabled but not LedgerX
+        app.set_inventory_mode("ledgerx")
+        watcher = app._ocr_monitor_watcher
+        assert watcher is not None and watcher.is_running
+        app.set_inventory_mode("alecaframe")
+        assert app._ocr_monitor_watcher is None
+        assert watcher.is_running is False
+        app.set_inventory_mode("ledgerx")
+        watcher2 = app._ocr_monitor_watcher
+        assert watcher2 is not None and watcher2.is_running
+    finally:
+        app.shutdown()
+
+    app2 = _app(temp_data_dir, monitor=True, mode="ledgerx")
+    try:
+        assert app2._ocr_monitor_watcher is None  # nothing before start()
+        app2.start()
+        assert app2._ee_watcher is None  # overlay disabled, monitor still starts
+        assert app2._ocr_monitor_watcher is not None
+        assert app2._ocr_monitor_watcher.is_running is True
+    finally:
+        app2.shutdown()
+
+
+def test_dedicated_ee_watcher_handles_inventory_open_close_and_ignores_false_markers(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True, mode="ledgerx")
+    _seed(app, {REF_A: 2})
+    log_path = Path(app._ee_log_file)
+    log_path.write_text("", encoding="utf-8")
+    state, _fg = _install_monitor_fakes(monkeypatch, frames=[_frame()])
+    notices: list[str] = []
+    app.notice.connect(notices.append)
+    app.start()
+    try:
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write("10500.000 Script [Info]: FocusManager.lua: DBG: HudVis 1\n")
+            fh.write(
+                "10499.900 Script [Info]: InventoryTest.lua: "
+                "InventoryTest - CurrMode: Selecting Enemies\n"
+            )
+        assert _wait_until(qapp, lambda: False, timeout=0.35) is False
+        assert app._ocr_monitor_active is False and state["scans"] == 0
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write("10501.000 Script [Info]: InventoryTest.lua: DBG: HudVis 1\n")
+        assert _wait_until(qapp, lambda: app._ocr_monitor_active is True)
+        assert _wait_until(qapp, lambda: state["scans"] >= 1)
+        assert _wait_until(qapp, lambda: bool(app.ocr_store.observations("stack")))
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write("10502.000 Script [Info]: InventoryTest.lua: DBG: HudVis 0\n")
+        assert _wait_until(qapp, lambda: bool(notices) and app._ocr_monitor_active is False)
+        assert any("OCR-инвентарь: изменений 1, спорных 0" in n for n in notices)
+        assert app.ocr_monitor_status()["active"] is False
+        assert _wait_until(qapp, lambda: False, timeout=0.2) is False
+        assert state["scans"] == 1
+    finally:
+        app.shutdown()
+
+
+# --------------------------------------------------------------------------- settings + persistent label
+def test_settings_ocr_auto_monitor_toggle_persists_syncs_and_is_ledgerx_only(
+    temp_data_dir, qapp
+):
+    from havvframe.ui.pages_misc import SettingsPage
+
+    app = _app(temp_data_dir, monitor=False, mode="ledgerx")
+    widget = SettingsPage(app, None)
+    widget.resize(1000, 800)
+    widget.show()
+    widget.set_tab("ledger")
+    qapp.processEvents()
+    try:
+        cb = widget._ocr_auto_monitor_cb
+        assert cb.isEnabled() is True
+        assert cb.isChecked() is False
+        assert "LedgerX" in widget._ocr_auto_monitor_hint.text()
+        cb.setChecked(True)
+        qapp.processEvents()
+        assert app.ocr_auto_monitor_enabled() is True
+        assert app.config.ocr_auto_monitor is True
+        assert app._ocr_monitor_watcher is not None
+        assert app._ocr_monitor_watcher.is_running is True
+
+        app.set_ocr_auto_monitor_enabled(False)
+        widget.sync_from_config()
+        qapp.processEvents()
+        assert cb.isChecked() is False
+        assert app._ocr_monitor_watcher is None
+
+        app.set_inventory_mode("alecaframe")
+        widget.sync_from_config()
+        qapp.processEvents()
+        assert cb.isEnabled() is False
+        assert "только" in widget._ocr_auto_monitor_hint.text().lower()
+        app.set_inventory_mode("ledgerx")
+        widget.sync_from_config()
+        qapp.processEvents()
+        assert cb.isEnabled() is True
+    finally:
+        widget.hide()
+        widget.deleteLater()
+        qapp.processEvents()
+        app.shutdown()
+
+
+def test_inventory_page_persistent_ocr_monitor_label_states(temp_data_dir, qapp):
+    from havvframe.ui.pages_inventory import InventoryPage
+
+    app = _app(temp_data_dir, monitor=False, mode="ledgerx")
+    _seed(app, {REF_A: 2})
+    page = InventoryPage(app)
+    page.show()
+    qapp.processEvents()
+    try:
+        label = page._ocr_monitor_label
+        assert label.isVisible() is False
+        app.set_ocr_auto_monitor_enabled(True)
+        qapp.processEvents()
+        assert label.isVisible() is True
+        assert "ждёт открытия инвентаря" in label.text()
+
+        app._ocr_monitor_status.update({"active": True, "enabled": True})
+        app.ocr_monitor_changed.emit()
+        qapp.processEvents()
+        assert label.text() == "OCR-монитор: идёт наблюдение…"
+
+        app._ocr_monitor_status.update({
+            "active": False, "enabled": True, "changed_count": 2,
+            "conflict_count": 1,
+            "last_summary": "OCR-инвентарь: изменений 2, спорных 1. Откройте «Сверить стеки».",
+        })
+        app.ocr_monitor_changed.emit()
+        qapp.processEvents()
+        assert "изменений 2" in label.text() and "спорных 1" in label.text()
+        assert "Сверить стеки" in label.text()
+
+        app._ocr_monitor_status.update({
+            "changed_count": 0, "conflict_count": 0,
+            "last_summary": "OCR-инвентарь: новых изменений нет.",
+        })
+        app.ocr_monitor_changed.emit()
+        qapp.processEvents()
+        assert label.text() == "OCR-монитор: новых изменений нет"
+
+        app.set_inventory_mode("alecaframe")
+        qapp.processEvents()
+        assert label.isVisible() is False
+
+        sig = page._ocr_monitor_signal
+        assert sig is not None
+        page.close()
+        qapp.processEvents()
+        assert page._ocr_monitor_signal is None
+    finally:
+        try:
+            page._timer.stop()
+            page.hide()
+            page.deleteLater()
+            qapp.processEvents()
+        except Exception:  # noqa: BLE001
+            pass
+        app.shutdown()
+
+
+# --------------------------------------------------------------------------- reconcile prefill / confirm
+def _observed_app(data_dir) -> HavvFrameApp:
+    app = _app(data_dir, monitor=False)
+    _seed(app, {REF_A: 2, REF_B: 5, REF_C: 1})
+    app.ocr_store.record_observation(
+        "stack", REF_A, 9, ts=100.0, session_id="s1", raw_name="OcrMonA"
+    )
+    app.ocr_store.record_observation(
+        "stack", REF_B, 6, ts=100.0, session_id="s1", raw_name="OcrMonB"
+    )
+    app.ocr_store.record_observation(
+        "stack", REF_B, 7, ts=101.0, session_id="s1", raw_name="OcrMonB"
+    )
+    # unchanged C observed twice (seen_count 2) so we can detect an unwanted confirm reset
+    app.ocr_store.record_observation(
+        "stack", REF_C, 1, ts=100.0, session_id="s1", raw_name="OcrMonC"
+    )
+    app.ocr_store.record_observation(
+        "stack", REF_C, 1, ts=101.0, session_id="s2", raw_name="OcrMonC"
+    )
+    app.ocr_store.record_observation(
+        "stack", REF_ABSENT, 4, ts=100.0, session_id="s1", raw_name="OcrMonAbsent"
+    )
+    return app
+
+
+def test_stack_reconcile_open_includes_ocr_prefill_and_dialog_applies_safe_rows_only(
+    temp_data_dir, qapp
+):
+    from havvframe.ui.stack_reconcile_dialog import StackReconcileDialog
+
+    app = _observed_app(temp_data_dir)
+    try:
+        opened = app.stack_reconcile_open()
+        assert opened["ok"] is True
+        assert opened["ocr_prefill"] == {REF_A: 9}
+        assert opened["ocr_conflicts"] == [REF_B]
+        assert opened["ocr_summary"]["changed_count"] == 1
+        assert opened["ocr_summary"]["conflict_count"] == 1
+        assert opened["ocr_summary"]["total"] == 4
+        assert opened["ocr_summary"]["absent_count"] == 1
+
+        dlg = StackReconcileDialog(app)
+        try:
+            assert dlg._row_info[REF_A]["spin"].value() == 9  # prefilled
+            assert dlg._row_info[REF_A]["dirty"] is False  # prefill is not a manual edit
+            assert dlg._row_info[REF_B]["spin"].value() == 5  # conflict left untouched
+            assert dlg._row_info[REF_C]["spin"].value() == 1  # unchanged untouched
+            assert REF_ABSENT not in dlg._row_info  # absent never added
+            assert dlg._table.rowCount() == 3
+            assert dlg._targets() == {REF_A: 9, REF_B: 5, REF_C: 1}
+            assert "OCR-наблюдения подставлены: 1 (спорных 1 — не подставлены)" in (
+                dlg._scan_label.text()
+            )
+            assert "Применить" in dlg._scan_label.text()
+            assert app.ocr_store.observations("stack")  # still there; nothing committed
+            assert app.ledger.state()["stack"] == {REF_A: 2, REF_B: 5, REF_C: 1}
+            assert dlg._conflict is False
+        finally:
+            dlg.reject()
+            dlg.deleteLater()
+            qapp.processEvents()
+    finally:
+        app.shutdown()
+
+
+def test_dialog_ocr_prefill_does_not_overwrite_dirty_manual_edit_on_refresh(
+    temp_data_dir, qapp
+):
+    from havvframe.ui.stack_reconcile_dialog import StackReconcileDialog
+
+    app = _observed_app(temp_data_dir)
+    try:
+        dlg = StackReconcileDialog(app)
+        try:
+            assert dlg._row_info[REF_A]["spin"].value() == 9
+            dlg._row_info[REF_A]["spin"].setValue(4)  # manual edit -> dirty
+            assert dlg._row_info[REF_A]["dirty"] is True
+            dlg._refresh_current_token()  # re-reads store + payload with ocr_prefill
+            qapp.processEvents()
+            assert dlg._row_info[REF_A]["spin"].value() == 4
+            assert dlg._row_info[REF_A]["dirty"] is True
+            assert dlg._row_info[REF_B]["spin"].value() == 5
+        finally:
+            dlg.reject()
+            dlg.deleteLater()
+            qapp.processEvents()
+    finally:
+        app.shutdown()
+
+
+def test_dialog_ocr_prefill_status_clears_on_refresh_to_zero(temp_data_dir, qapp):
+    from havvframe.ui.stack_reconcile_dialog import StackReconcileDialog
+
+    app = _observed_app(temp_data_dir)
+    try:
+        dlg = StackReconcileDialog(app)
+        try:
+            assert "OCR-наблюдения подставлены: 1" in dlg._scan_label.text()
+            assert dlg._scan_label.toolTip()
+            app.ocr_store.clear(section="stack")
+            dlg._refresh_current_token()
+            qapp.processEvents()
+            assert dlg._scan_label.text() == ""
+            assert dlg._scan_label.toolTip() == ""
+            assert dlg._row_info[REF_A]["spin"].value() == 9  # draft is kept
+        finally:
+            dlg.reject()
+            dlg.deleteLater()
+            qapp.processEvents()
+    finally:
+        app.shutdown()
+
+
+def test_stack_reconcile_open_reads_observation_summary_once(temp_data_dir, qapp):
+    app = _observed_app(temp_data_dir)
+    try:
+        calls: list[int] = []
+        original_summary = app.ocr_store.summary
+
+        def counting_summary(*args, **kwargs):
+            calls.append(1)
+            return original_summary(*args, **kwargs)
+
+        def forbidden_prefill(*_args, **_kwargs):
+            raise AssertionError("prefill_targets must not be called separately")
+
+        app.ocr_store.summary = counting_summary
+        app.ocr_store.prefill_targets = forbidden_prefill
+        opened = app.stack_reconcile_open()
+        assert opened["ok"] is True
+        assert opened["ocr_prefill"] == {REF_A: 9}
+        assert len(calls) == 1
+    finally:
+        app.shutdown()
+
+
+def test_commit_confirms_only_changed_refs_and_keeps_unresolved_conflict(
+    temp_data_dir, qapp
+):
+    app = _observed_app(temp_data_dir)
+    try:
+        opened = app.stack_reconcile_open()
+        token = opened["token"]
+        # A gets the OCR prefill (2 -> 9); B conflict left at current value 5;
+        # C is unchanged (1 -> 1).  Only A is an accepted changed target.
+        result = app.stack_reconcile_commit(token, {REF_A: 9, REF_B: 5, REF_C: 1})
+        assert result["ok"] is True and result["changed_count"] == 1
+        rows = {r["ref"]: r for r in app.ocr_store.observations("stack")}
+        assert rows[REF_A]["qty"] == 9 and rows[REF_A]["conflict"] == 0
+        assert rows[REF_A]["seen_count"] == 1 and rows[REF_A]["alt_qty"] is None
+        assert rows[REF_B]["qty"] == 6 and rows[REF_B]["alt_qty"] == 7
+        assert rows[REF_B]["conflict"] == 1  # unresolved conflict not silently confirmed
+        assert rows[REF_C]["seen_count"] == 2  # unchanged ref not confirmed
+        assert rows[REF_ABSENT]["qty"] == 4  # absent observation untouched
+        status = app.ocr_monitor_status()
+        assert status["changed_count"] == 0
+        assert status["conflict_count"] == 1
+    finally:
+        app.shutdown()
+
+
+def test_commit_clears_a_conflict_when_user_applies_a_changed_target(
+    temp_data_dir, qapp
+):
+    app = _observed_app(temp_data_dir)
+    try:
+        opened = app.stack_reconcile_open()
+        token = opened["token"]
+        result = app.stack_reconcile_commit(token, {REF_A: 9, REF_B: 7, REF_C: 1})
+        assert result["ok"] is True and result["changed_count"] == 2
+        rows = {r["ref"]: r for r in app.ocr_store.observations("stack")}
+        assert rows[REF_A]["qty"] == 9 and rows[REF_A]["conflict"] == 0
+        assert rows[REF_B]["qty"] == 7 and rows[REF_B]["conflict"] == 0
+        assert rows[REF_B]["alt_qty"] is None and rows[REF_B]["alt_count"] == 0
+        assert rows[REF_C]["seen_count"] == 2  # unchanged ref still not confirmed
+        status = app.ocr_monitor_status()
+        assert status["changed_count"] == 0
+        assert status["conflict_count"] == 0
+    finally:
+        app.shutdown()

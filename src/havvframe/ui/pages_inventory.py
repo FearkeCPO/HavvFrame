@@ -465,9 +465,17 @@ class InventoryPage(QWidget):
         self._resize_timer.setInterval(120)
         self._resize_timer.timeout.connect(self._on_view_resize)
         self._dirty = False
+        self._ocr_monitor_signal: Any = None
         self._build()
         try:
             controller.batch_sell_done.connect(self._on_batch_done)
+        except Exception:  # noqa: BLE001 - fake controllers in tests may lack the signal
+            pass
+        try:
+            sig = getattr(controller, "ocr_monitor_changed", None)
+            if sig is not None:
+                sig.connect(self._on_ocr_monitor_changed)
+                self._ocr_monitor_signal = sig
         except Exception:  # noqa: BLE001 - fake controllers in tests may lack the signal
             pass
         self._timer = QTimer(self)
@@ -553,6 +561,13 @@ class InventoryPage(QWidget):
         self._btn_my_orders.clicked.connect(self.my_orders_requested.emit)
         head.addWidget(self._btn_my_orders, 0, Qt.AlignmentFlag.AlignVCenter)
         root.addLayout(head)
+
+        # Stage 19B: persistent automatic OCR monitor indicator (LedgerX only).
+        self._ocr_monitor_label = QLabel("")
+        self._ocr_monitor_label.setObjectName("hint")
+        self._ocr_monitor_label.setWordWrap(True)
+        self._ocr_monitor_label.setVisible(False)
+        root.addWidget(self._ocr_monitor_label)
 
         # gold rule with a diamond at the right end under the header (ANALYSIS §4.6 / Б1)
         root.addSpacing(5)
@@ -1483,6 +1498,79 @@ class InventoryPage(QWidget):
         self._update_equip_reconcile_button()
         self._update_profile_reconcile_button()
         self._update_foundry_reconcile_button()
+        self._update_ocr_monitor_label()
+
+    # ------------------------------------------------------------------ OCR monitor (stage 19B)
+    def _on_ocr_monitor_changed(self) -> None:
+        self._update_ocr_monitor_label()
+
+    @staticmethod
+    def _ocr_monitor_label_text(status: dict[str, Any]) -> str:
+        if bool(status.get("active")):
+            return "OCR-монитор: идёт наблюдение…"
+        try:
+            changed = int(status.get("changed_count") or 0)
+            conflicts = int(status.get("conflict_count") or 0)
+        except (TypeError, ValueError):
+            changed, conflicts = 0, 0
+        last = str(status.get("last_summary") or "")
+        low = last.casefold()
+        if last and (
+            "остановлен" in low or "не удалось" in low or "нет положительных строк" in low
+        ):
+            return last
+        if changed > 0 or conflicts > 0:
+            return (
+                f"OCR-монитор: изменений {changed}, спорных {conflicts} — "
+                "«Сверить стеки»"
+            )
+        if last:
+            return "OCR-монитор: новых изменений нет"
+        if bool(status.get("enabled")):
+            return "OCR-монитор: ждёт открытия инвентаря…"
+        return ""
+
+    def _update_ocr_monitor_label(self) -> None:
+        label = getattr(self, "_ocr_monitor_label", None)
+        if label is None:
+            return
+        mode_fn = getattr(self._controller, "inventory_mode", None)
+        try:
+            mode = str(mode_fn() if callable(mode_fn) else "alecaframe")
+        except Exception:  # noqa: BLE001
+            mode = "alecaframe"
+        fn = getattr(self._controller, "ocr_monitor_status", None)
+        if mode != "ledgerx" or not callable(fn):
+            label.setText("")
+            label.setVisible(False)
+            return
+        try:
+            status = dict(fn() or {})
+        except Exception:  # noqa: BLE001
+            status = {}
+        text = self._ocr_monitor_label_text(status)
+        label.setText(text)
+        label.setVisible(bool(text))
+        if text:
+            label.setToolTip(
+                "OCR-монитор только копит наблюдения в отдельной таблице и ничего "
+                "не меняет в LedgerX автоматически. Подтвердите количества в "
+                "«Сверить стеки»."
+            )
+
+    def _disconnect_ocr_monitor_signal(self) -> None:
+        sig = getattr(self, "_ocr_monitor_signal", None)
+        self._ocr_monitor_signal = None
+        if sig is None:
+            return
+        try:
+            sig.disconnect(self._on_ocr_monitor_changed)
+        except Exception:  # noqa: BLE001 - already disconnected / deleted
+            pass
+
+    def closeEvent(self, event: Any) -> None:  # noqa: N802
+        self._disconnect_ocr_monitor_signal()
+        super().closeEvent(event)
 
     # ------------------------------------------------------------------ stack reconcile (stage 8)
     def _update_stack_reconcile_button(self) -> None:

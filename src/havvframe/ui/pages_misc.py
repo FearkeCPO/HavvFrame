@@ -1452,6 +1452,25 @@ class SettingsPage(QWidget):
         self._ledger_cb.toggled.connect(self._on_ledger_toggled)
         l.addWidget(_check_row(self._ledger_cb))
 
+        # Stage 19B: opt-in automatic background OCR monitor for LedgerX stacks
+        # (off by default; only meaningful while LedgerX is the active source).
+        self._ocr_auto_monitor_cb = QCheckBox(
+            "Автоматически отслеживать инвентарь (OCR)"
+        )
+        self._ocr_auto_monitor_cb.setChecked(False)
+        self._ocr_auto_monitor_cb.setToolTip(
+            "Фоновый OCR-монитор стеков LedgerX: при открытии инвентаря Warframe "
+            "снимает только изменившиеся кадры, копит наблюдения и подставляет их "
+            "в «Сверить стеки». Работает только в LedgerX; изменения применяются "
+            "только после подтверждения."
+        )
+        self._ocr_auto_monitor_cb.toggled.connect(self._on_ocr_auto_monitor_toggled)
+        l.addWidget(_check_row(self._ocr_auto_monitor_cb))
+        self._ocr_auto_monitor_hint = QLabel("")
+        self._ocr_auto_monitor_hint.setObjectName("hint")
+        self._ocr_auto_monitor_hint.setWordWrap(True)
+        l.addWidget(self._ocr_auto_monitor_hint)
+
         self._aleca_status_label = QLabel("")
         self._aleca_status_label.setObjectName("hint")
         self._aleca_status_label.setWordWrap(True)
@@ -1887,6 +1906,25 @@ class SettingsPage(QWidget):
             pass
         cfg = controller_cfg(self._controller)
         self._set_cb(self._ledger_cb, bool(getattr(cfg, "ledger_enabled", True)))
+        monitor_on = bool(getattr(cfg, "ocr_auto_monitor", False))
+        monitor_fn = getattr(self._controller, "ocr_auto_monitor_enabled", None)
+        if callable(monitor_fn):
+            try:
+                monitor_on = bool(monitor_fn())
+            except Exception:  # noqa: BLE001
+                pass
+        monitor_cb = getattr(self, "_ocr_auto_monitor_cb", None)
+        if monitor_cb is not None:
+            self._set_cb(monitor_cb, monitor_on)
+            monitor_cb.setEnabled(mode == "ledgerx")
+        monitor_hint = getattr(self, "_ocr_auto_monitor_hint", None)
+        if monitor_hint is not None:
+            monitor_hint.setText(
+                "LedgerX: отслеживание работает только при открытом инвентаре Warframe; "
+                "найденные изменения применяются вручную через «Сверить стеки»."
+                if mode == "ledgerx"
+                else "Доступно только в режиме встроенного учёта LedgerX."
+            )
 
         aleca = health.get("alecaframe") or {}
         st = str(aleca.get("state") or "")
@@ -2304,6 +2342,15 @@ class SettingsPage(QWidget):
 
     def _on_ledger_toggled(self, checked: bool) -> None:
         fn = getattr(self._controller, "set_ledger_enabled", None)
+        if callable(fn):
+            try:
+                fn(bool(checked))
+            except Exception:  # noqa: BLE001
+                pass
+        self._refresh_ledger_status()
+
+    def _on_ocr_auto_monitor_toggled(self, checked: bool) -> None:
+        fn = getattr(self._controller, "set_ocr_auto_monitor_enabled", None)
         if callable(fn):
             try:
                 fn(bool(checked))

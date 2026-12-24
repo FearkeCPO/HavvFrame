@@ -1,0 +1,1162 @@
+"""Stage 19A: persistent accumulating OCR observation store (non-ledger)."""
+from __future__ import annotations
+
+import sqlite3
+import threading
+import time
+
+import pytest
+
+from havvframe.core.db import Database, DatabaseError
+from havvframe.core.models import InventorySnapshot
+from havvframe.inventory.ledger import InventoryLedger
+from havvframe.inventory.ocr_observations import OcrObservationStore
+
+A = "/Lotus/Types/Items/MiscItems/Kuva"
+B = "/Lotus/Types/Items/MiscItems/Credits"
+C = "/Lotus/Types/Items/MiscItems/Endo"
+D = "/Lotus/Types/Items/MiscItems/Ayatan"
+E = "/Lotus/Types/Items/MiscItems/OrokinCell"
+F = "/Lotus/Types/Items/MiscItems/Forma"
+G = "/Lotus/Types/Items/MiscItems/Reactor"
+
+NOW = time.mktime((2026, 12, 24, 15, 0, 0, 0, 0, -1))
+DAY = 86400.0
+
+EXPECTED_COLUMNS = [
+    "section",
+    "ref",
+    "rank",
+    "qty",
+    "seen_count",
+    "seen_sessions",
+    "alt_qty",
+    "alt_count",
+    "alt_sessions",
+    "conflict",
+    "first_seen",
+    "last_seen",
+    "last_session",
+    "raw_name",
+    "source",
+]
+
+
+@pytest.fixture()
+def db(tmp_path, catalog_path):
+    database = Database(tmp_path / "x.sqlite", catalog_path=catalog_path)
+    try:
+        yield database
+    finally:
+        database.close()
+
+
+def _store(db):
+    return OcrObservationStore(db, clock=lambda: NOW)
+
+
+def _count(db):
+    return int(
+        db.query_one("SELECT COUNT(*) AS n FROM ocr_observations")["n"]
+    )
+
+
+def _raw_row(db, section, ref, rank=-1):
+    return db.query_one(
+        "SELECT * FROM ocr_observations WHERE section=? AND ref=? AND rank=?",
+        (section, ref, rank),
+    )
+
+
+def _forbid_transactions(monkeypatch, db):
+    def forbid(*args, **kwargs):
+        raise AssertionError("transaction must not start on invalid input")
+
+    monkeypatch.setattr(db, "transaction", forbid)
+
+
+def _ledger_inventory_snapshot(db):
+    objects = [
+        (row["type"], row["name"], row["sql"])
+        for row in db.query(
+            "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
+        )
+        if row["name"].startswith(("ledger_", "inventory_"))
+    ]
+    tables = {}
+    for kind, name, _sql in objects:
+        if kind == "table":
+            tables[name] = db.query('SELECT * FROM "%s"' % name)
+    return objects, tables
+
+
+# --------------------------------------------------------------------------- schema / persistence
+def test_schema_columns_primary_key_index_and_idempotency(db):
+    version_before = db.query_one("PRAGMA user_version")
+    assert (
+        db.query(
+            "SELECT name FROM sqlite_master "
+            "WHERE type='table' AND name='ocr_observations'"
+        )
+        == []
+    )
+
+    store = _store(db)
+    info = db.query("PRAGMA table_info(ocr_observations)")
+    assert [col["name"] for col in info] == EXPECTED_COLUMNS
+    pk = [
+        col["name"]
+        for col in sorted((col for col in info if col["pk"]), key=lambda c: c["pk"])
+    ]
+    assert pk == ["section", "ref", "rank"]
+    defaults = {col["name"]: col["dflt_value"] for col in info}
+    assert defaults["rank"] == "-1"
+    assert defaults["seen_count"] == "1"
+    assert defaults["seen_sessions"] == "1"
+    assert defaults["alt_count"] == "0"
+    assert defaults["alt_sessions"] == "0"
+    assert defaults["conflict"] == "0"
+    assert defaults["last_session"] == "''"
+    assert defaults["raw_name"] == "''"
+    assert defaults["source"] == "'ocr'"
+    notnull = {col["name"]: col["notnull"] for col in info}
+    assert notnull["alt_qty"] == 0
+    for name in (
+        "section",
+        "ref",
+        "rank",
+        "qty",
+        "seen_count",
+        "seen_sessions",
+        "alt_count",
+        "alt_sessions",
+        "conflict",
+        "first_seen",
+        "last_seen",
+        "last_session",
+        "raw_name",
+        "source",
+    ):
+        assert notnull[name] == 1, name
+
+    indexed = []
+    for index in db.query("PRAGMA index_list(ocr_observations)"):
+        cols = [
+            row["name"]
+            for row in db.query('PRAGMA index_info("%s")' % index["name"])
+        ]
+        indexed.append(cols)
+    assert ["section", "last_seen"] in indexed
+
+    assert db.query_one("PRAGMA user_version") == version_before
+    store.record_observation("stack", A, 4, ts=10.0)
+    assert _count(db) == 1
+    before = store.observations()
+    second = _store(db)
+    assert second.observations() == before
+    assert _count(db) == 1
+    assert db.query_one("PRAGMA user_version") == version_before
+
+
+def test_observation_table_is_not_created_by_database_alone(db):
+    import havvframe.core.db as db_module
+
+    assert all(
+        "ocr_observations" not in statement
+        for statement in db_module.RUNTIME_SCHEMA_STATEMENTS
+    )
+    assert (
+        db.query(
+            "SELECT name FROM sqlite_master "
+            "WHERE type='table' AND name='ocr_observations'"
+        )
+        == []
+    )
+
+
+def test_observations_persist_across_reopen_and_new_store(db, catalog_path):
+    store = _store(db)
+    first = store.record_observation(
+        "stack", A, 5, ts=100.0, session_id="s1", raw_name="Kuva", source="ocr"
+    )
+    second = store.record_observation(
+        "stack",
+        A,
+        7,
+        rank=2,
+        ts=200.0,
+        session_id="s1",
+        raw_name="Kuva R2",
+        source="ocr2",
+    )
+    assert first["rank"] is None and second["rank"] == 2
+    expected = store.observations()
+    db.close()
+    reopened = Database(db.path, catalog_path=catalog_path)
+    try:
+        assert OcrObservationStore(reopened, clock=lambda: NOW).observations() == expected
+        assert OcrObservationStore(reopened).observations() == expected
+    finally:
+        reopened.close()
+
+
+def test_schema_creation_does_not_alter_ledger_inventory_or_user_version(db):
+    ledger = InventoryLedger(db, clock=lambda: NOW)
+    ledger.apply_snapshot(
+        InventorySnapshot(stacks={A: 5}, platinum=10), "seed", ts=100.0
+    )
+    db.execute(
+        "INSERT INTO inventory_stacks (game_ref, item_count, sections, updated_at) "
+        "VALUES (?, ?, ?, ?)",
+        (A, 4, "stack", 10),
+    )
+    db.execute("INSERT INTO inventory_meta (key, value) VALUES ('keep', 'yes')")
+    objects_before, tables_before = _ledger_inventory_snapshot(db)
+    version_before = db.query_one("PRAGMA user_version")
+
+    store = _store(db)
+    store.record_observation("stack", A, 7, ts=200.0)
+    store.record_observation("stack", A, 9, ts=300.0, session_id="s1")
+
+    assert db.query("PRAGMA table_info(ocr_observations)")
+    assert _ledger_inventory_snapshot(db) == (objects_before, tables_before)
+    assert db.query_one("PRAGMA user_version") == version_before
+
+
+def test_observations_survive_ledger_retention_and_clear(db):
+    ledger = InventoryLedger(db, clock=lambda: NOW)
+    ledger.apply_snapshot(
+        InventorySnapshot(stacks={A: 5}, platinum=10),
+        "seed",
+        ts=NOW - 100 * DAY,
+    )
+    ledger.add_event(
+        "stack", A, 1, "drop", source="seed", ts=NOW - 40 * DAY, resolved=1
+    )
+    store = _store(db)
+    store.record_observation(
+        "stack", A, 7, ts=NOW - 50.0, session_id="s1", raw_name="Kuva"
+    )
+    store.record_observation("stack", A, 9, ts=NOW - 40.0, session_id="s1")
+    expected = store.observations()
+    assert expected[0]["conflict"] == 1
+
+    result = ledger.prune_history(NOW - 30 * DAY)
+    assert result["changed"] is True
+    assert result["events_deleted"] >= 1
+    assert store.observations() == expected
+
+    ledger.clear()
+    assert db.query("SELECT * FROM ledger_state") == []
+    assert db.query("SELECT * FROM ledger_events") == []
+    assert store.observations() == expected
+    assert _store(db).observations() == expected
+
+
+# --------------------------------------------------------------------------- validation
+@pytest.mark.parametrize(
+    "args,kwargs",
+    [
+        (("", A, 1), {}),
+        (("   ", A, 1), {}),
+        ((None, A, 1), {}),
+        ((1, A, 1), {}),
+        (("stack", "", 1), {}),
+        (("stack", "   ", 1), {}),
+        (("stack", None, 1), {}),
+        (("stack", 5, 1), {}),
+        (("stack", A, 0), {}),
+        (("stack", A, -1), {}),
+        (("stack", A, True), {}),
+        (("stack", A, False), {}),
+        (("stack", A, 1.0), {}),
+        (("stack", A, "1"), {}),
+        (("stack", A, None), {}),
+        (("stack", A, 2_147_483_648), {}),
+        (("stack", A, 10**100), {}),
+        (("stack", A, 1), {"rank": -1}),
+        (("stack", A, 1), {"rank": -5}),
+        (("stack", A, 1), {"rank": True}),
+        (("stack", A, 1), {"rank": False}),
+        (("stack", A, 1), {"rank": 1.0}),
+        (("stack", A, 1), {"rank": "0"}),
+        (("stack", A, 1), {"rank": 2**63}),
+        (("stack", A, 1), {"ts": 0}),
+        (("stack", A, 1), {"ts": -5}),
+        (("stack", A, 1), {"ts": True}),
+        (("stack", A, 1), {"ts": float("nan")}),
+        (("stack", A, 1), {"ts": float("inf")}),
+        (("stack", A, 1), {"ts": float("-inf")}),
+        (("stack", A, 1), {"ts": "100"}),
+        (("stack", A, 1), {"ts": 10**400}),
+        (("stack", A, 1), {"session_id": None}),
+        (("stack", A, 1), {"session_id": 1}),
+        (("stack", A, 1), {"raw_name": None}),
+        (("stack", A, 1), {"raw_name": 1}),
+        (("stack", A, 1), {"source": None}),
+        (("stack", A, 1), {"source": 1}),
+    ],
+)
+def test_record_observation_rejects_invalid_inputs_without_writes(
+    db, args, kwargs, monkeypatch
+):
+    store = _store(db)
+    with monkeypatch.context() as m:
+        _forbid_transactions(m, db)
+        with pytest.raises(ValueError):
+            store.record_observation(*args, **kwargs)
+    assert _count(db) == 0
+
+
+@pytest.mark.parametrize(
+    "bad_item",
+    [
+        {"section": "", "ref": B, "qty": 3},
+        {"section": "   ", "ref": B, "qty": 3},
+        {"section": "stack", "ref": "", "qty": 3},
+        {"section": "stack", "ref": "   ", "qty": 3},
+        {"section": "stack", "ref": B, "qty": 0},
+        {"section": "stack", "ref": B, "qty": -1},
+        {"section": "stack", "ref": B, "qty": True},
+        {"section": "stack", "ref": B, "qty": 2**31},
+        {"section": "stack", "ref": B, "qty": 3.0},
+        {"section": "stack", "ref": B, "qty": "3"},
+        {"section": "stack", "ref": B, "qty": None},
+        {"section": "stack", "ref": B, "qty": 3, "rank": -1},
+        {"section": "stack", "ref": B, "qty": 3, "rank": True},
+        {"section": "stack", "ref": B, "qty": 3, "rank": 1.0},
+        {"section": "stack", "ref": B, "qty": 3, "rank": "0"},
+        {"section": "stack", "ref": B, "qty": 3, "raw_name": None},
+        {"section": "stack", "ref": B, "qty": 3, "source": 5},
+        {"section": "stack", "qty": 3},
+        {"section": "stack", "ref": B},
+        ["stack", B, 3],
+    ],
+)
+def test_record_observations_validates_all_before_any_transaction(
+    db, bad_item, monkeypatch
+):
+    store = _store(db)
+    observations = [
+        {"section": "stack", "ref": A, "qty": 3},
+        bad_item,
+    ]
+    with monkeypatch.context() as m:
+        _forbid_transactions(m, db)
+        with pytest.raises(ValueError):
+            store.record_observations(observations, ts=100.0)
+    assert _count(db) == 0
+
+
+def test_record_observations_validates_call_args_before_transaction(db, monkeypatch):
+    store = _store(db)
+    good = [{"section": "stack", "ref": A, "qty": 1}]
+    for kwargs in (
+        {"ts": 0},
+        {"ts": -1},
+        {"ts": True},
+        {"ts": float("nan")},
+        {"ts": float("inf")},
+        {"ts": "1"},
+        {"session_id": None},
+        {"session_id": 1},
+        {"source": None},
+        {"source": 1},
+    ):
+        with monkeypatch.context() as m:
+            _forbid_transactions(m, db)
+            with pytest.raises(ValueError):
+                store.record_observations(good, **kwargs)
+    with monkeypatch.context() as m:
+        _forbid_transactions(m, db)
+        with pytest.raises(ValueError):
+            store.record_observations(None, ts=1.0)
+    assert _count(db) == 0
+
+
+def test_invalid_clock_timestamp_rejected_without_writes(db):
+    for bad in (0, -1, True, "now", None, float("nan"), float("inf")):
+        store = OcrObservationStore(db, clock=lambda b=bad: b)
+        with pytest.raises(ValueError):
+            store.record_observation("stack", A, 1)
+        with pytest.raises(ValueError):
+            store.record_observations([{"section": "stack", "ref": A, "qty": 1}])
+    assert _count(db) == 0
+
+
+def test_record_observation_accepts_bounds_and_rank_sentinels(db):
+    store = _store(db)
+    max_qty = 2_147_483_647
+    row = store.record_observation(
+        "stack",
+        A,
+        max_qty,
+        rank=None,
+        ts=12,
+        session_id="s",
+        raw_name="Kuva",
+        source="ocr",
+    )
+    assert row == {
+        "section": "stack",
+        "ref": A,
+        "rank": None,
+        "qty": max_qty,
+        "seen_count": 1,
+        "seen_sessions": 1,
+        "alt_qty": None,
+        "alt_count": 0,
+        "alt_sessions": 0,
+        "conflict": 0,
+        "first_seen": 12.0,
+        "last_seen": 12.0,
+        "last_session": "s",
+        "raw_name": "Kuva",
+        "source": "ocr",
+    }
+    assert _raw_row(db, "stack", A)["rank"] == -1
+    assert _raw_row(db, "stack", A)["alt_qty"] is None
+    row0 = store.record_observation("stack", A, 1, rank=0, ts=13.5)
+    rowmax = store.record_observation("stack", A, 1, rank=2**63 - 1, ts=14)
+    assert row0["rank"] == 0 and row0["qty"] == 1
+    assert rowmax["rank"] == 2**63 - 1
+    assert [r["rank"] for r in store.observations("stack")] == [
+        None,
+        0,
+        2**63 - 1,
+    ]
+
+
+# --------------------------------------------------------------------------- accumulation
+def test_same_qty_accumulates_seen_counts_sessions_and_metadata(db):
+    store = _store(db)
+    first = store.record_observation(
+        "stack", A, 5, ts=100.0, session_id="s1", raw_name="Kuva", source="ocr"
+    )
+    assert (first["seen_count"], first["seen_sessions"]) == (1, 1)
+    second = store.record_observation(
+        "stack", A, 5, ts=200.0, session_id="s1", raw_name="Kuva 2", source="ocr-v2"
+    )
+    assert (second["seen_count"], second["seen_sessions"]) == (2, 1)
+    assert second["first_seen"] == 100.0 and second["last_seen"] == 200.0
+    assert second["last_session"] == "s1"
+    assert second["raw_name"] == "Kuva 2" and second["source"] == "ocr-v2"
+    assert second["alt_qty"] is None and second["alt_count"] == 0
+    assert second["alt_sessions"] == 0 and second["conflict"] == 0
+
+    third = store.record_observation(
+        "stack", A, 5, ts=300.0, session_id="s2", raw_name="Kuva 3"
+    )
+    assert (third["seen_count"], third["seen_sessions"]) == (3, 2)
+    assert third["first_seen"] == 100.0 and third["last_seen"] == 300.0
+    assert third["last_session"] == "s2"
+    fourth = store.record_observation("stack", A, 5, ts=400.0, session_id="s2")
+    assert (fourth["seen_count"], fourth["seen_sessions"]) == (4, 2)
+
+    fifth = store.record_observation("stack", A, 5, ts=500.0)  # empty session
+    assert (fifth["seen_count"], fifth["seen_sessions"]) == (5, 2)
+    assert fifth["last_session"] == "" and fifth["raw_name"] == ""
+    sixth = store.record_observation("stack", A, 5, ts=600.0, session_id="s3")
+    assert (sixth["seen_count"], sixth["seen_sessions"]) == (6, 3)
+    assert sixth["last_session"] == "s3"
+    assert sixth["first_seen"] == 100.0 and sixth["last_seen"] == 600.0
+    assert len(store.observations()) == 1
+
+
+def test_empty_session_never_counts_as_a_new_session(db):
+    store = _store(db)
+    for index in range(3):
+        row = store.record_observation("stack", A, 2, ts=10.0 + index)
+    assert row["seen_count"] == 3
+    assert row["seen_sessions"] == 1
+    assert row["last_session"] == ""
+    assert row["conflict"] == 0 and row["alt_qty"] is None
+
+
+def test_alternate_qty_is_stored_with_conflict_and_primary_kept(db):
+    store = _store(db)
+    store.record_observation(
+        "stack", A, 5, ts=100.0, session_id="s1", raw_name="Kuva", source="ocr"
+    )
+    row = store.record_observation(
+        "stack",
+        A,
+        7,
+        ts=200.0,
+        session_id="s1",
+        raw_name="Kuva alt",
+        source="ocr-alt",
+    )
+    assert row["qty"] == 5 and row["seen_count"] == 1
+    assert row["seen_sessions"] == 1
+    assert row["alt_qty"] == 7 and row["alt_count"] == 1
+    assert row["alt_sessions"] == 1 and row["conflict"] == 1
+    assert row["first_seen"] == 100.0 and row["last_seen"] == 200.0
+    assert row["last_session"] == "s1"
+    assert row["raw_name"] == "Kuva alt" and row["source"] == "ocr-alt"
+
+    # A third distinct value replaces the single alternate slot and resets it.
+    row2 = store.record_observation(
+        "stack",
+        A,
+        9,
+        ts=300.0,
+        session_id="s2",
+        raw_name="Kuva nine",
+        source="ocr3",
+    )
+    assert row2["qty"] == 5 and row2["seen_count"] == 1
+    assert row2["seen_sessions"] == 1
+    assert row2["alt_qty"] == 9 and row2["alt_count"] == 1
+    assert row2["alt_sessions"] == 1 and row2["conflict"] == 1
+    assert row2["first_seen"] == 100.0 and row2["last_seen"] == 300.0
+    assert row2["last_session"] == "s2"
+    assert row2["raw_name"] == "Kuva nine" and row2["source"] == "ocr3"
+
+
+def test_alt_repeats_count_and_majority_swaps_primary_keeping_history(db):
+    store = _store(db)
+    store.record_observation("stack", A, 5, ts=100.0, session_id="s1")
+    store.record_observation("stack", A, 7, ts=200.0, session_id="s1")
+    row = store.record_observation("stack", A, 7, ts=300.0, session_id="s1")
+    # alt_count 2 > seen_count 1 -> swap
+    assert row["qty"] == 7 and row["seen_count"] == 2
+    assert row["seen_sessions"] == 1
+    assert row["alt_qty"] == 5 and row["alt_count"] == 1
+    assert row["alt_sessions"] == 1 and row["conflict"] == 1
+    assert row["first_seen"] == 100.0 and row["last_seen"] == 300.0
+
+    # The old primary is the alternate now; its history is still counted.
+    row = store.record_observation("stack", A, 5, ts=400.0, session_id="s1")
+    assert row["qty"] == 7 and row["seen_count"] == 2
+    assert row["alt_qty"] == 5 and row["alt_count"] == 2
+    assert row["alt_sessions"] == 1 and row["conflict"] == 1
+
+    # A new session for the alternate tips the majority: swap again.
+    row = store.record_observation("stack", A, 5, ts=500.0, session_id="s2")
+    assert row["qty"] == 5 and row["seen_count"] == 3
+    assert row["seen_sessions"] == 2
+    assert row["alt_qty"] == 7 and row["alt_count"] == 2
+    assert row["alt_sessions"] == 1
+    assert row["conflict"] == 1
+    assert row["first_seen"] == 100.0 and row["last_seen"] == 500.0
+
+
+def test_alt_sessions_count_only_new_nonempty_sessions(db):
+    store = _store(db)
+    store.record_observation("stack", A, 5, ts=100.0, session_id="s1")
+    store.record_observation("stack", A, 5, ts=110.0, session_id="s2")
+    row = store.record_observation("stack", A, 7, ts=120.0, session_id="s1")
+    assert row["alt_qty"] == 7 and row["alt_count"] == 1
+    assert row["alt_sessions"] == 1 and row["conflict"] == 1
+    assert row["qty"] == 5 and row["seen_count"] == 2
+    assert row["seen_sessions"] == 2
+
+    row = store.record_observation("stack", A, 7, ts=130.0, session_id="s2")
+    assert row["alt_count"] == 2 and row["alt_sessions"] == 2
+    assert row["qty"] == 5 and row["seen_count"] == 2  # 2 > 2 is false
+    row = store.record_observation("stack", A, 7, ts=140.0, session_id="s2")
+    # alt_count 3 > seen_count 2 -> swap with both session counters.
+    assert row["qty"] == 7 and row["seen_count"] == 3
+    assert row["seen_sessions"] == 2
+    assert row["alt_qty"] == 5 and row["alt_count"] == 2
+    assert row["alt_sessions"] == 2 and row["conflict"] == 1
+
+
+def test_primary_repeat_keeps_conflict_and_alt_counts(db):
+    store = _store(db)
+    store.record_observation("stack", A, 5, ts=100.0, session_id="s1")
+    store.record_observation("stack", A, 7, ts=200.0, session_id="s1")
+    row = store.record_observation("stack", A, 5, ts=300.0, session_id="s2")
+    assert row["qty"] == 5 and row["seen_count"] == 2
+    assert row["seen_sessions"] == 2
+    assert row["alt_qty"] == 7 and row["alt_count"] == 1
+    assert row["alt_sessions"] == 1 and row["conflict"] == 1
+    assert row["last_session"] == "s2" and row["last_seen"] == 300.0
+
+
+def test_unseen_rows_are_never_modified_or_deleted(db):
+    store = _store(db)
+    store.record_observation(
+        "stack", A, 5, ts=100.0, session_id="s1", raw_name="A"
+    )
+    store.record_observation(
+        "stack", B, 4, ts=100.0, session_id="s1", raw_name="B"
+    )
+    store.record_observation(
+        "stack", A, 5, ts=200.0, session_id="s2", raw_name="A2"
+    )
+    observed = {row["ref"]: row for row in store.observations()}
+    assert set(observed) == {A, B}
+    assert observed[B] == {
+        "section": "stack",
+        "ref": B,
+        "rank": None,
+        "qty": 4,
+        "seen_count": 1,
+        "seen_sessions": 1,
+        "alt_qty": None,
+        "alt_count": 0,
+        "alt_sessions": 0,
+        "conflict": 0,
+        "first_seen": 100.0,
+        "last_seen": 100.0,
+        "last_session": "s1",
+        "raw_name": "B",
+        "source": "ocr",
+    }
+    assert observed[A]["seen_count"] == 2 and observed[A]["seen_sessions"] == 2
+    summary = store.summary({A: 5})
+    assert summary["absent"] == [B] and summary["absent_count"] == 1
+    assert summary["changed"] == [] and summary["unchanged_count"] == 1
+    assert set(row["ref"] for row in store.observations()) == {A, B}
+
+
+def test_record_observations_batch_defaults_overrides_and_accumulation(db):
+    store = _store(db)
+    count = store.record_observations(
+        [
+            {
+                "section": "stack",
+                "ref": A,
+                "qty": 5,
+                "raw_name": "Kuva",
+                "extra": "ignored",
+            },
+            {
+                "section": "stack",
+                "ref": A,
+                "qty": 5,
+                "raw_name": "Kuva2",
+                "source": "ocr-alt",
+            },
+            {"section": "stack", "ref": B, "qty": 2, "rank": 0},
+            {
+                "section": "equip",
+                "ref": C,
+                "qty": 1,
+                "rank": 3,
+                "source": "manual",
+            },
+        ],
+        ts=50.0,
+        session_id="s1",
+        source="ocr-batch",
+    )
+    assert count == 4
+    rows = store.observations()
+    assert len(rows) == 3  # the two A items share (section, ref, rank)
+    by_kind = {(r["section"], r["ref"], r["rank"]): r for r in rows}
+    a = by_kind[("stack", A, None)]
+    assert a["qty"] == 5 and a["seen_count"] == 2 and a["seen_sessions"] == 1
+    assert a["raw_name"] == "Kuva2" and a["source"] == "ocr-alt"
+    assert a["first_seen"] == 50.0 and a["last_seen"] == 50.0
+    assert a["last_session"] == "s1" and a["conflict"] == 0
+    b = by_kind[("stack", B, 0)]
+    assert b["source"] == "ocr-batch" and b["raw_name"] == ""
+    assert b["rank"] == 0 and b["qty"] == 2 and b["seen_count"] == 1
+    c = by_kind[("equip", C, 3)]
+    assert c["source"] == "manual" and c["qty"] == 1 and c["rank"] == 3
+
+    generator = (
+        {"section": "stack", "ref": B, "qty": 2, "rank": 0} for _ in range(1)
+    )
+    assert store.record_observations(generator, ts=60.0, session_id="s1") == 1
+    assert store.record_observations([], ts=70.0) == 0
+    assert by_kind[("stack", B, 0)]["seen_count"] == 1  # old snapshot untouched
+    b = next(r for r in store.observations() if r["ref"] == B and r["rank"] == 0)
+    assert b["seen_count"] == 2 and b["last_seen"] == 60.0
+
+
+# --------------------------------------------------------------------------- ordering / summary / prefill
+def test_section_filter_and_stable_ordering(db):
+    store = _store(db)
+    store.record_observation("upgrade", A, 1, rank=5, ts=1.0)
+    store.record_observation("stack", B, 2, ts=2.0)
+    store.record_observation("stack", A, 3, ts=3.0)
+    store.record_observation("stack", A, 4, rank=2, ts=4.0)
+    store.record_observation("stack", A, 5, rank=0, ts=5.0)
+    rows = store.observations()
+    keys = [
+        (
+            row["section"],
+            row["ref"],
+            row["rank"] if row["rank"] is not None else -1,
+        )
+        for row in rows
+    ]
+    assert keys == sorted(keys)
+    assert all(row["rank"] != -1 for row in rows)
+    assert all(row["section"] == "stack" for row in store.observations("stack"))
+    assert [r["rank"] for r in store.observations("stack") if r["ref"] == A] == [
+        None,
+        0,
+        2,
+    ]
+    assert len(store.observations("upgrade")) == 1
+    assert store.observations("upgrade")[0]["rank"] == 5
+    assert store.observations() == rows
+    for bad in ("", "   ", 5, True):
+        with pytest.raises(ValueError):
+            store.observations(bad)
+
+
+def test_summary_empty_store_and_none_current_rows(db):
+    store = _store(db)
+    assert store.summary() == {
+        "section": "stack",
+        "total": 0,
+        "conflict_count": 0,
+        "changed_count": 0,
+        "changed": [],
+        "conflicts": [],
+        "unchanged_count": 0,
+        "absent_count": 0,
+        "absent": [],
+        "last_seen": None,
+    }
+    assert store.prefill_targets({}) == {}
+    assert store.observations() == []
+    assert store.observations("stack") == []
+
+
+def test_summary_changed_conflicts_absent_and_prefill(db):
+    store = _store(db)
+    store.record_observation(
+        "stack", A, 5, ts=100.0, session_id="s1", raw_name="Kuva"
+    )
+    store.record_observation(
+        "stack", A, 5, ts=150.0, session_id="s2", raw_name="Kuva"
+    )
+    store.record_observation("stack", B, 7, ts=200.0, session_id="s1")
+    store.record_observation(
+        "stack", C, 2, ts=300.0, session_id="s1", raw_name="C"
+    )
+    store.record_observation(
+        "stack", C, 6, ts=400.0, session_id="s2", raw_name="C2"
+    )
+    store.record_observation("stack", D, 4, ts=500.0, session_id="s1")
+    store.record_observation("stack", E, 9, ts=600.0, session_id="s1")
+    store.record_observation("stack", F, 8, ts=700.0, session_id="s1")
+    store.record_observation("equip", G, 1, ts=800.0, session_id="s1")
+
+    current = {A: 3, B: 7, C: 4, E: 0, F: True, G: 1}
+    summary = store.summary(current)
+    assert summary["section"] == "stack"
+    assert summary["total"] == 6
+    assert summary["conflict_count"] == 1
+    assert summary["changed_count"] == 1
+    assert summary["unchanged_count"] == 1
+    assert summary["absent_count"] == 3
+    assert set(summary["absent"]) == {D, E, F}
+    assert summary["last_seen"] == 700.0
+
+    changed = summary["changed"][0]
+    assert changed["ref"] == A and changed["qty"] == 5
+    assert changed["observed_qty"] == 5 and changed["current_qty"] == 3
+    assert changed["seen_count"] == 2 and changed["seen_sessions"] == 2
+    assert changed["first_seen"] == 100.0 and changed["last_seen"] == 150.0
+    assert changed["raw_name"] == "Kuva" and changed["rank"] is None
+    assert changed["alt_qty"] is None and changed["conflict"] == 0
+    assert set(changed) == set(EXPECTED_COLUMNS) | {
+        "observed_qty",
+        "current_qty",
+    }
+
+    assert [row["ref"] for row in summary["conflicts"]] == [C]
+    conflict = summary["conflicts"][0]
+    assert conflict["qty"] == 2 and conflict["observed_qty"] == 2
+    assert conflict["current_qty"] == 4
+    assert conflict["alt_qty"] == 6 and conflict["alt_count"] == 1
+    assert conflict["alt_sessions"] == 1 and conflict["conflict"] == 1
+    assert conflict["seen_count"] == 1 and conflict["seen_sessions"] == 1
+    assert conflict["raw_name"] == "C2" and conflict["rank"] is None
+    assert conflict["last_seen"] == 400.0
+
+    assert store.prefill_targets(current) == {A: 5}
+    assert store.prefill_targets(current, section="equip") == {}
+    assert store.prefill_targets(None) == {}
+
+    none_current = store.summary(None)
+    assert none_current["section"] == "stack"
+    assert none_current["total"] == 6
+    assert none_current["conflict_count"] == 1
+    assert none_current["changed_count"] == 0 and none_current["changed"] == []
+    assert none_current["unchanged_count"] == 0
+    assert none_current["absent"] == [] and none_current["absent_count"] == 0
+    assert none_current["last_seen"] == 700.0
+    assert none_current["conflicts"][0]["current_qty"] is None
+
+    equip = store.summary(None, section="equip")
+    assert equip["section"] == "equip" and equip["total"] == 1
+    assert equip["last_seen"] == 800.0
+    assert equip["conflicts"] == [] and equip["changed"] == []
+    assert [row["ref"] for row in store.observations("equip")] == [G]
+
+
+def test_summary_section_defaults_and_filters(db):
+    store = _store(db)
+    store.record_observation("stack", A, 5, ts=100.0)
+    store.record_observation("equip", A, 1, ts=200.0)
+    assert store.summary({A: 3})["changed_count"] == 1
+    assert store.summary({A: 3})["changed"][0]["qty"] == 5
+    equip = store.summary({A: 3}, section="equip")
+    assert equip["section"] == "equip" and equip["total"] == 1
+    assert equip["changed"][0]["qty"] == 1
+    assert equip["changed"][0]["last_seen"] == 200.0
+    assert store.prefill_targets({A: 3}, section="equip") == {A: 1}
+    for bad in ("", "   ", None, 5, True):
+        with pytest.raises(ValueError):
+            store.summary({A: 3}, section=bad)
+
+
+def test_summary_invalid_current_values_are_absent_and_never_changed(db):
+    store = _store(db)
+    store.record_observation("stack", A, 5, ts=100.0)
+    for bad in (0, -1, True, False, 1.0, 3.0, "5", None, [5], {"qty": 5}):
+        summary = store.summary({A: bad})
+        assert summary["total"] == 1
+        assert summary["changed"] == [] and summary["changed_count"] == 0
+        assert summary["absent"] == [A] and summary["absent_count"] == 1
+        assert summary["unchanged_count"] == 0
+        assert summary["conflict_count"] == 0
+        assert store.prefill_targets({A: bad}) == {}
+    for garbage in ([], ["A"], "A", 42, object()):
+        summary = store.summary(garbage)
+        assert summary["total"] == 1
+        assert summary["conflict_count"] == 0
+        assert summary["changed_count"] == 0
+        assert summary["section"] == "stack"
+    # The observation itself was not modified by any summary call.
+    assert store.observations()[0]["qty"] == 5
+    assert store.observations()[0]["seen_count"] == 1
+
+
+# --------------------------------------------------------------------------- confirm_applied
+def test_confirm_applied_updates_existing_refs_and_clears_conflicts(db):
+    store = _store(db)
+    store.record_observation(
+        "stack", A, 5, ts=100.0, session_id="s1", raw_name="Kuva", source="ocr"
+    )
+    store.record_observation(
+        "stack", A, 7, ts=200.0, session_id="s1", raw_name="Kuva alt", source="ocr2"
+    )
+    store.record_observation("stack", B, 3, ts=100.0, session_id="s1")
+    store.record_observation("stack", B, 3, ts=200.0, session_id="s2")
+    store.record_observation(
+        "stack", C, 2, rank=None, ts=100.0, session_id="s1"
+    )
+    store.record_observation("stack", C, 4, rank=2, ts=150.0, session_id="s1")
+    store.record_observation("equip", A, 9, ts=100.0, session_id="s1")
+    assert len(store.observations()) == 5
+
+    current = {A: 7, B: 3, C: 9}
+    before = store.summary(current)
+    assert before["changed_count"] == 2 and before["conflict_count"] == 1
+    prefill = store.prefill_targets(current)
+    assert A not in prefill and B not in prefill
+    assert prefill.get(C) in (2, 4)  # two changed ranks, ref-only contract
+
+    updated = store.confirm_applied(
+        {A: 7, B: 3, C: 9, "missing": 10}, ts=500.0
+    )
+    assert updated == 4  # A row + B row + two C ranks; unknown ref ignored
+    rows = {(r["ref"], r["rank"]): r for r in store.observations("stack")}
+    a = rows[(A, None)]
+    assert a["qty"] == 7 and a["seen_count"] == 1 and a["seen_sessions"] == 1
+    assert a["alt_qty"] is None and a["alt_count"] == 0
+    assert a["alt_sessions"] == 0 and a["conflict"] == 0
+    assert a["last_session"] == "" and a["last_seen"] == 500.0
+    assert a["first_seen"] == 100.0
+    assert a["raw_name"] == "Kuva alt" and a["source"] == "ocr2"
+    b = rows[(B, None)]
+    assert b["qty"] == 3 and b["seen_count"] == 1 and b["seen_sessions"] == 1
+    assert b["last_session"] == "" and b["last_seen"] == 500.0
+    assert b["first_seen"] == 100.0 and b["conflict"] == 0
+    for rank in (None, 2):
+        c = rows[(C, rank)]
+        assert c["qty"] == 9 and c["seen_count"] == 1
+        assert c["seen_sessions"] == 1 and c["conflict"] == 0
+        assert c["alt_qty"] is None and c["alt_count"] == 0
+        assert c["alt_sessions"] == 0 and c["last_session"] == ""
+        assert c["last_seen"] == 500.0
+    equip = store.observations("equip")
+    assert len(equip) == 1 and equip[0]["qty"] == 9
+    assert equip[0]["seen_count"] == 1 and equip[0]["last_seen"] == 100.0
+    assert not any(row["ref"] == "missing" for row in store.observations())
+
+    after = store.summary(current)
+    assert after["changed"] == [] and after["changed_count"] == 0
+    assert after["conflict_count"] == 0 and after["conflicts"] == []
+    assert after["unchanged_count"] == 4
+    assert store.prefill_targets(current) == {}
+
+    # ts=None keeps last_seen; the primary qty still follows the confirmed target.
+    assert store.confirm_applied({B: 4}) == 1
+    b = next(r for r in store.observations("stack") if r["ref"] == B)
+    assert b["qty"] == 4 and b["last_seen"] == 500.0 and b["last_session"] == ""
+    assert store.summary({A: 7, B: 4, C: 9})["changed"] == []
+    assert store.prefill_targets({A: 7, B: 4, C: 9}) == {}
+    assert store.confirm_applied({}) == 0
+
+
+def test_confirm_applied_validates_all_inputs_before_writes(db, monkeypatch):
+    store = _store(db)
+    store.record_observation("stack", A, 5, ts=100.0, session_id="s1")
+    store.record_observation("stack", A, 7, ts=200.0, session_id="s1")
+    before = store.observations()
+    bad_calls = [
+        (([("A", 7)],), {}),
+        ((None,), {}),
+        (({A: 7},), {"ts": 0}),
+        (({A: 7},), {"ts": True}),
+        (({A: 7},), {"ts": float("inf")}),
+        (({A: 7},), {"ts": "100"}),
+        (({A: 7},), {"section": ""}),
+        (({A: 7},), {"section": None}),
+        (({A: 7},), {"section": 5}),
+    ]
+    for value in (0, -1, True, False, 1.0, "7", None, [7], 2_147_483_648):
+        bad_calls.append((({A: value},), {}))
+    for key in ("", "   ", None, 5):
+        bad_calls.append((({key: 7},), {}))
+    for args, kwargs in bad_calls:
+        with monkeypatch.context() as m:
+            _forbid_transactions(m, db)
+            with pytest.raises(ValueError):
+                store.confirm_applied(*args, **kwargs)
+        assert store.observations() == before
+    assert store.confirm_applied({}) == 0
+    assert store.observations() == before
+
+
+def test_confirm_applied_rolls_back_all_targets_on_db_failure(db, monkeypatch):
+    store = _store(db)
+    store.record_observation("stack", A, 5, ts=100.0, session_id="s1")
+    store.record_observation("stack", B, 4, ts=100.0, session_id="s1")
+    before = store.observations()
+    real_execute = db.execute
+    writes = {"n": 0}
+
+    def flaky(sql, params=()):
+        if sql.lstrip().startswith("UPDATE ocr_observations"):
+            writes["n"] += 1
+            if writes["n"] == 2:
+                raise sqlite3.OperationalError("simulated I/O error")
+        return real_execute(sql, params)
+
+    with monkeypatch.context() as m:
+        m.setattr(db, "execute", flaky)
+        with pytest.raises(sqlite3.OperationalError):
+            store.confirm_applied({A: 9, B: 8}, ts=500.0)
+    assert writes["n"] == 2
+    assert store.observations() == before
+    assert store.confirm_applied({A: 9, B: 8}, ts=500.0) == 2
+    after = {row["ref"]: row for row in store.observations()}
+    assert after[A]["qty"] == 9 and after[B]["qty"] == 8
+    assert after[A]["conflict"] == 0 and after[B]["conflict"] == 0
+
+
+# --------------------------------------------------------------------------- rollback / errors / clock
+def test_record_observation_rolls_back_and_propagates_db_failure(db, monkeypatch):
+    store = _store(db)
+    store.record_observation(
+        "stack", A, 5, ts=100.0, session_id="s1", raw_name="Kuva"
+    )
+    before = store.observations()
+    real_execute = db.execute
+
+    def flaky(sql, params=()):
+        if sql.lstrip().startswith("UPDATE ocr_observations"):
+            raise sqlite3.OperationalError("simulated I/O error")
+        return real_execute(sql, params)
+
+    with monkeypatch.context() as m:
+        m.setattr(db, "execute", flaky)
+        with pytest.raises(sqlite3.OperationalError):
+            store.record_observation(
+                "stack", A, 7, ts=200.0, session_id="s2", raw_name="changed"
+            )
+    assert store.observations() == before
+    row = store.record_observation(
+        "stack", A, 7, ts=200.0, session_id="s2", raw_name="changed"
+    )
+    assert row["qty"] == 5 and row["alt_qty"] == 7 and row["conflict"] == 1
+    assert row["seen_count"] == 1 and row["seen_sessions"] == 1
+    assert row["last_seen"] == 200.0 and row["last_session"] == "s2"
+
+
+def test_record_observations_is_atomic_across_batch_on_failure(db, monkeypatch):
+    store = _store(db)
+    store.record_observation("stack", A, 5, ts=100.0, session_id="s1")
+    before = store.observations()
+    real_execute = db.execute
+    writes = {"n": 0}
+
+    def flaky(sql, params=()):
+        if sql.lstrip().startswith(
+            ("INSERT INTO ocr_observations", "UPDATE ocr_observations")
+        ):
+            writes["n"] += 1
+            if writes["n"] == 2:
+                raise sqlite3.OperationalError("simulated I/O error")
+        return real_execute(sql, params)
+
+    batch = [
+        {"section": "stack", "ref": A, "qty": 5},
+        {"section": "stack", "ref": B, "qty": 4},
+    ]
+    with monkeypatch.context() as m:
+        m.setattr(db, "execute", flaky)
+        with pytest.raises(sqlite3.OperationalError):
+            store.record_observations(batch, ts=200.0, session_id="s2")
+    assert writes["n"] == 2
+    assert store.observations() == before
+    assert store.record_observations(batch, ts=200.0, session_id="s2") == 2
+    after = {row["ref"]: row for row in store.observations()}
+    assert set(after) == {A, B}
+    assert after[A]["seen_count"] == 2 and after[A]["seen_sessions"] == 2
+    assert after[A]["last_seen"] == 200.0
+    assert after[B]["qty"] == 4 and after[B]["seen_count"] == 1
+    assert after[B]["last_seen"] == 200.0
+
+
+def test_database_errors_are_not_swallowed(db, monkeypatch):
+    store = _store(db)
+    store.record_observation("stack", A, 5, ts=100.0)
+    real_query = db.query
+    real_query_one = db.query_one
+    real_execute = db.execute
+
+    def broken_query(sql, params=()):
+        if "ocr_observations" in sql:
+            raise sqlite3.OperationalError("simulated read error")
+        return real_query(sql, params)
+
+    with monkeypatch.context() as m:
+        m.setattr(db, "query", broken_query)
+        with pytest.raises(sqlite3.OperationalError):
+            store.observations()
+        with pytest.raises(sqlite3.OperationalError):
+            store.summary()
+        with pytest.raises(sqlite3.OperationalError):
+            store.prefill_targets({A: 6})
+
+    def broken_query_one(sql, params=()):
+        if "ocr_observations" in sql:
+            raise sqlite3.OperationalError("simulated read error")
+        return real_query_one(sql, params)
+
+    with monkeypatch.context() as m:
+        m.setattr(db, "query_one", broken_query_one)
+        with pytest.raises(sqlite3.OperationalError):
+            store.record_observation("stack", A, 5, ts=200.0)
+    assert store.observations()[0]["last_seen"] == 100.0
+
+    def broken_execute(sql, params=()):
+        if "CREATE TABLE IF NOT EXISTS ocr_observations" in sql:
+            raise sqlite3.OperationalError("simulated DDL error")
+        return real_execute(sql, params)
+
+    with monkeypatch.context() as m:
+        m.setattr(db, "execute", broken_execute)
+        with pytest.raises(sqlite3.OperationalError):
+            OcrObservationStore(db)
+    assert _count(db) == 1
+
+
+def test_closed_database_errors_propagate(tmp_path, catalog_path):
+    database = Database(tmp_path / "closed.sqlite", catalog_path=catalog_path)
+    try:
+        store = _store(database)
+        store.record_observation("stack", A, 1, ts=10.0)
+    finally:
+        database.close()
+    with pytest.raises(DatabaseError):
+        store.observations()
+    with pytest.raises(DatabaseError):
+        store.record_observation("stack", A, 2, ts=20.0)
+
+
+def test_injected_clock_used_only_when_ts_is_omitted(db):
+    ticks = iter([10.0, 20.0, 30.0])
+    store = OcrObservationStore(db, clock=lambda: next(ticks))
+    first = store.record_observation("stack", A, 5)
+    assert first["first_seen"] == 10.0 and first["last_seen"] == 10.0
+    second = store.record_observation("stack", A, 5)
+    assert second["first_seen"] == 10.0 and second["last_seen"] == 20.0
+    assert (
+        store.record_observations(
+            [
+                {"section": "stack", "ref": B, "qty": 1},
+                {"section": "stack", "ref": C, "qty": 2},
+            ]
+        )
+        == 2
+    )
+    rows = {row["ref"]: row for row in store.observations()}
+    assert rows[B]["first_seen"] == rows[B]["last_seen"] == 30.0
+    assert rows[C]["first_seen"] == rows[C]["last_seen"] == 30.0
+    # Explicit timestamps and confirm_applied(ts=None) must not consume the clock.
+    explicit = store.record_observation("stack", D, 1, ts=99.0)
+    assert explicit["first_seen"] == 99.0 and explicit["last_seen"] == 99.0
+    assert store.confirm_applied({A: 5}) == 1
+    rows = {row["ref"]: row for row in store.observations()}
+    assert rows[A]["last_seen"] == 20.0 and rows[D]["last_seen"] == 99.0
+
+
+# --------------------------------------------------------------------------- reset helper / concurrency
+def test_clear_is_section_scoped_and_only_touches_observations(db):
+    store = _store(db)
+    store.record_observation("stack", A, 1, ts=10.0)
+    store.record_observation("stack", B, 2, ts=10.0)
+    store.record_observation("equip", A, 3, ts=10.0)
+    ledger = InventoryLedger(db, clock=lambda: NOW)
+    ledger.apply_snapshot(InventorySnapshot(stacks={A: 9}), "seed", ts=10.0)
+    assert store.clear("stack") == 2
+    assert {row["section"] for row in store.observations()} == {"equip"}
+    assert (
+        db.query_one(
+            "SELECT qty FROM ledger_state WHERE section='stack' AND ref=?", (A,)
+        )["qty"]
+        == 9
+    )
+    assert store.clear() == 1
+    assert store.observations() == []
+    assert (
+        db.query_one(
+            "SELECT qty FROM ledger_state WHERE section='stack' AND ref=?", (A,)
+        )["qty"]
+        == 9
+    )
+    with pytest.raises(ValueError):
+        store.clear("")
+    with pytest.raises(ValueError):
+        store.clear(5)
+
+
+def test_concurrent_record_observation_is_serialized(db):
+    store = _store(db)
+    errors = []
+
+    def worker():
+        try:
+            for index in range(25):
+                store.record_observation(
+                    "stack", A, 5, ts=100.0 + index, session_id="s1"
+                )
+        except Exception as exc:  # pragma: no cover - only on failure
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, daemon=True) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(20)
+        assert not thread.is_alive(), "worker thread did not finish"
+    assert errors == []
+    row = store.observations()[0]
+    assert row["qty"] == 5 and row["seen_count"] == 50
+    assert row["seen_sessions"] == 1
+    assert row["conflict"] == 0 and row["alt_qty"] is None
+    assert row["first_seen"] == 100.0 and row["last_seen"] == 124.0

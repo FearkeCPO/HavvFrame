@@ -25,6 +25,20 @@ def _kinds(events):
         ("11046.218 Sys [Info]: VoidProjections: OpenVoidProjectionRewardScreen - PostMigration: 0", "open", ""),
         ("10512.350 Script [Info]: ProjectionRewardChoice.lua: Relic rewards initialized", "open", ""),
         ("10512.736 Script [Info]: ProjectionRewardChoice.lua: Got rewards", "ready", ""),
+        # Stage 19B: strict InventoryTest.lua open/close markers (live lines).
+        ("10500.000 Script [Info]: InventoryTest.lua: InventoryTest - CurrMode: Inventory", "inventory_open", ""),
+        ("10500.010 Script [Info]: InventoryTest.lua: DBG: HudVis 1", "inventory_open", ""),
+        ("10500.100 Script [Info]: InventoryTest.lua: DBG: HudVis 0", "inventory_close", ""),
+        ("!10500.100 Script [Info]: InventoryTest.lua: DBG: HudVis 0", "inventory_close", ""),
+        # FocusManager HudVis and the Selecting Enemies mode are NOT inventory markers.
+        ("10500.020 Script [Info]: FocusManager.lua: DBG: HudVis 1", None, ""),
+        ("10500.020 Script [Info]: FocusManager.lua: DBG: HudVis 0", None, ""),
+        ("10500.030 Script [Info]: InventoryTest.lua: InventoryTest - CurrMode: Selecting Enemies", None, ""),
+        ("10500.040 Script [Info]: InventoryTest.lua: PopulateGrid()", None, ""),
+        ("10500.050 Script [Info]: InventoryTest.lua: PopulateGrid complete", None, ""),
+        # A foreign prefix before InventoryTest.lua: must NOT match (anchored to the body line).
+        ("10500.060 Script [Info]: something else InventoryTest.lua: DBG: HudVis 1", None, ""),
+        ("10500.070 Script [Info]: log wrapper InventoryTest.lua: InventoryTest - CurrMode: Inventory", None, ""),
         ("!10512.736 Script [Info]: ProjectionRewardChoice.lua: Got rewards", "ready", ""),
         ("10527.735 Script [Info]: ProjectionRewardChoice.lua: Relic reward screen shut down", "close", ""),
         ("!11076.665 Script [Info]: ProjectionRewardChoice.lua: Relic reward screen shut down", "close", ""),

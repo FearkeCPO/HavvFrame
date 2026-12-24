@@ -54,6 +54,8 @@ class AppConfig:
     inventory_mode: str = "alecaframe"
     #: 0.6.0: вести собственный учёт LedgerX в фоне (shadow ledger).
     ledger_enabled: bool = True
+    #: Stage 19B: автоматический фоновый OCR-монитор стеков LedgerX (opt-in).
+    ocr_auto_monitor: bool = False
     #: 0.6.0: снимок AlecaFrame старше N дней считается неактуальным.
     alecaframe_max_age_days: int = 10
     #: 0.6.7: цели по платине для «Отчётности» и уведомлений (0 = выкл).

@@ -375,7 +375,93 @@ class StackReconcileDialog(QDialog):
         self._apply_filter()
         self._update_counters()
         self._update_scan_controls()
+        self._apply_ocr_prefill(payload)
         return True
+
+    def _apply_ocr_prefill(self, payload: Mapping[str, Any]) -> None:
+        """Apply safe automatic-monitor prefill (existing positive rows only).
+
+        The store already excludes conflicts/unchanged/absent observations;
+        the dialog additionally requires the ref to be in the current positive
+        token rows, a writable spin box, a positive qty within its maximum and
+        a row that was not manually edited (``dirty``).  Prefill is never
+        marked dirty, never adds/zeros rows and never commits.
+        """
+        prefill = payload.get("ocr_prefill")
+        summary = payload.get("ocr_summary")
+        conflict_count = 0
+        if isinstance(summary, Mapping):
+            try:
+                conflict_count = max(0, int(summary.get("conflict_count") or 0))
+            except (TypeError, ValueError):
+                conflict_count = 0
+        conflict_refs: set[str] = set()
+        raw_conflicts = payload.get("ocr_conflicts")
+        if isinstance(raw_conflicts, Mapping):
+            conflict_refs = {str(ref) for ref in raw_conflicts.keys() if str(ref)}
+        elif isinstance(raw_conflicts, (list, tuple, set, frozenset)):
+            conflict_refs = {str(ref) for ref in raw_conflicts if str(ref)}
+        if conflict_refs:
+            conflict_count = max(conflict_count, len(conflict_refs))
+        applied = 0
+        if isinstance(prefill, Mapping):
+            token = self._token
+            token_rows = token.get("rows") if isinstance(token, Mapping) else None
+            if not isinstance(token_rows, Mapping):
+                token_rows = {}
+            for raw_ref, raw_qty in prefill.items():
+                ref = str(raw_ref)
+                if not ref or ref in conflict_refs:
+                    continue
+                if isinstance(raw_qty, bool):
+                    continue
+                try:
+                    qty = int(raw_qty)
+                except (TypeError, ValueError):
+                    continue
+                if qty <= 0:
+                    continue
+                if ref not in token_rows:
+                    continue
+                base_raw = token_rows.get(ref)
+                if isinstance(base_raw, bool):
+                    continue
+                try:
+                    if int(base_raw) <= 0:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                info = self._row_info.get(ref)
+                if info is None:
+                    continue
+                spin = info.get("spin")
+                if spin is None or info.get("dirty"):
+                    continue
+                if qty > int(spin.maximum()):
+                    continue
+                self._scan_prefilling = True
+                try:
+                    spin.setValue(qty)
+                finally:
+                    self._scan_prefilling = False
+                applied += 1
+        has_ocr_info = isinstance(prefill, Mapping) or isinstance(summary, Mapping)
+        if applied > 0 or conflict_count > 0:
+            self._set_scan_status(
+                f"OCR-наблюдения подставлены: {applied} "
+                f"(спорных {conflict_count} — не подставлены). "
+                "Проверьте и нажмите «Применить»."
+            )
+            self._scan_label.setToolTip(
+                "Количества из автоматического OCR-монитора; спорные значения "
+                "не подставляются. Применяются только после нажатия «Применить»."
+            )
+            self._update_counters()
+        elif has_ocr_info:
+            # Refresh may bring zero safe prefills/conflicts: never leave a stale
+            # «OCR-наблюдения подставлены: N» note from the previous payload.
+            self._set_scan_status("")
+            self._scan_label.setToolTip("")
 
     def _rebuild_table(
         self, base: dict[str, dict[str, Any]], keep_targets: dict[str, int]

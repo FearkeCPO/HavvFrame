@@ -13,6 +13,12 @@ The markers were verified against a live session (see
 * ``relic_uid``    - ``ResourceLoader .../Projections/T2VoidProjection...``
 * ``local_reward`` - ``VoidProjections: local player gets reward <path>``
 * ``focus_lost`` / ``focus_gained`` - ``WM_ACTIVATEAPP 0`` / ``WM_ACTIVATEAPP 1``
+* ``inventory_open`` / ``inventory_close`` - only lines whose body is literally
+  ``InventoryTest.lua: InventoryTest - CurrMode: Inventory``,
+  ``InventoryTest.lua: DBG: HudVis 1`` (open) or
+  ``InventoryTest.lua: DBG: HudVis 0`` (close).  ``FocusManager.lua: DBG: HudVis``
+  and ``InventoryTest.lua: ... CurrMode: Selecting Enemies`` are NOT inventory
+  open/close markers.
 
 Deliberately ignored: ``ResourceLoader .../ProjectionRewardChoice.swf`` (preloaded
 long before the screen), every ``Relic timer closed`` / ``Countdown timer expired``
@@ -55,6 +61,8 @@ EVENT_KINDS = (
     "local_reward",
     "focus_lost",
     "focus_gained",
+    "inventory_open",
+    "inventory_close",
 )
 
 # Optional "!" right before the timestamp: lines logged while Warframe was unfocused.
@@ -80,6 +88,12 @@ _LOCAL_RE = re.compile(r"VoidProjections:\s+local player gets reward\s+(\S+)")
 # emit relic_uid once per load instead of three times.
 _PROJECTION_RE = re.compile(r"/Lotus/Types/Game/Projections/([A-Za-z0-9_]+)")
 _ACTIVATE_RE = re.compile(r"\bWM_ACTIVATEAPP\s+(\d+)\b")
+_INVENTORY_PREFIX = "InventoryTest.lua:"
+_INVENTORY_OPEN_TAILS = (
+    "InventoryTest - CurrMode: Inventory",
+    "DBG: HudVis 1",
+)
+_INVENTORY_CLOSE_TAILS = ("DBG: HudVis 0",)
 
 
 @dataclass(frozen=True)
@@ -96,6 +110,19 @@ class EELogEvent:
     uid: str = ""
 
 
+def _parse_inventory_kind(body: str) -> Optional[str]:
+    """Strict InventoryTest open/close markers (never FocusManager/Enemies)."""
+    stripped = body.lstrip()
+    if not stripped.startswith(_INVENTORY_PREFIX):
+        return None
+    tail = stripped[len(_INVENTORY_PREFIX):].strip()
+    if tail in _INVENTORY_OPEN_TAILS:
+        return "inventory_open"
+    if tail in _INVENTORY_CLOSE_TAILS:
+        return "inventory_close"
+    return None
+
+
 def parse_ee_line(line: str) -> Optional[EELogEvent]:
     """Return the event for one raw log line, or ``None`` if it is not a marker."""
     raw = line.rstrip("\r\n")
@@ -103,6 +130,11 @@ def parse_ee_line(line: str) -> Optional[EELogEvent]:
         return None
     m = _TS_RE.match(raw)
     body = m.group(2) if m else raw
+
+    # --- InventoryTest (stack inventory monitor): strict prefix + exact tails ---
+    inventory_kind = _parse_inventory_kind(body)
+    if inventory_kind is not None:
+        return EELogEvent(inventory_kind, raw)
 
     # --- local player reward (needs the path) --------------------------------
     lm = _LOCAL_RE.search(body)
