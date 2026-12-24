@@ -136,7 +136,7 @@ class _ModMarket:
     def peek_quote(self, item_id):
         return self.cached_quote(item_id)
 
-    def prefetch(self, items):
+    def prefetch(self, items, force=False):
         self.prefetched.append([dict(it) for it in items])
 
 
@@ -722,7 +722,7 @@ def test_ledgerx_unknown_rank_mod_is_not_priced_prefetched_selected_or_sold(
             def peek_quote(self, item_id):
                 return self.cached_quote(item_id)
 
-            def prefetch(self, items):
+            def prefetch(self, items, force=False):
                 self.prefetched.append([dict(it) for it in items])
 
         market = _Market()

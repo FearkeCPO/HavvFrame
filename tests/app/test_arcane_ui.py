@@ -79,7 +79,7 @@ class _ArcMarket:
     def peek_quote(self, item_id):
         return self.quotes.get(item_id)
 
-    def prefetch(self, items):
+    def prefetch(self, items, force=False):
         self.prefetched.append([dict(it) for it in items])
 
 

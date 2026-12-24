@@ -306,7 +306,7 @@ class _M:
     def peek_quote(self, item_id):
         return self.quotes.get(item_id)
 
-    def prefetch(self, items):
+    def prefetch(self, items, force=False):
         pass
 
     def warm_cache_from_store(self):
@@ -2580,6 +2580,7 @@ def test_inventory_reconcile_actions_fit_header_at_1000x660(new_window):
     page.reload()
     QTest.qWait(50)
     _assert_fit("ledgerx")
+    assert page._btn_refresh_prices.isHidden() is True
     assert all(btn.isVisible() and btn.isHidden() is False for btn in reconcile)
     assert all(btn.parentWidget() is page._reconcile_actions for btn in reconcile)
     assert page._btn_refresh.parentWidget() is page
@@ -2592,6 +2593,7 @@ def test_inventory_reconcile_actions_fit_header_at_1000x660(new_window):
     page.reload()
     QTest.qWait(50)
     _assert_fit("alecaframe")
+    assert page._btn_refresh_prices.isVisible() is True
     assert all(btn.isHidden() is True and btn.isVisible() is False for btn in reconcile)
     assert page._reconcile_actions.isHidden() is True
     tabs_alecaframe = next(iter(page._tab_buttons.values())).mapTo(page, QPoint(0, 0)).y()
@@ -2601,6 +2603,7 @@ def test_inventory_reconcile_actions_fit_header_at_1000x660(new_window):
     page.reload()
     QTest.qWait(50)
     _assert_fit("ledgerx")
+    assert page._btn_refresh_prices.isHidden() is True
     assert all(btn.isVisible() and btn.isHidden() is False for btn in reconcile)
     assert page._reconcile_actions.isVisible() is True
 

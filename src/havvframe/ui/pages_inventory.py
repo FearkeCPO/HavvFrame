@@ -470,6 +470,9 @@ class InventoryPage(QWidget):
         self._building = False
         #: 0.8.3: (cell key, item id, arcane rank | None, price label) — per-cell refresh
         self._price_labels: list[tuple[str, str, Optional[int], QLabel]] = []
+        #: «Обновить цены» is a whole-inventory operation: ignore new clicks until
+        #: every prefetch task of the current cycle has left the market queue.
+        self._price_refresh_active = False
         #: LedgerX rows with an unknown rank breakdown: the price timer must skip them
         self._unknown_rank_keys: set[str] = set()
         self._icon_labels: dict[str, list[QLabel]] = {}
@@ -513,6 +516,9 @@ class InventoryPage(QWidget):
         self._timer.setInterval(1200)
         self._timer.timeout.connect(self._tick)
         self._timer.start()
+        self._price_refresh_timer = QTimer(self)
+        self._price_refresh_timer.setInterval(120)
+        self._price_refresh_timer.timeout.connect(self._check_price_refresh_done)
         self.reload()
 
     # ------------------------------------------------------------------ build
@@ -550,6 +556,19 @@ class InventoryPage(QWidget):
         self._btn_refresh.setToolTip("Обновить инвентарь из игры")
         self._btn_refresh.clicked.connect(self._on_refresh)
         head.addWidget(self._btn_refresh, 0, Qt.AlignmentFlag.AlignVCenter)
+        # AlecaFrame only (see _update_price_refresh_button): force-refresh every
+        # Warframe.Market quote of the inventory.  LedgerX keeps its own prices.
+        # .text() stays sentence-case (tests/users), displayed in CAPS like the others.
+        self._btn_refresh_prices = QPushButton("Обновить цены")
+        self._btn_refresh_prices.setObjectName("ghost")
+        self._btn_refresh_prices.setCursor(Qt.CursorShape.PointingHandCursor)
+        _force_caps(self._btn_refresh_prices)
+        self._btn_refresh_prices.setToolTip(
+            "Warframe.Market: заново запросить цены всех предметов инвентаря "
+            "(все вкладки, без учёта текущего поиска и фильтров)"
+        )
+        self._btn_refresh_prices.clicked.connect(self._on_refresh_prices)
+        head.addWidget(self._btn_refresh_prices, 0, Qt.AlignmentFlag.AlignVCenter)
         # 0.4.1: Warframe.Market orders — ALWAYS visible; opens the Market page
         # (login if needed, then the «Мои ордера» tab).  The count is added when
         # logged in (sync_account).  .text() stays sentence-case (tests), displayed CAPS.
@@ -1578,6 +1597,7 @@ class InventoryPage(QWidget):
             self._all_rows = []
         self._rebuild()
         self._stale = False
+        self._update_price_refresh_button()
         self._update_stack_reconcile_button()
         self._update_upgrade_reconcile_button()
         self._update_equip_reconcile_button()
@@ -1685,6 +1705,19 @@ class InventoryPage(QWidget):
         box = getattr(self, "_reconcile_actions", None)
         if box is not None:
             box.setVisible(visible)
+
+    def _update_price_refresh_button(self) -> None:
+        """Show «Обновить цены» only in AlecaFrame mode (LedgerX prices are its own)."""
+        btn = getattr(self, "_btn_refresh_prices", None)
+        if btn is None:
+            return
+        mode_fn = getattr(self._controller, "inventory_mode", None)
+        try:
+            mode = str(mode_fn() if callable(mode_fn) else "alecaframe") or "alecaframe"
+        except Exception:  # noqa: BLE001
+            mode = "alecaframe"
+        btn.setVisible(mode != "ledgerx")
+        btn.setEnabled(not bool(getattr(self, "_price_refresh_active", False)))
 
     def _update_stack_reconcile_button(self) -> None:
         btn = getattr(self, "_btn_stack_reconcile", None)
@@ -2010,6 +2043,150 @@ class InventoryPage(QWidget):
             self._controller.refresh_inventory()
         except Exception:
             pass
+
+    def _price_refresh_items(
+        self, mode: str
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """All inventory items with a Market slug, across every tab, deduped by id.
+
+        The current tab/filter/page is deliberately ignored.  Rows without an id
+        or slug and rows with an unknown rank are skipped like in ``_prefetch_prices``.
+        Arcanes are passed WITHOUT ``ranks`` so the client refreshes both slices
+        (rank 0 and max); a narrower forced slice could be dropped by a fresh
+        wider quote already in the cache.
+
+        Returns ``(descriptors, failed_tab_titles)``.  A failing tab is reported
+        instead of being silently treated as empty: without the whole inventory
+        a "nothing to refresh" or a plain success notice would be misleading.
+        """
+        by_id: dict[str, dict[str, Any]] = {}
+        failed: list[str] = []
+        for tab, title in INVENTORY_TABS:
+            try:
+                rows = inventory_rows(self._controller.db, tab, mode=mode)
+            except Exception:  # noqa: BLE001 - a broken/old tab must not block the rest
+                failed.append(title)
+                continue
+            for r in rows or ():
+                if self._rank_unknown(r):
+                    continue
+                iid, slug = r.get("id"), r.get("slug")
+                if not iid or not slug:
+                    continue
+                key = str(iid)
+                if key in by_id:
+                    continue
+                by_id[key] = {"id": iid, "slug": slug}
+        return list(by_id.values()), failed
+
+    def _emit_price_notice(self, text: str) -> None:
+        try:
+            self._controller.notice.emit(text)
+        except Exception:  # noqa: BLE001 - fake/test controllers may have no notice
+            pass
+
+    def _price_refresh_busy(self) -> bool:
+        """True while the market client still has queued/in-flight prefetch work.
+
+        ``wait_prefetch(timeout=0)`` is the public non-blocking check: its
+        ``unfinished_tasks`` counter stays above zero from queueing until
+        ``task_done`` after the HTTP fetch (and cache commit) finished, so it
+        also covers the short gap between a task leaving ``_queued`` and
+        entering ``_flights``.  The fallbacks let simple test doubles opt in.
+        """
+        market = getattr(self._controller, "market", None)
+        if market is None:
+            return False
+        wait = getattr(market, "wait_prefetch", None)
+        if callable(wait):
+            try:
+                if not wait(timeout=0):
+                    return True
+            except Exception:  # noqa: BLE001 - broken/legacy client must not freeze the button
+                return False
+        try:
+            queue = getattr(market, "_queue", None)
+            if queue is not None:
+                if int(getattr(queue, "unfinished_tasks", 0)) > 0:
+                    return True
+                for name in ("_queued", "_flights"):
+                    if getattr(market, name, None):
+                        return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+    def _check_price_refresh_done(self) -> None:
+        if not self._price_refresh_active:
+            self._price_refresh_timer.stop()
+            return
+        if self._price_refresh_busy():
+            return
+        self._price_refresh_active = False
+        self._price_refresh_timer.stop()
+        btn = getattr(self, "_btn_refresh_prices", None)
+        if btn is not None:
+            btn.setEnabled(True)
+
+    def _start_price_refresh_guard(self) -> None:
+        """Disable the button and poll the market queue until this cycle is done."""
+        self._price_refresh_active = True
+        btn = getattr(self, "_btn_refresh_prices", None)
+        if btn is not None:
+            btn.setEnabled(False)
+        self._price_refresh_timer.start()
+        self._check_price_refresh_done()
+
+    def _on_refresh_prices(self) -> None:
+        """«Обновить цены»: queue forced Warframe.Market refreshes for the whole inventory."""
+        mode_fn = getattr(self._controller, "inventory_mode", None)
+        try:
+            mode = str(mode_fn() if callable(mode_fn) else "alecaframe") or "alecaframe"
+        except Exception:  # noqa: BLE001
+            mode = "alecaframe"
+        if mode == "ledgerx":
+            self._update_price_refresh_button()
+            return
+        if self._price_refresh_active:
+            # The previous cycle may have completed some items while others are
+            # still queued/in flight; a second click must not re-queue the done ones.
+            self._emit_price_notice("Warframe.Market: обновление цен уже выполняется")
+            return
+        items, failed_tabs = self._price_refresh_items(mode)
+        failed_names = ", ".join(failed_tabs)
+        if failed_tabs and len(failed_tabs) >= len(INVENTORY_TABS):
+            self._emit_price_notice(
+                "Warframe.Market: не удалось обновить цены — ошибка чтения инвентаря "
+                f"({failed_names})"
+            )
+            return
+        if not items:
+            if failed_tabs:
+                self._emit_price_notice(
+                    "Warframe.Market: не удалось прочитать вкладки "
+                    f"({failed_names}); предметов для обновления цен нет"
+                )
+            else:
+                self._emit_price_notice(
+                    "Warframe.Market: в инвентаре нет предметов для обновления цен"
+                )
+            return
+        try:
+            queued = int(self._controller.market.prefetch(items, force=True) or 0)
+        except Exception:  # noqa: BLE001 - keep the button responsive on a broken client
+            self._emit_price_notice(
+                "Warframe.Market: не удалось поставить обновление цен в очередь"
+            )
+            return
+        if queued > 0:
+            text = f"Warframe.Market: обновляю цены — в очереди {queued} из {len(items)} позиций"
+        else:
+            # prefetch coalesces in-flight/queued slices, so a repeated click lands here.
+            text = "Warframe.Market: обновление цен уже выполняется"
+        if failed_tabs:
+            text += f"; не удалось прочитать вкладки: {failed_names}"
+        self._emit_price_notice(text)
+        self._start_price_refresh_guard()
 
     def _on_search(self, text: str) -> None:
         self._query = (text or "").strip().casefold()

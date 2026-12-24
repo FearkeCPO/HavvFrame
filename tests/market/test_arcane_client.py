@@ -742,6 +742,43 @@ def test_prefetch_arcane_without_ranks_fetches_both_slices(make_client):
     assert cached.rank0_unit == 5.0 and cached.max_unit == 90.0
 
 
+def test_force_prefetch_without_ranks_replaces_fresh_wide_arcane_quote(make_client, db):
+    """«Обновить цены»: a fresh full quote must not swallow a forced full refresh.
+
+    The button sends arcane entries WITHOUT ``ranks`` (= both slices) and
+    ``force=True``.  A narrow forced slice (e.g. only rank 0) would be dropped by
+    ``_supersedes`` because the fresh cached quote is wider, so this guards the
+    no-ranks shape and the new prices actually reaching memory + price_cache.
+    """
+    session = FakeSession(
+        [
+            FakeResponse(200, top_payload(sell=_strike_r0())),
+            FakeResponse(200, top_payload(sell=_strike_r5())),
+        ]
+    )
+    client = make_client(session)
+    first = client.get_quote(STRIKE)
+    assert first.arcane_slices == (0, 5)
+    assert first.rank0_unit == 5.0 and first.max_unit == 90.0
+
+    # Wide quote is fresh in memory and in price_cache: normal prefetch skips it.
+    assert client.prefetch([{"id": "id-strike", "slug": "arcane_strike"}]) == 0
+    assert len(session.calls) == 2
+
+    session.queue(
+        FakeResponse(200, top_payload(sell=[order(11, 1, 10, rank=0)])),
+        FakeResponse(200, top_payload(sell=[order(111, 1, 1, rank=5)])),
+    )
+    assert client.prefetch([{"id": "id-strike", "slug": "arcane_strike"}], force=True) == 1
+    assert client.wait_prefetch(timeout=5.0) is True
+    assert [_rank_of(c) for c in session.calls] == ["0", "5", "0", "5"]
+
+    for updated in (client.peek_quote("id-strike"), client.cached_quote("id-strike")):
+        assert updated is not None and updated.arcane_slices == (0, 5)
+        assert updated.rank0_unit == 11.0 and updated.max_unit == 111.0
+    assert _raw_for(db, "id-strike")["arcane"]["slices"] == [0, 5]
+
+
 def test_arcane_catalog_max_rank_none_defaults_to_5(make_client):
     session = FakeSession(
         [
