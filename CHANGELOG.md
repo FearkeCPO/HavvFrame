@@ -215,10 +215,33 @@ XP экземпляров и retention `wf_*`. OCR получил сканер �
   (PID 14232) появилось и отвечало, процесс жив 12+ с, в изолированном логе нет
   ERROR/CRITICAL/Traceback; процесс остановлен. Установщик не запускался, чистая
   Windows 11 VM не проверялась.
-- На момент подготовки этой записи (до создания тега) ещё не созданы: аннотированный
-  тег `v0.9.0`, стабильный GitHub Release (`draft=false`, `prerelease=false`,
-  `make_latest=true`), чистый клон и CI после публикации. Их факты будут записаны в
-  `docs/ACCEPTANCE.md` §66 отдельным post-publication обновлением документации.
+- **Публикация 0.9.0 (25.12.2026).** Аннотированный тег `v0.9.0` — объект
+  `d947b311448859fe0a351c90c3bbc52ce8fdc437`, tagger `HavvFrame contributors`,
+  taggerdate 2026-12-25 15:54:39 +0300, коммит
+  `657e813dd33f7a9b8baf818720378a6a6964feec` (docs-коммит релиза после сборки
+  `25f950e`; изменений кода между ними нет — только документация). `git push origin
+  main` — `5148b16..657e813`; `git push origin refs/tags/v0.9.0` — только новый тег;
+  remote `refs/heads/main` и peeled tag на момент пуша равны
+  `657e813dd33f7a9b8baf818720378a6a6964feec`. GitHub Release id `497326871`, tag
+  `v0.9.0`, title `HavvFrame 0.9.0`, URL
+  https://github.com/FearkeCPO/HavvFrame/releases/tag/v0.9.0, published_at
+  `2026-12-25T12:58:21Z` (15:58:21 MSK), `draft=false`, `prerelease=false`,
+  target_commitish `main`; `/releases/latest` вернул тот же id/tag (`prerelease=false`).
+  Загружены 3 ассета (state `uploaded`): zip id `940643329` (190 037 369 байт), setup id
+  `940654516` (140 725 084 байт), SHA256SUMS id `940662795` (187 байт); все три
+  скачаны с GitHub, SHA-256 совпали с локальными (см. выше).
+- Чистый клон с GitHub main (25.12.2026, `git clone --depth 1 --branch main`, HEAD
+  `657e813dd33f7a9b8baf818720378a6a6964feec`): `sanitize_fixtures.py --check` — PASS,
+  `check_release.py` — PASS (223 текстовых файла, 0 локальных PII-терминов, только
+  известные предупреждения о захардкоженных путях с диском); полный pytest —
+  **2322 passed, 11 skipped, 1 warning in 179.61s** (пропуски — gitignored
+  research/Tesseract-ассеты; предупреждение — известный DeprecationWarning `app.py`
+  invalid escape). Ранее чистый клон из тега дал те же 2322/11/1 за 171.10s.
+- GitHub Actions CI (25.12.2026): run id `51788661702`, workflow `CI`, head_sha
+  `657e813dd33f7a9b8baf818720378a6a6964feec`, status completed, conclusion success —
+  https://github.com/FearkeCPO/HavvFrame/actions/runs/51788661702.
+- Установщик по-прежнему не запускался в чистой Windows 11 VM; живое авто-применение
+  OCR-наблюдений и живой POST `perTrade: 1` на WFM не подтверждены.
 
 ## [0.9.0-beta.1] — 2026-12-22
 

@@ -2273,19 +2273,29 @@ Release `v0.9.0-beta.1`), в `pyproject.toml` — PEP 440 **`0.9.0b1`**; пла�
 
 **Итог:** сборка 0.9.0 из коммита `25f950e` выполнена 25.12.2026: `release.ps1 -Version 0.9.0`
 — exit 0, pytest в скрипте прошёл, staging чист, stage-аудит — PASS (561 файл);
-собраны EXE, portable zip, setup и SHA256SUMS, локальный smoke — PASS. На момент подготовки
-этой записи (до создания тега) ещё не созданы: аннотированный тег `v0.9.0`, стабильный
-GitHub Release (`draft=false`, `prerelease=false`, `make_latest=true`), чистый клон и CI
-после публикации; их факты будут записаны в post-publication обновлении §66.
+собраны EXE, portable zip, setup и SHA256SUMS, локальный smoke — PASS. Стабильный релиз
+**опубликован** 25.12.2026: аннотированный тег `v0.9.0` — объект
+`d947b311448859fe0a351c90c3bbc52ce8fdc437`, tagger `HavvFrame contributors`, taggerdate
+2026-12-25 15:54:39 +0300, коммит `657e813dd33f7a9b8baf818720378a6a6964feec` (docs-коммит
+релиза после сборки `25f950e`; изменений кода между ними нет — только документация).
+GitHub Release id `497326871`, tag `v0.9.0`, title `HavvFrame 0.9.0`, URL
+https://github.com/FearkeCPO/HavvFrame/releases/tag/v0.9.0, published_at
+`2026-12-25T12:58:21Z` (15:58:21 MSK), `draft=false`, `prerelease=false`,
+target_commitish `main`; `/releases/latest` вернул тот же id/tag (`prerelease=false`) —
+Release является Latest. Ассеты загружены (state `uploaded`) и после скачивания с GitHub
+совпали с локальными по SHA-256; чистый клон GitHub main и CI — PASS (см. «Тесты» и
+«Артефакты 0.9.0»).
 
 `v0.9.0` — первый стабильный релиз после `v0.9.0-beta.1`. История беты (§65) не
 переписывается. В релиз вошло всё, что накопилось после беты: этапы 1–21 (LedgerX и
 OCR) и последующие фичи/фиксы 24–25.12.2026. Решения шага: версия **`0.9.0`** (тег и
 Release `v0.9.0`), в `pyproject.toml` — PEP 440 **`0.9.0`**; платформа — **Windows 11
 x64**; **без подписи кода**; **без автообновления**; для цен/live API нужен интернет;
-на GitHub — **стабильный Release (Latest)**, `prerelease=false`, `make_latest=true`.
-На момент подготовки раздела сборка уже выполнена (см. «Артефакты 0.9.0»); тег и Release
-создаются сразу после коммита этой подготовки.
+на GitHub — **стабильный Release (Latest)**, `prerelease=false`, `/releases/latest`
+вернул тот же id/tag. Публикация выполнена: `git push origin main` — `5148b16..657e813`,
+`git push origin refs/tags/v0.9.0` — только новый тег; remote `refs/heads/main` и peeled
+tag на момент пуша равны `657e813dd33f7a9b8baf818720378a6a6964feec`. Это обновление
+документации после релиза код не меняет.
 
 ### Что сделано
 
@@ -2438,11 +2448,17 @@ WFM (этапы 14–15).**
   `check_release.py --scan-dir build\release_stage\HavvFrame` — exit 0; stage-аудит —
   PASS (561 файл, 8 текстовых файлов; только известные предупреждения о захардкоженных
   путях с диском).
-- Чистый клон (`git clone --depth 1 --branch main ...`), HEAD, pytest в клоне и
-  предупреждения — на момент подготовки этой записи ещё не проверялись: запланированы
-  после публикации; факты будут записаны в post-publication обновлении §66.
-- CI GitHub Actions после релиза — на момент подготовки этой записи ещё не запускался:
-  итоги будут записаны в post-publication обновлении §66.
+- Чистый клон с GitHub main (25.12.2026, `git clone --depth 1 --branch main`, HEAD
+  `657e813dd33f7a9b8baf818720378a6a6964feec`): `sanitize_fixtures.py --check` — PASS,
+  `check_release.py` — PASS (223 текстовых файла, 0 локальных PII-терминов, только
+  известные предупреждения о захардкоженных путях с диском); полный pytest —
+  **2322 passed, 11 skipped, 1 warning in 179.61s**. Пропуски — gitignored
+  research/Tesseract-ассеты; единственное предупреждение — известный DeprecationWarning
+  `app.py` invalid escape. Ранее чистый клон из тега дал те же **2322 passed,
+  11 skipped, 1 warning** за 171.10s.
+- CI GitHub Actions после релиза: run id `51788661702`, workflow `CI`, head_sha
+  `657e813dd33f7a9b8baf818720378a6a6964feec`, status completed, conclusion success —
+  https://github.com/FearkeCPO/HavvFrame/actions/runs/51788661702.
 
 ### Артефакты 0.9.0
 
@@ -2453,7 +2469,10 @@ WFM (этапы 14–15).**
 - `dist/SHA256SUMS.txt` — 187 байт, SHA-256
   `427831b4fe985f107992098a2d5067be06602a733664fffd0ecead2139c03067`; содержит обе
   строки с хешами артефактов выше (локальные SHA-256 zip и setup совпали с записью).
-  Сверка скачанных с GitHub ассетов — после публикации.
+  Все три ассета скачаны обратно с GitHub: SHA-256 совпали с локальными — zip
+  `8b22ed91d05506ed971ea8929fcfc6571487ce54105eb8ba32540ce01b87fd3b`, setup
+  `c37d6cedb7f5861e3ca1f7ca9be096d80103f3f96b6674fb944ff9f459bb594a`, SHA256SUMS
+  `427831b4fe985f107992098a2d5067be06602a733664fffd0ecead2139c03067`.
 - `release.ps1 -Version 0.9.0` — exit 0, коммит `25f950e`, версия `0.9.0`; маркеры
   fixture/release/stage-аудитов и pytest прошли, staging чист. Собраны
   `dist/HavvFrame/HavvFrame.exe`, `dist/HavvFrame-0.9.0-portable.zip`,
@@ -2461,20 +2480,31 @@ WFM (этапы 14–15).**
 - Stage-аудит `check_release.py --scan-dir build/release_stage/HavvFrame` — PASS (exit 0):
   561 файл, 8 текстовых файлов; только известные предупреждения о захардкоженных путях с
   диском. `sanitize_fixtures.py --check`, `check_release.py` — exit 0 (до и после сборки).
-- Чистый клон — на момент подготовки этой записи ещё не проверялся: запланирован после
-  публикации `main` с тегом `v0.9.0`; HEAD, passed/skipped и предупреждения будут записаны
-  в post-publication обновлении §66.
-- Тег `v0.9.0` — на момент подготовки этой записи ещё не создан; запланирован
-  аннотированный тег `v0.9.0` сразу после коммита этой подготовки (tag object/commit будут
-  записаны в post-publication обновлении §66). Безопасный пуш: `git push origin main` и
-  `git push origin refs/tags/v0.9.0` (НЕ `--tags`/`--follow-tags`); тег/Release
+- Чистый клон с GitHub main (`git clone --depth 1 --branch main`, HEAD
+  `657e813dd33f7a9b8baf818720378a6a6964feec`): `sanitize_fixtures.py --check` — PASS,
+  `check_release.py` — PASS (223 текстовых файла, 0 локальных PII-терминов, только
+  известные предупреждения о захардкоженных путях с диском); полный pytest —
+  **2322 passed, 11 skipped, 1 warning in 179.61s** (пропуски — gitignored
+  research/Tesseract-ассеты; известный DeprecationWarning `app.py` invalid escape).
+  Ранее чистый клон из тега дал те же 2322/11/1 за 171.10s.
+- Тег `v0.9.0` создан и отправлен: аннотированный объект
+  `d947b311448859fe0a351c90c3bbc52ce8fdc437`, tagger `HavvFrame contributors`,
+  taggerdate 2026-12-25 15:54:39 +0300, указывает на
+  `657e813dd33f7a9b8baf818720378a6a6964feec`. Это docs-коммит релиза после сборки
+  `25f950e`; изменений кода между build-коммитом и тегом нет. `git push origin main` —
+  `5148b16..657e813`; `git push origin refs/tags/v0.9.0` — только новый тег; remote
+  `refs/heads/main` и peeled tag на момент пуша —
+  `657e813dd33f7a9b8baf818720378a6a6964feec`. Безопасный пуш: только `git push origin
+  main` и `git push origin refs/tags/v0.9.0` (НЕ `--tags`/`--follow-tags`); тег/Release
   `v0.9.0-beta.1` не переиспользуются.
-- GitHub Release — на момент подготовки этой записи ещё не создан; запланирован стабильный
-  Release по тегу `v0.9.0` (title `HavvFrame 0.9.0`, описание — секция `[0.9.0]` из
-  `CHANGELOG.md`): `draft=false`, `prerelease=false`, `make_latest=true`. После публикации
-  в post-publication обновление §66 записать id, URL, title, published_at, результат
-  `/releases/latest` → v0.9.0, id/размеры ассетов и проверить побайтовое/по SHA-256
-  совпадение скачанных zip, setup и SHA256SUMS.
+- GitHub Release опубликован: id `497326871`, tag `v0.9.0`, title `HavvFrame 0.9.0`,
+  URL https://github.com/FearkeCPO/HavvFrame/releases/tag/v0.9.0, published_at
+  `2026-12-25T12:58:21Z` (15:58:21 MSK), `draft=false`, `prerelease=false`,
+  target_commitish `main`. `/releases/latest` вернул тот же id/tag (`prerelease=false`) —
+  стабильный Release является Latest. Загружены 3 ассета (state `uploaded`): zip id
+  `940643329` (190 037 369 байт), setup id `940654516` (140 725 084 байт), SHA256SUMS id
+  `940662795` (187 байт); все три скачаны обратно с GitHub и SHA-256 совпали с
+  локальными.
 - Smoke `dist/HavvFrame/HavvFrame.exe --debug` в изолированном окружении — PASS: запуск в
   временных data/`LOCALAPPDATA`/`APPDATA` (свежие БД и логи), окно «HavvFrame» PID 14232
   появилось и отвечало, процесс жив 12+ с, в изолированном логе нет
@@ -2484,7 +2514,7 @@ WFM (этапы 14–15).**
 ### Риски / must-fix
 
 - **Must-fix перед тегом:** 3 находки Checker (25.12.2026) исправлены (см. «Ревью»);
-  открытых must-fix на момент подготовки нет.
+  открытых must-fix нет.
 - **Ограничения платформы:** Windows 11 x64 (Windows 10 не тестировалась); EXE не
   подписан (SmartScreen), автообновления нет (вручную с GitHub Releases); нужен
   интернет для цен WFM/live API; установщик не проверялся на чистой Windows 11 VM.
@@ -2506,10 +2536,9 @@ WFM (этапы 14–15).**
   предмету); `reconcile_equipment`/типизированный equip не синхронизируют таблицу
   экземпляров; `claimed_event_id` — best-effort.
 - **Скриншоты README** сняты на 0.9.0-beta.1 и для 0.9.0 не переснимались.
-- **Публикация:** на момент подготовки этой записи сборка и аудиты выполнены, артефакты
-  собраны и проверены локально; тег `v0.9.0`, стабильный GitHub Release, чистый клон и
-  CI после публикации ещё не созданы. После публикации — отдельное post-publication
-  обновление §66: тег (tag object/commit), Release (id, URL, title, published_at,
-  `/releases/latest`, id/размеры ассетов и сверка скачанных zip, setup и SHA256SUMS),
-  чистый клон (HEAD, passed/skipped) и CI. Факты не выдумывать — только после реального
-  прогона.
+- **Публикация:** выполнена 25.12.2026 — аннотированный тег `v0.9.0`, стабильный GitHub
+  Release (Latest), чистый клон GitHub main и CI — PASS (см. «Тесты» и «Артефакты
+  0.9.0»); все три ассета после скачивания с GitHub совпали с локальными по SHA-256.
+  Caveats выше остаются в силе: установщик не запускался в чистой Windows 11 VM; живые
+  авто-применение OCR-наблюдений и POST `perTrade:1` на WFM не подтверждены. Это
+  обновление документации после релиза код не меняет.
