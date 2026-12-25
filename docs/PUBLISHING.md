@@ -159,8 +159,9 @@ Get-ChildItem -Recurse -File -Include *.md,*.py,*.ps1,*.iss,*.yml,*.json,*.txt |
 Версия в `CHANGELOG.md` — `[0.9.0] — 2026-12-25`; `src/havvframe/__init__.py` —
 `__version__ = "0.9.0"`; `pyproject.toml` — `version = "0.9.0"` (PEP 440). Это
 делает `scripts/release.ps1 -Version 0.9.0` (он же считает numeric-версию установщика
-`0.9.0.0`). Release создаётся только после успешной сборки, аудитов, чистого клона и
-заполнения `docs/ACCEPTANCE.md` §66 фактическими SHA-256 и итогами.
+`0.9.0.0`). Release создаётся только после успешной сборки, аудитов и заполнения
+`docs/ACCEPTANCE.md` §66 фактическими SHA-256 и итогами; чистый клон и CI после
+публикации проверяются отдельно и записываются post-publication обновлением §66.
 
 ```powershell
 git add -A
@@ -331,19 +332,38 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -Uninsta
 - Локальный полный прогон (25.12.2026): **2332 passed, 1 skipped** (167,54 с;
   collected **2333**; skipped — opt-in live Market); `tests/core`, `tests/vision`,
   `tests/market`, `tests/app` — зелёные. `git diff --check`,
-  `sanitize_fixtures.py --check`, `check_release.py` — PASS. Чистый клон, stage-аудит
-  и итоги CI после сборки/публикации — `_TBD (lead)_`; см. `docs/ACCEPTANCE.md` §66.
+  `sanitize_fixtures.py --check`, `check_release.py` — PASS.
+- Релизная сборка 25.12.2026 (коммит `25f950e`):
+  `release.ps1 -Version 0.9.0` — exit 0; pytest внутри скрипта прошёл, маркеры
+  fixture/release/stage-аудитов — PASS, staging чист. Stage-аудит
+  `check_release.py --scan-dir build\release_stage\HavvFrame` — PASS (561 файл,
+  8 текстовых файлов; только известные предупреждения о захардкоженных путях с диском);
+  `sanitize_fixtures.py --check`, `check_release.py` — exit 0. Собраны
+  `dist\HavvFrame\HavvFrame.exe`, portable zip, setup и SHA256SUMS; локальный smoke
+  собранного exe — PASS. Факты и SHA-256 — в `docs/ACCEPTANCE.md` §66.
+- Чистый клон, тег `v0.9.0`, GitHub Release и CI после публикации на момент подготовки
+  этой записи ещё не созданы: запланированы аннотированный тег `v0.9.0`, стабильный
+  GitHub Release (`draft=false`, `prerelease=false`, `make_latest=true`), затем чистый
+  клон и CI. Их факты будут записаны в `docs/ACCEPTANCE.md` §66 отдельным
+  post-publication обновлением.
   Исторический baseline беты (809/810, клон 799/11 на `df7e668`) сохранён в §65 и не
   является актуальным.
 
 ## 10. Статус 0.9.0 и что осталось сделать вручную после релиза
 
-**Статус на 25.12.2026 (подготовка):** версия `0.9.0`, About/CHANGELOG/README/PUBLISHING
-и pinned-тесты подготовлены; локальный полный прогон — **2332 passed, 1 skipped**
-(167,54 с), `git diff --check`, `sanitize_fixtures.py --check`, `check_release.py` —
-PASS. Стабильная сборка, чистый клон, stage-аудит, тег `v0.9.0` и GitHub Release ещё
-не выполнялись. После реального прогона заполнить факты, SHA-256, ссылки и итоги в
-`docs/ACCEPTANCE.md` §66 — значения до сборки не выдумывать.
+**Статус на 25.12.2026 (подготовка к публикации):** версия `0.9.0`,
+About/CHANGELOG/README/PUBLISHING и pinned-тесты подготовлены; локальный полный прогон —
+**2332 passed, 1 skipped** (167,54 с), `git diff --check`,
+`sanitize_fixtures.py --check`, `check_release.py` — PASS. Стабильная сборка выполнена
+из коммита `25f950e`: `release.ps1 -Version 0.9.0` — exit 0, stage-аудит — PASS
+(561 файл), собраны `dist\HavvFrame\HavvFrame.exe`, portable zip, setup и SHA256SUMS,
+локальный smoke собранного exe — PASS (см. `docs/ACCEPTANCE.md` §66). Чистый клон,
+тег `v0.9.0`, GitHub Release и CI после публикации на момент подготовки этой записи
+ещё не созданы; по плану — аннотированный тег `v0.9.0`, стабильный GitHub Release
+(`draft=false`, `prerelease=false`, `make_latest=true`), затем чистый клон и CI. После
+публикации записать их факты (tag object/commit, id/URL/время Release, ассеты и их
+SHA-256, итоги клона и CI) в `docs/ACCEPTANCE.md` §66 отдельным post-publication
+обновлением; значения не выдумывать.
 
 Историческая бета `v0.9.0-beta.1` опубликована 22.12.2026 как **Pre-release** (не
 Latest): сборка, чистый клон, аудит, тег и Release сделаны, факты и артефакты — §65.

@@ -2271,8 +2271,12 @@ Release `v0.9.0-beta.1`), в `pyproject.toml` — PEP 440 **`0.9.0b1`**; пла�
 
 ## 66. v0.9.0 (2026-12-25): стабильный релиз — LedgerX, OCR-сканер и монитор, полный реестр игры
 
-**Итог:** `_TBD (lead)_` — заполнить после сборки, чистого клона, аудита и публикации
-стабильного GitHub Release.
+**Итог:** сборка 0.9.0 из коммита `25f950e` выполнена 25.12.2026: `release.ps1 -Version 0.9.0`
+— exit 0, pytest в скрипте прошёл, staging чист, stage-аудит — PASS (561 файл);
+собраны EXE, portable zip, setup и SHA256SUMS, локальный smoke — PASS. На момент подготовки
+этой записи (до создания тега) ещё не созданы: аннотированный тег `v0.9.0`, стабильный
+GitHub Release (`draft=false`, `prerelease=false`, `make_latest=true`), чистый клон и CI
+после публикации; их факты будут записаны в post-publication обновлении §66.
 
 `v0.9.0` — первый стабильный релиз после `v0.9.0-beta.1`. История беты (§65) не
 переписывается. В релиз вошло всё, что накопилось после беты: этапы 1–21 (LedgerX и
@@ -2280,7 +2284,8 @@ OCR) и последующие фичи/фиксы 24–25.12.2026. Решени
 Release `v0.9.0`), в `pyproject.toml` — PEP 440 **`0.9.0`**; платформа — **Windows 11
 x64**; **без подписи кода**; **без автообновления**; для цен/live API нужен интернет;
 на GitHub — **стабильный Release (Latest)**, `prerelease=false`, `make_latest=true`.
-На момент подготовки раздела сборка/тег/Release ещё не выполнялись.
+На момент подготовки раздела сборка уже выполнена (см. «Артефакты 0.9.0»); тег и Release
+создаются сразу после коммита этой подготовки.
 
 ### Что сделано
 
@@ -2411,8 +2416,6 @@ WFM (этапы 14–15).**
 
 ### Ревью
 
-- `_TBD (lead)_` — итоговое ревью релизного diff (Checker + Simplify), must-fix и
-  осознанные не-блокеры после сборки.
 - Checker до тега (25.12.2026) нашёл 3 must-fix: неполнота описания этапов LedgerX
   1–13 (CHANGELOG/§66/About), отсутствие явной оговорки о согласии владельца для live
   POST `perTrade:1`, незаполненные доступные тестовые факты — исправлены.
@@ -2428,28 +2431,55 @@ WFM (этапы 14–15).**
 - После правки About/версии: `tests/app/test_ui_new.py` + `tests/app/test_ui_smoke.py`
   — **101 passed** (включая pinned-версию и «Что нового»); `git diff --check` — PASS.
 - `sanitize_fixtures.py --check`, `check_release.py` — PASS (exit 0, до сборки).
-- Чистый клон (`git clone --depth 1 --branch main ...`), HEAD, pytest в клоне,
-  предупреждения — `_TBD (lead)_`.
-- CI GitHub Actions после релиза — `_TBD (lead)_`.
+- Релизная сборка 25.12.2026 (коммит `25f950e`):
+  `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.9.0`
+  — exit 0; pytest внутри скрипта прошёл, маркеры fixture/release/stage-аудитов — PASS,
+  staging чист. После сборки: `sanitize_fixtures.py --check`, `check_release.py` и
+  `check_release.py --scan-dir build\release_stage\HavvFrame` — exit 0; stage-аудит —
+  PASS (561 файл, 8 текстовых файлов; только известные предупреждения о захардкоженных
+  путях с диском).
+- Чистый клон (`git clone --depth 1 --branch main ...`), HEAD, pytest в клоне и
+  предупреждения — на момент подготовки этой записи ещё не проверялись: запланированы
+  после публикации; факты будут записаны в post-publication обновлении §66.
+- CI GitHub Actions после релиза — на момент подготовки этой записи ещё не запускался:
+  итоги будут записаны в post-publication обновлении §66.
 
 ### Артефакты 0.9.0
 
-- `dist/HavvFrame-0.9.0-portable.zip` — `_TBD (lead)_` (размер, SHA-256).
-- `dist/HavvFrame-0.9.0-setup.exe` — `_TBD (lead)_` (размер, SHA-256).
-- `dist/SHA256SUMS.txt` — `_TBD (lead)_` (размер, содержимое, совпадение с GitHub).
-- `release.ps1 -Version 0.9.0` — `_TBD (lead)_` (exit code, время, версии в собранном
-  exe, `pyproject.toml`/`__version__`, ключевые строки лога).
-- Stage-аудит `check_release.py --scan-dir build/release_stage/HavvFrame` — `_TBD (lead)_`
-  (exit code, число файлов, предупреждения).
-- Чистый клон — `_TBD (lead)_` (HEAD, passed/skipped).
-- Тег `v0.9.0` — annotated, tag object/commit — `_TBD (lead)_`; безопасный пуш:
-  `git push origin main` и `git push origin refs/tags/v0.9.0` (НЕ `--tags`/
-  `--follow-tags`); тег/Release `v0.9.0-beta.1` не переиспользуются.
-- GitHub Release — `_TBD (lead)_` (id, URL, title, published_at, `draft=false`,
-  `prerelease=false`, `make_latest=true`, `/releases/latest` → v0.9.0; id/размеры
-  ассетов, побайтовое/по SHA-256 совпадение скачанных zip, setup и SHA256SUMS).
-- Smoke `dist/HavvFrame/HavvFrame.exe --debug` в изолированном окружении — `_TBD (lead)_`;
-  это не заменяет чистую Windows 11 VM.
+- `dist/HavvFrame-0.9.0-portable.zip` — 190 037 369 байт (181,23 МБ), SHA-256
+  `8b22ed91d05506ed971ea8929fcfc6571487ce54105eb8ba32540ce01b87fd3b`.
+- `dist/HavvFrame-0.9.0-setup.exe` — 140 725 084 байт (134,21 МБ), SHA-256
+  `c37d6cedb7f5861e3ca1f7ca9be096d80103f3f96b6674fb944ff9f459bb594a`.
+- `dist/SHA256SUMS.txt` — 187 байт, SHA-256
+  `427831b4fe985f107992098a2d5067be06602a733664fffd0ecead2139c03067`; содержит обе
+  строки с хешами артефактов выше (локальные SHA-256 zip и setup совпали с записью).
+  Сверка скачанных с GitHub ассетов — после публикации.
+- `release.ps1 -Version 0.9.0` — exit 0, коммит `25f950e`, версия `0.9.0`; маркеры
+  fixture/release/stage-аудитов и pytest прошли, staging чист. Собраны
+  `dist/HavvFrame/HavvFrame.exe`, `dist/HavvFrame-0.9.0-portable.zip`,
+  `dist/HavvFrame-0.9.0-setup.exe` и `dist/SHA256SUMS.txt`.
+- Stage-аудит `check_release.py --scan-dir build/release_stage/HavvFrame` — PASS (exit 0):
+  561 файл, 8 текстовых файлов; только известные предупреждения о захардкоженных путях с
+  диском. `sanitize_fixtures.py --check`, `check_release.py` — exit 0 (до и после сборки).
+- Чистый клон — на момент подготовки этой записи ещё не проверялся: запланирован после
+  публикации `main` с тегом `v0.9.0`; HEAD, passed/skipped и предупреждения будут записаны
+  в post-publication обновлении §66.
+- Тег `v0.9.0` — на момент подготовки этой записи ещё не создан; запланирован
+  аннотированный тег `v0.9.0` сразу после коммита этой подготовки (tag object/commit будут
+  записаны в post-publication обновлении §66). Безопасный пуш: `git push origin main` и
+  `git push origin refs/tags/v0.9.0` (НЕ `--tags`/`--follow-tags`); тег/Release
+  `v0.9.0-beta.1` не переиспользуются.
+- GitHub Release — на момент подготовки этой записи ещё не создан; запланирован стабильный
+  Release по тегу `v0.9.0` (title `HavvFrame 0.9.0`, описание — секция `[0.9.0]` из
+  `CHANGELOG.md`): `draft=false`, `prerelease=false`, `make_latest=true`. После публикации
+  в post-publication обновление §66 записать id, URL, title, published_at, результат
+  `/releases/latest` → v0.9.0, id/размеры ассетов и проверить побайтовое/по SHA-256
+  совпадение скачанных zip, setup и SHA256SUMS.
+- Smoke `dist/HavvFrame/HavvFrame.exe --debug` в изолированном окружении — PASS: запуск в
+  временных data/`LOCALAPPDATA`/`APPDATA` (свежие БД и логи), окно «HavvFrame» PID 14232
+  появилось и отвечало, процесс жив 12+ с, в изолированном логе нет
+  ERROR/CRITICAL/Traceback; процесс остановлен после smoke. Установщик не запускался,
+  чистая Windows 11 VM не проверялась — это не заменяет VM.
 
 ### Риски / must-fix
 
@@ -2476,5 +2506,10 @@ WFM (этапы 14–15).**
   предмету); `reconcile_equipment`/типизированный equip не синхронизируют таблицу
   экземпляров; `claimed_event_id` — best-effort.
 - **Скриншоты README** сняты на 0.9.0-beta.1 и для 0.9.0 не переснимались.
-- **Публикация:** до заполнения этого раздела сборка/аудит/клон/тег/Release не
-  выполнены; факты и SHA-256 не выдумывать — только после реального прогона.
+- **Публикация:** на момент подготовки этой записи сборка и аудиты выполнены, артефакты
+  собраны и проверены локально; тег `v0.9.0`, стабильный GitHub Release, чистый клон и
+  CI после публикации ещё не созданы. После публикации — отдельное post-publication
+  обновление §66: тег (tag object/commit), Release (id, URL, title, published_at,
+  `/releases/latest`, id/размеры ассетов и сверка скачанных zip, setup и SHA256SUMS),
+  чистый клон (HEAD, passed/skipped) и CI. Факты не выдумывать — только после реального
+  прогона.

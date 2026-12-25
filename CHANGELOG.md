@@ -196,9 +196,29 @@ XP экземпляров и retention `wf_*`. OCR получил сканер �
 - Полный локальный прогон (25.12.2026): **2332 passed, 1 skipped** (167,54 с);
   независимые Checker-проверки этапов 1–21 и последующих фич — PASS.
   `git diff --check`, `sanitize_fixtures.py --check`, `check_release.py` — PASS.
-- `_TBD (lead)_` после сборки: чистая сборка, аудит staging, чистый клон,
-  SHA-256 артефактов, тег `v0.9.0` и стабильный GitHub Release; см.
-  `docs/ACCEPTANCE.md` §66.
+- Релизная сборка (25.12.2026, коммит `25f950e`):
+  `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.9.0`
+  — exit 0: маркеры fixture/release/stage-аудитов и pytest прошли, staging чист.
+  Собраны `dist\HavvFrame\HavvFrame.exe`, `dist\HavvFrame-0.9.0-portable.zip`
+  (190 037 369 байт, 181,23 МБ, SHA-256
+  `8b22ed91d05506ed971ea8929fcfc6571487ce54105eb8ba32540ce01b87fd3b`),
+  `dist\HavvFrame-0.9.0-setup.exe` (140 725 084 байт, 134,21 МБ, SHA-256
+  `c37d6cedb7f5861e3ca1f7ca9be096d80103f3f96b6674fb944ff9f459bb594a`) и
+  `dist\SHA256SUMS.txt` (187 байт, SHA-256
+  `427831b4fe985f107992098a2d5067be06602a733664fffd0ecead2139c03067`; содержит оба
+  хеша артефактов).
+- Stage-аудит: `check_release.py --scan-dir build\release_stage\HavvFrame` — PASS
+  (561 файл, 8 текстовых файлов; только известные предупреждения о захардкоженных
+  путях с диском); `sanitize_fixtures.py --check` и `check_release.py` — exit 0.
+- Smoke: собранный `dist\HavvFrame\HavvFrame.exe --debug` в изолированном окружении
+  (временные data/`LOCALAPPDATA`/`APPDATA`, свежие БД и логи) — окно «HavvFrame»
+  (PID 14232) появилось и отвечало, процесс жив 12+ с, в изолированном логе нет
+  ERROR/CRITICAL/Traceback; процесс остановлен. Установщик не запускался, чистая
+  Windows 11 VM не проверялась.
+- На момент подготовки этой записи (до создания тега) ещё не созданы: аннотированный
+  тег `v0.9.0`, стабильный GitHub Release (`draft=false`, `prerelease=false`,
+  `make_latest=true`), чистый клон и CI после публикации. Их факты будут записаны в
+  `docs/ACCEPTANCE.md` §66 отдельным post-publication обновлением документации.
 
 ## [0.9.0-beta.1] — 2026-12-22
 
