@@ -2268,3 +2268,213 @@ Release `v0.9.0-beta.1`), в `pyproject.toml` — PEP 440 **`0.9.0b1`**; пла�
   **После релиза остаётся:** smoke на чистой Windows 11 VM, мониторинг Issues, при
   необходимости `beta.2`. Живой POST `perTrade:1` на WFM по-прежнему не проверялся и не
   разрешён без отдельного явного согласия владельца.
+
+## 66. v0.9.0 (2026-12-25): стабильный релиз — LedgerX, OCR-сканер и монитор, полный реестр игры
+
+**Итог:** `_TBD (lead)_` — заполнить после сборки, чистого клона, аудита и публикации
+стабильного GitHub Release.
+
+`v0.9.0` — первый стабильный релиз после `v0.9.0-beta.1`. История беты (§65) не
+переписывается. В релиз вошло всё, что накопилось после беты: этапы 1–21 (LedgerX и
+OCR) и последующие фичи/фиксы 24–25.12.2026. Решения шага: версия **`0.9.0`** (тег и
+Release `v0.9.0`), в `pyproject.toml` — PEP 440 **`0.9.0`**; платформа — **Windows 11
+x64**; **без подписи кода**; **без автообновления**; для цен/live API нужен интернет;
+на GitHub — **стабильный Release (Latest)**, `prerelease=false`, `make_latest=true`.
+На момент подготовки раздела сборка/тег/Release ещё не выполнялись.
+
+### Что сделано
+
+**1. LedgerX: самостоятельный учёт — целостность ядра, read-model/изоляция AlecaFrame,
+продажи/ранги/живая платина, WFM pending, эксплуатация, ручные сверки, retention
+(этапы 1–13).**
+- Целостность: `apply_snapshot`/`add_event`/мутаторы в одной транзакции, полный откат,
+  `dedupe`/clamp в той же TX, реальные ошибки БД не скрываются; `StaleSnapshotError`,
+  `fetched_at=None` не затирает watermark, `InventorySnapshot.complete` /
+  `IncompleteSnapshotError`/`InventoryFormatError`; частичный импорт — ошибка в UI.
+- Read-model: `ui/data.inventory_rows(..., mode="ledgerx")` из `ledger_state`,
+  `InventoryService.set_live_view` для snapshot/summary/marks/лимита/HUD; в LedgerX
+  AlecaFrame/import payload — no-op, watcher не стартует, переключение идемпотентно,
+  пустой LedgerX не откатывается к Aleca; `inventory_*` — сырой архив.
+- Этап 3: защита продаж (ордер/активные sell/in-flight/uncertain, seq-отсев поздних
+  `/orders/my`), классификация наград `upgrade`/`stack` (Requiem-моды).
+- Этапы 4–6: `ledger_upgrade_ranks`/ранговые продажи и резерв, unknown-ранг read-only;
+  `wallet_v1` (anchor+pending), live-платина, немедленное списание продажи; persistent
+  `wf_orders_seen`/`wf_sale_observations`/`wf_sale_applied`/`wf_order_accounts`,
+  seed → pending → идемпотентный confirm/частичное «Продано»/«Не продажа»;
+  never-seen ордер не обнаружим (нет trade history).
+- Этап 7: индексы; полный clear/reset; `PRAGMA user_version`; online backup +
+  `integrity_check` + атомарная замена вне общего lock; UI проверки целостности;
+  конфликт кошелька и его подтверждение; фоновый latest-wins отчёт платины.
+- Этапы 8–12: ручные сверки стеков; upgrade-рангов (сумма = total, unknown явно,
+  ривены/unknown max_rank вне); оборудования (только aggregate counts, exact-add);
+  валют/профиля (5 полей, provenance `scalars_v1`, ручная платина — anchor,
+  неподтверждённый tail → `unconfirmed`); кузницы (pending ref/count, completion только
+  при count==1, без job-id/состава/результатов). Одноразовые токены, `event_hi`/epoch,
+  атомарные reconcile, `*ReconcileConflict`, подтверждения `manual_reconcile`; snapshot
+  может заменить ручной baseline.
+- Этап 13: ручной retention 1–3650 дней (default 90) с preview/двухшаговым
+  подтверждением, backup до DELETE, защита unresolved/dedupe/wallet/подтверждений/
+  state/рангов/meta/`inventory_*`; DELETE+epoch+meta одной TX; этап 15 расширил на
+  `wf_*`.
+
+**2. LedgerX: типизированные операции, кузница по заказам, XP экземпляров, retention
+WFM (этапы 14–15).**
+- Типизированные операции `purchase/trade/npc/ducats/fusion/dissolve` в ядре:
+  `ledger_operations` + nullable `op_id` в событиях/платине, строгая валидация,
+  идемпотентный `dedupe`, одна транзакция, откат при ошибке. UI для ручного ввода
+  операций нет — только API ядра.
+- `ledger_foundry_jobs` (job_id, ItemId, blueprint_ref, completion, статусы
+  pending/claimed/closed) и `ledger_equipment_instances` (точный XP по
+  `game_ref` + `instance_id`, `set_equipment_xp`); legacy-снимки синхронизируют
+  агрегаты, не теряя job'ы. `reconcile_equipment`/типизированный equip таблицу
+  экземпляров не обновляют.
+- Retention `wf_*`: удаляются только старые терминальные наблюдения продаж и
+  исчезнувшие ордера; pending любого возраста, tombstones,
+  `wf_sale_applied`/`wf_order_accounts` защищены. Backup-first, preview/prune, счётчики
+  в `ledger_meta`; epoch двигается только при реальном удалении.
+- Read-only диалог «Данные LedgerX…»: операции (≤200, новые сверху), кузница,
+  экземпляры; обновление по кнопке/открытию/`inventory_changed`, без мутаций.
+
+**3. OCR-сканер, калибровка, автоскрытие, монитор, реликвии, авто-применение
+(этапы 16–21).**
+- Assisted-сканер инвентаря: fuzzy-матчинг RU/EN и алиасов, изоляция ошибок ячеек,
+  схлопывание дублей, только предложения в черновик; автокоммита нет. Иконные шаблоны
+  не поставляются, `icon_index` из UI не подключён.
+- Калибровка RU 2560×1440 16:9 (сетка 6×4), пропорциональный default и
+  `HAVVFRAME_SCAN_GRID`; бейджи количества — отдельный Tesseract-проход (без него
+  no_qty). Автоскрытие главного окна и диалога на время снимка с восстановлением на
+  всех выходах; задержка 0.5 с — эвристика.
+- Opt-in фоновый монитор инвентаря (`ocr_auto_monitor`, default false): EE.log
+  `inventory_open/close`, обработка только изменившихся кадров, persistent
+  `ocr_observations`; на закрытии — сводка, prefill в «Сверить стеки», без записи в
+  книгу до подтверждения.
+- Реликвии: калиброванный сканер 5×4 + OCR-фьюжн, монитор по `relic_open/close`;
+  tier-ref сохраняется только при ровно одном owned tier у базы, остальные случаи —
+  `skipped_count`. Закрытие по TopMenu/EpisodeStatus — эвристика.
+- Авто-применение (`ocr_auto_apply`, default true): только после объявленного закрытия
+  текущей сессии, чистые неконфликтные строки с ≥2 OCR-сессиями, guard `3× + 10`
+  (max 1 000 000), ровно один квалифицированный кандидат. Конфликты и
+  неоднозначности — вручную. Свежесть: применяется только строка с
+  `last_session ==` id завершившейся сессии; конфликтные строки не авто-применяются.
+  Undo нет.
+
+**4. Полный реестр предметов, новые Prime-предметы, автодобавление, очередь неизвестных.**
+- Каталог-подтверждённые `prime_blueprint`/`prime_part` вне owned-строк; owned/unseen
+  индексы раздельны, owned-матчинг не изменён; unseen presence-only — provisional qty=1
+  без дублей плиток и без авто-применения до ручного подтверждения.
+- `assets/havvframe_game_items.json.gz` — 10 567 предметов из 19 коллекций WFCD
+  `warframe-items` (pin `a4ee6215`), read-only `core/game_items.py`, RU/EN-имена,
+  алиасы, родительские связи; WFM-каталог не заменён; атрибуция в `THIRD_PARTY.md`.
+- Интеграция в OCR: ≈3,3 тыс. stack-ref, ≈18 тыс. алиасов, лимит кандидатов 6000;
+  WFM Prime — fallback, owned-кандидаты приоритетны.
+- Автодобавление известных новых: provisional-ref из разрешённого реестра с
+  `conflict=0` и ≥2 разными OCR-сессиями → qty 1 (measured сохраняет qty) в общей
+  реконсиляции; icon-only доказательством не считается; подтверждаются только реально
+  изменённые refs.
+- `ocr_unknowns` (лимит 50): неизвестные/неоднозначные имена из монитора и ручного
+  скана; чипы в «Сверить стеки» подставляют текст в реестровый поиск; наблюдений,
+  записей книги и автодобавления не создают; снимаются после успешного коммита
+  соответствующих положительных refs.
+
+**5. Интерфейс и надёжность.**
+- Вкладка «Моды»: без дублирующихся дукатных колонок; incremental-догрузка всех 692
+  модов, поиск/сортировки/выбор по всем строкам; LedgerX-моды по owned rank-бакетам,
+  продажа с exact `key/rank/per_trade`, сортировки count/price/rank/rarity/name,
+  исправлены колонки/догрузка/«0 из 1» при refresh.
+- AlecaFrame: LedgerX-кнопки скрыты и вынесены из шапки в отдельную область 3+2;
+  «Обновить инвентарь»/«Мои ордера» видны, 1000×660 без обрезки. «Обновить цены»
+  (только AlecaFrame): все 4 вкладки, dedupe, пропуск unknown-rank, forced prefetch,
+  защита от повторного клика, явные ошибки чтения вкладок.
+- OCR-монитор: после старта один раз читает хвост EE.log (≤256 КБ, mtime ≤600 с) и
+  возобновляет сессию для уже открытого экрана, не дублируя события после
+  `start_offset`; выбор mss-монитора по максимальному пересечению с окном Warframe,
+  иначе fallback 1.
+- Временные каталоги OCR: движки запоминают ownership `mkdtemp` и best-effort удаляют
+  только свой каталог в `close()`; caller `temp_dir` не трогается.
+
+**6. Версия, доки и тесты стабильного релиза.**
+- `src/havvframe/__init__.py` — `__version__ = "0.9.0"`; `pyproject.toml` —
+  `version = "0.9.0"`. `installer/HavvFrame.iss` — дефолты и пример `0.9.0`/`0.9.0.0`;
+  `scripts/install.ps1` — пример stable-zip. Логика `scripts/release.ps1` не менялась.
+- `ABOUT_CHANGELOG` и «Что нового» AboutPage — новый общий список из 6 пунктов для
+  0.9.0 (включая самостоятельный учёт LedgerX, этапы 1–13). Pinned-тесты обновлены:
+  `test_stable_version_and_about_changelog_are_pinned`
+  (`tests/app/test_ui_new.py`), `test_about_button_opens_about_dialog` и
+  `test_m1_about_dialog_releases_link` (`tests/app/test_ui_smoke.py`).
+- README: бейдж/CTA/имена артефактов/ссылки/статус стабильного релиза; честные
+  ограничения (неподписанный EXE, ручные обновления, интернет, отсутствие публичного
+  живого подтверждения авто-применения и `perTrade:1`, непроверенный установщик на
+  чистой Win11 VM, скриншоты сняты на 0.9.0-beta.1).
+- `CHANGELOG.md` — раздел `[0.9.0] — 2026-12-25` перед бетой и compare-ссылка;
+  `docs/PUBLISHING.md` — актуальные §4/§6–§10 (стабильный Release, безопасные push-
+  команды без `--tags`). `docs/DESIGN.md` не переписывался.
+
+### Ревью
+
+- `_TBD (lead)_` — итоговое ревью релизного diff (Checker + Simplify), must-fix и
+  осознанные не-блокеры после сборки.
+- Checker до тега (25.12.2026) нашёл 3 must-fix: неполнота описания этапов LedgerX
+  1–13 (CHANGELOG/§66/About), отсутствие явной оговорки о согласии владельца для live
+  POST `perTrade:1`, незаполненные доступные тестовые факты — исправлены.
+- Историческое: независимые Checker-проверки этапов 1–21 и последующих фич — PASS
+  (подробности — в `CHANGELOG.md`); по ходу исправлены must-fix'ы: owned/unseen
+  конкуренция, классификация equip-продуктов, синхронизация foundry jobs, свежесть
+  авто-применения, цена/refresh модов, гонка дублирования уже открытого экрана.
+
+### Тесты
+
+- Полный локальный прогон (25.12.2026): **2332 passed, 1 skipped** (167,54 с;
+  skipped — opt-in live Market).
+- После правки About/версии: `tests/app/test_ui_new.py` + `tests/app/test_ui_smoke.py`
+  — **101 passed** (включая pinned-версию и «Что нового»); `git diff --check` — PASS.
+- `sanitize_fixtures.py --check`, `check_release.py` — PASS (exit 0, до сборки).
+- Чистый клон (`git clone --depth 1 --branch main ...`), HEAD, pytest в клоне,
+  предупреждения — `_TBD (lead)_`.
+- CI GitHub Actions после релиза — `_TBD (lead)_`.
+
+### Артефакты 0.9.0
+
+- `dist/HavvFrame-0.9.0-portable.zip` — `_TBD (lead)_` (размер, SHA-256).
+- `dist/HavvFrame-0.9.0-setup.exe` — `_TBD (lead)_` (размер, SHA-256).
+- `dist/SHA256SUMS.txt` — `_TBD (lead)_` (размер, содержимое, совпадение с GitHub).
+- `release.ps1 -Version 0.9.0` — `_TBD (lead)_` (exit code, время, версии в собранном
+  exe, `pyproject.toml`/`__version__`, ключевые строки лога).
+- Stage-аудит `check_release.py --scan-dir build/release_stage/HavvFrame` — `_TBD (lead)_`
+  (exit code, число файлов, предупреждения).
+- Чистый клон — `_TBD (lead)_` (HEAD, passed/skipped).
+- Тег `v0.9.0` — annotated, tag object/commit — `_TBD (lead)_`; безопасный пуш:
+  `git push origin main` и `git push origin refs/tags/v0.9.0` (НЕ `--tags`/
+  `--follow-tags`); тег/Release `v0.9.0-beta.1` не переиспользуются.
+- GitHub Release — `_TBD (lead)_` (id, URL, title, published_at, `draft=false`,
+  `prerelease=false`, `make_latest=true`, `/releases/latest` → v0.9.0; id/размеры
+  ассетов, побайтовое/по SHA-256 совпадение скачанных zip, setup и SHA256SUMS).
+- Smoke `dist/HavvFrame/HavvFrame.exe --debug` в изолированном окружении — `_TBD (lead)_`;
+  это не заменяет чистую Windows 11 VM.
+
+### Риски / must-fix
+
+- **Must-fix перед тегом:** 3 находки Checker (25.12.2026) исправлены (см. «Ревью»);
+  открытых must-fix на момент подготовки нет.
+- **Ограничения платформы:** Windows 11 x64 (Windows 10 не тестировалась); EXE не
+  подписан (SmartScreen), автообновления нет (вручную с GitHub Releases); нужен
+  интернет для цен WFM/live API; установщик не проверялся на чистой Windows 11 VM.
+- **Нет публичного живого подтверждения:** авто-применение OCR-наблюдений (вживую —
+  владельцем) и живой POST `perTrade:1` на WFM. Живой POST требует отдельного явного
+  согласия владельца: авторизация стабильного релиза не покрывает live API-тест.
+  Авто-применение необратимо (undo нет), консервативно: конфликты/неоднозначности —
+  вручную; OCR-ошибка, прошедшая порог двух сессий и plausibility-guard, может изменить
+  книгу.
+- **OCR:** калибровка под RU 2560×1440 16:9; для других разрешений/масштаба UI —
+  `HAVVFRAME_SCAN_GRID`; бейджи зависят от Tesseract; иконные шаблоны не поставляются;
+  закрытие реликвий по TopMenu/EpisodeStatus — эвристика; multi-tier базы не
+  автообновляются; пустой `open` без `close` в свежем логе может кратко запустить
+  сессию; задержка автоскрытия 0.5 с — эвристика.
+- **Реестр:** офлайн-снимок WFCD (pin `a4ee6215`), автообновления из сети нет; новых
+  предметов вне снимка автодобавление не подхватит до обновления каталога; очередь
+  неизвестных ограничена 50 строками.
+- **Известные ограничения LedgerX:** ранг мистификаторов не хранится (агрегат по
+  предмету); `reconcile_equipment`/типизированный equip не синхронизируют таблицу
+  экземпляров; `claimed_event_id` — best-effort.
+- **Скриншоты README** сняты на 0.9.0-beta.1 и для 0.9.0 не переснимались.
+- **Публикация:** до заполнения этого раздела сборка/аудит/клон/тег/Release не
+  выполнены; факты и SHA-256 не выдумывать — только после реального прогона.

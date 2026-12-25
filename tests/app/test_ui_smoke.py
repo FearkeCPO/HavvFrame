@@ -300,11 +300,18 @@ def test_about_button_opens_about_dialog(window, qapp):
     assert f"v{__version__}" in dlg.changelog_text
     # 0.8.3: заголовок версии динамический — привязан к __version__, не к «v0.8.0».
     assert f"ЧТО НОВОГО В v{__version__}" in dlg.changelog_text
-    # 0.9.0-beta.1: «Что нового» закреплено за текущей бетой, а не за 0.8.x.
-    assert "v0.9.0-beta.1" in dlg.changelog_text
-    assert "Ссылки на GitHub Releases теперь кликабельные" in dlg.changelog_text
-    assert "неполный ответ по рангам" in dlg.changelog_text
-    assert "У неактивных чипов-фильтров снова видна нижняя рамка" in dlg.changelog_text
+    # 0.9.0: «Что нового» закреплено за стабильным релизом, а не за бетой или 0.8.x.
+    assert "v0.9.0" in dlg.changelog_text
+    assert "LedgerX — самостоятельный учёт" in dlg.changelog_text
+    assert "LedgerX: типизированные операции" in dlg.changelog_text
+    assert "OCR: сканер инвентаря и реликвий" in dlg.changelog_text
+    assert "Полный реестр предметов" in dlg.changelog_text
+    assert "вкладка «Моды»" in dlg.changelog_text
+    assert "уже открытого экрана" in dlg.changelog_text
+    # бета-пункты заменены, а не дописаны к новым.
+    assert "Ссылки на GitHub Releases теперь кликабельные" not in dlg.changelog_text
+    assert "неполный ответ по рангам" not in dlg.changelog_text
+    assert "У неактивных чипов-фильтров снова видна нижняя рамка" not in dlg.changelog_text
     # 0.8.3: старые пункты «Что нового» заменены, а не дописаны к новым.
     assert "Мистификаторы: цены по рангу" not in dlg.changelog_text
     assert "Максимальные и немаксимальные мистификаторы" not in dlg.changelog_text
@@ -325,7 +332,7 @@ def test_about_button_opens_about_dialog(window, qapp):
     assert ABOUT_SAFETY in texts
     assert "Безопасный режим" in texts
     assert "Digital Extremes" in texts
-    assert len(ABOUT_CHANGELOG) == 3
+    assert len(ABOUT_CHANGELOG) == 6
     dlg.close()
     # Re-opening reuses the dialog.
     window._btn_about.click()
@@ -390,7 +397,7 @@ def test_m1_about_dialog_releases_link(qapp, monkeypatch):
         btn.click()
         assert [url.toString() for url in opened] == [QUrl(RELEASES_URL).toString()]
         # старые проверки AboutDialog после добавления ссылки не сломаны
-        assert len(ABOUT_CHANGELOG) == 3
+        assert len(ABOUT_CHANGELOG) == 6
         assert f"v{__version__}" in dlg.changelog_text
         for item in ABOUT_CHANGELOG:
             assert item in dlg.changelog_text

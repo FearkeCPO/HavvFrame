@@ -2,13 +2,13 @@
 ; HavvFrame — Inno Setup 6 installer (per-user, no admin rights required)
 ;
 ; Build (from the repo root, after PyInstaller has produced dist\HavvFrame):
-;   iscc /DMyAppVersion=0.9.0-beta.1 /DMyAppVersionNumeric=0.9.0.0 ^
+;   iscc /DMyAppVersion=0.9.0 /DMyAppVersionNumeric=0.9.0.0 ^
 ;        /DStageDir=<abs path to staged HavvFrame folder> installer\HavvFrame.iss
 ; Usually you do not call ISCC directly — run scripts\release.ps1, which stages
 ; the clean onedir build (public docs only, no docs/dev, no research/live) and
 ; passes the defines below.
 ;
-; MyAppVersion may carry a pre-release label (shown to users, e.g. 0.9.0-beta.1);
+; MyAppVersion may carry a pre-release label (shown to users, e.g. 0.9.1-beta.1);
 ; MyAppVersionNumeric must stay a four-number X.Y.Z.W value (e.g. 0.9.0.0) because
 ; Windows version resources only accept numeric parts.
 ;
@@ -20,10 +20,10 @@
 ; ============================================================================
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.1"
+  #define MyAppVersion "0.9.0"
 #endif
 #ifndef MyAppVersionNumeric
-  #define MyAppVersionNumeric "0.1.1.0"
+  #define MyAppVersionNumeric "0.9.0.0"
 #endif
 ; Folder with the onedir PyInstaller build (HavvFrame.exe + _internal). Default
 ; is the plain build output; release.ps1 overrides it with the clean staging dir.

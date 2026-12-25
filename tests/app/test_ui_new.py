@@ -117,14 +117,14 @@ def test_about_page_and_update_stub(new_window):
         assert item in about_texts
 
 
-def test_beta_version_and_about_changelog_are_pinned(new_window):
-    """0.9.0-beta.1: pinned-версия и «Что нового» на AboutPage — ровно ABOUT_CHANGELOG."""
+def test_stable_version_and_about_changelog_are_pinned(new_window):
+    """0.9.0: pinned-версия и «Что нового» на AboutPage — ровно ABOUT_CHANGELOG."""
     from PySide6.QtWidgets import QLabel
 
     from havvframe.ui.dialogs import ABOUT_CHANGELOG
 
-    assert __version__ == "0.9.0-beta.1"
-    assert len(ABOUT_CHANGELOG) == 3
+    assert __version__ == "0.9.0"
+    assert len(ABOUT_CHANGELOG) == 6
     w = new_window
     w.show_page("about")
     page = w._about_page
@@ -139,6 +139,9 @@ def test_beta_version_and_about_changelog_are_pinned(new_window):
     assert tuple(rendered) == ABOUT_CHANGELOG
     all_text = "\n".join(lab.text() for lab in labels)
     for old in (
+        "Ссылки на GitHub Releases теперь кликабельные",
+        "неполный ответ по рангам",
+        "У неактивных чипов-фильтров снова видна нижняя рамка",
         "Мистификаторы: цены по рангу",
         "Максимальные и немаксимальные мистификаторы",
         "Продажа мистиков: в ордер уходят ранг",

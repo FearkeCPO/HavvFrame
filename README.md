@@ -3,7 +3,7 @@
 <p align="center"><em>Ваш помощник в Warframe: платина, инвентарь и подсказки по наградам.</em></p>
 
 <p align="center">
-  <a href="https://github.com/FearkeCPO/HavvFrame/releases/tag/v0.9.0-beta.1"><img src="https://img.shields.io/badge/%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F-0.9.0--beta.1-c9b57e?labelColor=0a0e14&amp;style=flat-square" alt="Версия 0.9.0-beta.1"></a>
+  <a href="https://github.com/FearkeCPO/HavvFrame/releases/tag/v0.9.0"><img src="https://img.shields.io/badge/%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F-0.9.0-c9b57e?labelColor=0a0e14&amp;style=flat-square" alt="Версия 0.9.0"></a>
   <img src="https://img.shields.io/badge/Windows-11%20x64-c9b57e?labelColor=0a0e14&amp;style=flat-square" alt="Windows 11 x64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/%D0%BB%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-c9b57e?labelColor=0a0e14&amp;style=flat-square" alt="Лицензия MIT"></a>
 </p>
@@ -64,10 +64,10 @@
 ## Скачать
 
 <p align="center">
-  <a href="https://github.com/FearkeCPO/HavvFrame/releases/tag/v0.9.0-beta.1"><b>Скачать бету 0.9.0-beta.1 →</b></a>
+  <a href="https://github.com/FearkeCPO/HavvFrame/releases/tag/v0.9.0"><b>Скачать HavvFrame 0.9.0 →</b></a>
 </p>
 
-Установщик — `HavvFrame-0.9.0-beta.1-setup.exe`; портативная сборка — `HavvFrame-0.9.0-beta.1-portable.zip` (распакуйте и запустите `HavvFrame.exe`). Нужна **Windows 11 x64**; Python и права администратора не нужны. Контрольные суммы — в [SHA256SUMS.txt](https://github.com/FearkeCPO/HavvFrame/releases/download/v0.9.0-beta.1/SHA256SUMS.txt).
+Установщик — `HavvFrame-0.9.0-setup.exe`; портативная сборка — `HavvFrame-0.9.0-portable.zip` (распакуйте и запустите `HavvFrame.exe`). Нужна **Windows 11 x64**; Python и права администратора не нужны. Контрольные суммы — в [SHA256SUMS.txt](https://github.com/FearkeCPO/HavvFrame/releases/download/v0.9.0/SHA256SUMS.txt).
 
 ## Безопасность и соответствие правилам Digital Extremes
 
@@ -76,10 +76,10 @@
 ## Ограничения и статус
 
 - **Платформа** — Windows 11 x64, русский клиент Warframe и режим «Без рамки» (borderless).
-- **Сборка** — релиз помечен на GitHub как Pre-release (не Latest), EXE не подписан (возможен SmartScreen), автообновления нет: новые версии ставятся вручную с GitHub Releases.
-- **Проверка** — HUD проверен в демо-режиме и vision-тестах, но на живом экране наград ещё не переснимался; установщик не проверялся на чистой Windows 11 VM.
-- **Скриншоты** — демонстрационные, с тестовыми данными: свежие кадры показывают текущий интерфейс 0.9.0-beta.1, верхний блок — композит демо-HUD из одного кадра, цены условные.
-- **Warframe.Market** — живой POST `perTrade:1` не проверялся, для цен и операций WFM нужен интернет; детали — в [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md).
+- **Сборка** — стабильный релиз 0.9.0 (Latest, не Pre-release); EXE не подписан (возможен SmartScreen), автообновления нет: новые версии ставятся вручную с GitHub Releases.
+- **Проверка** — HUD проверен в демо-режиме и vision-тестах, но на живом экране наград ещё не переснимался; авто-применение OCR-наблюдений и живой POST `perTrade:1` на Warframe.Market вживую не подтверждены; установщик не проверялся на чистой Windows 11 VM.
+- **Скриншоты** — демонстрационные, с тестовыми данными: кадры сняты на сборке 0.9.0-beta.1 и для 0.9.0 не переснимались, верхний блок — композит демо-HUD из одного кадра, цены условные.
+- **Warframe.Market** — для цен и операций WFM нужен интернет; детали и известные ограничения — в [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md).
 
 ## Разработка
 

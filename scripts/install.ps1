@@ -14,7 +14,7 @@
 
 .EXAMPLE
     pwsh -File scripts\install.ps1
-    pwsh -File scripts\install.ps1 -ZipPath dist\HavvFrame-0.9.0-beta.1-portable.zip
+    pwsh -File scripts\install.ps1 -ZipPath dist\HavvFrame-0.9.0-portable.zip
     pwsh -File scripts\install.ps1 -Uninstall
     pwsh -File scripts\install.ps1 -InstallDir "$env:LOCALAPPDATA\Programs\HavvFrame" -NoLaunch
 #>
