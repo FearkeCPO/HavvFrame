@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListView,
     QListWidget,
     QListWidgetItem,
     QPushButton,
@@ -46,6 +47,12 @@ from PySide6.QtWidgets import (
 )
 
 from ..inventory.ledger import STACK_RECONCILE_MAX_QTY
+from ..inventory.ocr_observations import (
+    UNKNOWN_QUEUE_LIMIT,
+    collect_unknown_ocr_texts,
+    is_meaningful_unknown_text,
+    normalize_unknown_text,
+)
 from ..vision.inventory_scan import SCAN_GRID_ENV, StackCandidate
 from . import theme
 from .dialogs import _DIALOG_FULL_STYLE, _kicker, _rule
@@ -110,6 +117,11 @@ class StackReconcileDialog(QDialog):
         self._draft_added: set[str] = set()
         #: draft refs that came from a provisional OCR new-item observation
         self._ocr_new_refs: set[str] = set()
+        #: bounded OCR texts that matched no owned/known item (manual hints only)
+        self._ocr_unknowns: list[dict[str, Any]] = []
+        #: unknown-text key → ref explicitly chosen from the catalog for it
+        self._ocr_unknown_mapped: dict[str, str] = {}
+        self._ocr_unknown_active_text = ""
         self._conflict = False
         self._applying = False
         self._closed = False
@@ -227,6 +239,31 @@ class StackReconcileDialog(QDialog):
         root.addLayout(scan_row)
 
         root.addWidget(_rule(soft=True))
+
+        self._ocr_unknown_title = QLabel("")
+        self._ocr_unknown_title.setObjectName("hint")
+        self._ocr_unknown_title.setWordWrap(True)
+        self._ocr_unknown_title.setVisible(False)
+        root.addWidget(self._ocr_unknown_title)
+        self._ocr_unknown_list = QListWidget()
+        self._ocr_unknown_list.setObjectName("ocrUnknownList")
+        self._ocr_unknown_list.setFlow(QListView.Flow.LeftToRight)
+        self._ocr_unknown_list.setWrapping(True)
+        self._ocr_unknown_list.setResizeMode(QListView.ResizeMode.Adjust)
+        self._ocr_unknown_list.setSelectionMode(
+            QAbstractItemView.SelectionMode.NoSelection
+        )
+        self._ocr_unknown_list.setMaximumHeight(92)
+        self._ocr_unknown_list.setVisible(False)
+        self._ocr_unknown_list.setStyleSheet(
+            f"QListWidget {{ background: transparent; border: 0; }}\n"
+            f"QListWidget::item {{ background: {theme.BG_INPUT}; color: {theme.TEXT};"
+            f" border: 1px solid {theme.BORDER}; padding: 4px 8px; margin: 2px; }}\n"
+            f"QListWidget::item:hover {{ background: {theme.BG_HOVER};"
+            f" border-color: {theme.BORDER_GOLD}; color: {theme.TEXT}; }}"
+        )
+        self._ocr_unknown_list.itemClicked.connect(self._on_unknown_clicked)
+        root.addWidget(self._ocr_unknown_list)
 
         self._catalog_edit = QLineEdit()
         self._catalog_edit.setObjectName("search")
@@ -382,6 +419,7 @@ class StackReconcileDialog(QDialog):
         self._update_counters()
         self._update_scan_controls()
         self._apply_ocr_prefill(payload)
+        self._set_ocr_unknowns(payload.get("ocr_unknowns"))
         return True
 
     def _apply_ocr_prefill(self, payload: Mapping[str, Any]) -> None:
@@ -547,6 +585,262 @@ class StackReconcileDialog(QDialog):
             self._apply_filter()
             self._update_counters()
         return added
+
+    # ------------------------------------------------------------------ OCR unknown texts
+    @staticmethod
+    def _normalize_unknown_entries(raw: Any) -> list[dict[str, Any]]:
+        """Validate/bound the queue payload (never trusts the controller blindly)."""
+        if isinstance(raw, (str, bytes, Mapping)):
+            return []
+        try:
+            items = list(raw or ())
+        except TypeError:
+            return []
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in items:
+            if isinstance(item, Mapping):
+                text_raw = item.get("raw_text", item.get("text", ""))
+                status_raw = item.get("status", "unknown")
+                count_raw = item.get("seen_count", 1)
+            else:
+                text_raw = getattr(item, "raw_text", getattr(item, "text", ""))
+                status_raw = getattr(item, "status", "unknown")
+                count_raw = getattr(item, "seen_count", 1)
+            status = str(status_raw or "").strip().lower()
+            if status not in ("unknown", "ambiguous"):
+                continue
+            text = normalize_unknown_text(text_raw)
+            if not is_meaningful_unknown_text(text):
+                continue
+            key = text.casefold()
+            if key in seen:
+                continue
+            if len(out) >= UNKNOWN_QUEUE_LIMIT:
+                break
+            try:
+                seen_count = max(1, int(count_raw or 1))
+            except (TypeError, ValueError):
+                seen_count = 1
+            seen.add(key)
+            out.append(
+                {
+                    "text": text,
+                    "key": key,
+                    "status": status,
+                    "seen_count": seen_count,
+                }
+            )
+        return out
+
+    def _set_ocr_unknowns(self, raw: Any) -> None:
+        self._ocr_unknowns = self._normalize_unknown_entries(raw)
+        self._render_ocr_unknowns()
+
+    def _render_ocr_unknowns(self) -> None:
+        lst = getattr(self, "_ocr_unknown_list", None)
+        if lst is None:
+            return
+        lst.blockSignals(True)
+        try:
+            lst.clear()
+            for entry in self._ocr_unknowns:
+                text = str(entry.get("text") or "")
+                status = str(entry.get("status") or "unknown")
+                marker = "неоднозначно" if status == "ambiguous" else "не распознано"
+                label = f"{text} · {marker}"
+                try:
+                    count = int(entry.get("seen_count") or 0)
+                except (TypeError, ValueError):
+                    count = 0
+                if count > 1:
+                    label += f" ×{count}"
+                item = QListWidgetItem(label)
+                item.setToolTip(
+                    f"OCR: {text}\nСтатус: {marker}\n"
+                    "Известный каталог не дал уверенного совпадения. Нажмите, чтобы "
+                    "подставить текст в поиск по каталогу и добавить предмет вручную."
+                )
+                item.setData(
+                    Qt.ItemDataRole.UserRole,
+                    {"text": text, "key": entry.get("key"), "status": status},
+                )
+                if str(entry.get("key") or "") in self._ocr_unknown_mapped:
+                    item.setText(f"✓ {label}")
+                    item.setForeground(QColor(theme.GOLD))
+                lst.addItem(item)
+        finally:
+            lst.blockSignals(False)
+        has = bool(self._ocr_unknowns)
+        lst.setVisible(has)
+        title = getattr(self, "_ocr_unknown_title", None)
+        if title is not None:
+            title.setVisible(has)
+            title.setText(
+                f"OCR не распознал / неоднозначно: {len(self._ocr_unknowns)} — "
+                "нажмите текст, чтобы найти предмет в каталоге и добавить его вручную:"
+                if has
+                else ""
+            )
+        self._update_counters()
+
+    def _on_unknown_clicked(self, item: Any) -> None:
+        """Prefill the existing catalog search with the clicked OCR text."""
+        if item is None:
+            return
+        data = item.data(Qt.ItemDataRole.UserRole)
+        text = str(data.get("text") or "") if isinstance(data, Mapping) else ""
+        if not text:
+            text = str(item.text() or "").split(" · ", 1)[0].lstrip("✓ ").strip()
+        text = normalize_unknown_text(text)
+        if not is_meaningful_unknown_text(text):
+            return
+        self._ocr_unknown_active_text = text
+        self._catalog_edit.setFocus()
+        if self._catalog_edit.text() != text:
+            self._catalog_edit.setText(text)  # triggers _on_catalog_search
+        else:
+            self._on_catalog_search(text)
+        try:
+            self._catalog_edit.setCursorPosition(len(self._catalog_edit.text()))
+        except Exception:  # noqa: BLE001 - cosmetic only
+            pass
+
+    def _merge_scan_unknowns(self, cells: Any) -> int:
+        """Add/refresh unknown hints from a manual scan (already persisted)."""
+        incoming = collect_unknown_ocr_texts(cells, limit=UNKNOWN_QUEUE_LIMIT)
+        if not incoming:
+            return 0
+        existing = {str(e.get("key") or ""): e for e in self._ocr_unknowns}
+        fresh: list[dict[str, Any]] = []
+        for item in incoming:
+            text = str(item.get("text") or "")
+            key = text.casefold()
+            cur = existing.get(key)
+            if cur is None:
+                entry = {
+                    "text": text,
+                    "key": key,
+                    "status": str(item.get("status") or "unknown"),
+                    "seen_count": 1,
+                }
+                existing[key] = entry
+                fresh.append(entry)
+                continue
+            if str(item.get("status") or "") == "ambiguous":
+                cur["status"] = "ambiguous"
+            try:
+                cur["seen_count"] = int(cur.get("seen_count") or 1) + 1
+            except (TypeError, ValueError):
+                cur["seen_count"] = 2
+        if fresh:
+            fresh_keys = {str(e.get("key") or "") for e in fresh}
+            rest = [
+                e
+                for e in self._ocr_unknowns
+                if str(e.get("key") or "") not in fresh_keys
+            ]
+            self._ocr_unknowns = (fresh + rest)[:UNKNOWN_QUEUE_LIMIT]
+        self._render_ocr_unknowns()
+        return len(fresh)
+
+    def _mark_ocr_unknown_mapped(self, ref: str) -> None:
+        text = normalize_unknown_text(self._ocr_unknown_active_text)
+        if not text:
+            return
+        key = text.casefold()
+        if not any(str(e.get("key") or "") == key for e in self._ocr_unknowns):
+            return
+        self._ocr_unknown_mapped[key] = str(ref)
+        self._render_ocr_unknowns()
+
+    @staticmethod
+    def _applied_target_refs(
+        token: Mapping[str, Any], targets: Mapping[str, Any]
+    ) -> set[str]:
+        """Refs whose positive target really differs from the token snapshot."""
+        expected = token.get("rows") if isinstance(token, Mapping) else None
+        if not isinstance(expected, Mapping):
+            expected = {}
+        changed: set[str] = set()
+        for raw_ref, raw_qty in targets.items():
+            if not isinstance(raw_ref, str) or not raw_ref:
+                continue
+            if isinstance(raw_qty, bool):
+                continue
+            try:
+                qty = int(raw_qty)
+            except (TypeError, ValueError):
+                continue
+            if qty <= 0:
+                continue
+            old = expected.get(raw_ref)
+            if isinstance(old, bool):
+                old = None
+            if old is None:
+                changed.add(raw_ref)
+                continue
+            try:
+                old_qty = int(old)
+            except (TypeError, ValueError):
+                old_qty = None
+            if old_qty != qty:
+                changed.add(raw_ref)
+        return changed
+
+    def _dismiss_mapped_ocr_unknowns(self, applied_refs: Any) -> bool:
+        """Drop hints mapped to actually applied refs; keep them on failure.
+
+        A hint mapped to a catalog row left at quantity 0, or to unchanged
+        rows, is not dismissed.  Only a positive deletion result removes the
+        local entries/mapping; a failed or unsupported dismissal keeps them so
+        the persisted queue is shown again and a later commit can retry.
+        """
+        if not self._ocr_unknown_mapped:
+            return True
+        if isinstance(applied_refs, (str, bytes, Mapping)):
+            applied: set[str] = set()
+        else:
+            try:
+                applied = {str(ref) for ref in (applied_refs or ()) if str(ref)}
+            except TypeError:
+                applied = set()
+        due_keys = {
+            key for key, ref in self._ocr_unknown_mapped.items() if ref in applied
+        }
+        if not due_keys:
+            return True
+        texts = [
+            str(e.get("text") or "")
+            for e in self._ocr_unknowns
+            if str(e.get("key") or "") in due_keys
+        ]
+        if not texts:
+            for key in due_keys:
+                self._ocr_unknown_mapped.pop(key, None)
+            return True
+        fn = getattr(self._controller, "dismiss_stack_ocr_unknowns", None)
+        deleted = 0
+        if callable(fn):
+            try:
+                raw = fn(texts)
+                if isinstance(raw, int) and not isinstance(raw, bool):
+                    deleted = raw
+            except Exception:  # noqa: BLE001 - keep the hints for a later retry
+                deleted = 0
+        if deleted <= 0:
+            return False
+        for key in due_keys:
+            self._ocr_unknown_mapped.pop(key, None)
+        self._ocr_unknowns = [
+            e
+            for e in self._ocr_unknowns
+            if str(e.get("key") or "") not in due_keys
+        ]
+        if not self._ocr_unknown_mapped:
+            self._ocr_unknown_active_text = ""
+        self._render_ocr_unknowns()
+        return True
 
     def _rebuild_table(
         self, base: dict[str, dict[str, Any]], keep_targets: dict[str, int]
@@ -774,10 +1068,13 @@ class StackReconcileDialog(QDialog):
         )
         readonly = sum(1 for info in self._row_info.values() if info.get("spin") is None)
         conflict = "да — учёт изменился" if self._conflict else "нет"
-        self._counters_label.setText(
+        text = (
             f"Проверено в книге: {in_book} · Изменено: {changed} · "
             f"Новых: {len(self._draft_added)} · Конфликт: {conflict}"
         )
+        if self._ocr_unknowns:
+            text += f" · OCR не распознал: {len(self._ocr_unknowns)}"
+        self._counters_label.setText(text)
         self._readonly_label.setText(
             f"Слишком большое количество (больше {STACK_RECONCILE_MAX_QTY}): "
             f"{readonly} строк показаны только для чтения и не изменяются при «Применить»."
@@ -860,6 +1157,7 @@ class StackReconcileDialog(QDialog):
             return
         existing = self._row_info.get(ref)
         if existing is not None:
+            self._mark_ocr_unknown_mapped(ref)
             row = int(existing["row"])
             self._table.scrollToItem(self._table.item(row, self._COL_NAME))
             self._table.setCurrentCell(row, self._COL_AFTER)
@@ -881,6 +1179,7 @@ class StackReconcileDialog(QDialog):
         }
         self._draft_added.add(ref)
         self._append_row(ref, name, en_name, category, 0, 0, new=True)
+        self._mark_ocr_unknown_mapped(ref)
         self._apply_filter()
         self._update_counters()
         info = self._row_info.get(ref)
@@ -1306,6 +1605,19 @@ class StackReconcileDialog(QDialog):
             text += f" Противоречивые дубли: {conflict_count} — эти строки не изменены."
         text += " Значения — предложение OCR, проверьте и нажмите «Применить»."
         self._set_scan_status(text)
+        try:
+            self._merge_scan_unknowns(getattr(result, "cells", ()) or ())
+        except Exception:  # noqa: BLE001 - unknown hints are cosmetic after a scan
+            pass
+        else:
+            unknown_total = len(self._ocr_unknowns)
+            if unknown_total:
+                self._set_scan_status(
+                    text
+                    + f" Нераспознанных OCR-текстов: {unknown_total} — они добавлены "
+                    "в список у поиска по каталогу; выберите текст и подберите "
+                    "предмет вручную."
+                )
 
     def _mark_row_scanned(self, info: dict[str, Any], suggestion: Any) -> None:
         """Append the OCR evidence to the row tooltip (optional, display only)."""
@@ -1365,10 +1677,12 @@ class StackReconcileDialog(QDialog):
         finally:
             self._applying = False
         if isinstance(result, Mapping) and result.get("ok"):
+            applied_refs = self._applied_target_refs(token, targets)
             self._token = None  # consumed: closing must not touch the controller session
             self._result = dict(result)
             self._conflict = False
             self._show_error("")
+            self._dismiss_mapped_ocr_unknowns(applied_refs)
             self.accept()
             return
         self._conflict = bool(result.get("conflict")) if isinstance(result, Mapping) else False

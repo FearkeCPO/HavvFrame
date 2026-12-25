@@ -1616,10 +1616,18 @@ class InventoryPage(QWidget):
             new_count = int(status.get("new_count") or 0)
         except (TypeError, ValueError):
             new_count = 0
+        try:
+            unknown_count = max(0, int(status.get("unknown_count") or 0))
+        except (TypeError, ValueError):
+            unknown_count = 0
+        if str(status.get("kind") or "") == "relic" and bool(status.get("active")):
+            unknown_count = 0  # hide stack-only tips only while a relic screen is active
         if bool(status.get("active")):
             text = f"{prefix}: идёт наблюдение…"
             if new_count > 0:
                 text += f"; новых позиций: {new_count}"
+            if unknown_count > 0:
+                text += f"; нераспознанных OCR-текстов: {unknown_count}"
             return text
         try:
             changed = int(status.get("changed_count") or 0)
@@ -1657,20 +1665,24 @@ class InventoryPage(QWidget):
                 )
             else:
                 text = f"{prefix}: авто-обновлено {auto_applied} строк"
-            if changed > 0 or conflicts > 0 or new_count > 0:
+            if changed > 0 or conflicts > 0 or new_count > 0 or unknown_count > 0:
                 tail: list[str] = []
                 if changed > 0 or conflicts > 0:
                     tail.append(f"осталось изменений {changed}, спорных {conflicts}")
                 if new_count > 0:
                     tail.append(f"новых позиций: {new_count}")
+                if unknown_count > 0:
+                    tail.append(f"нераспознанных OCR-текстов: {unknown_count}")
                 text += "; " + ", ".join(tail) + " — «Сверить стеки»"
             return text
-        if changed > 0 or conflicts > 0 or new_count > 0:
+        if changed > 0 or conflicts > 0 or new_count > 0 or unknown_count > 0:
             tail = []
             if changed > 0 or conflicts > 0:
                 tail.append(f"изменений {changed}, спорных {conflicts}")
             if new_count > 0:
                 tail.append(f"новых позиций: {new_count}")
+            if unknown_count > 0:
+                tail.append(f"нераспознанных OCR-текстов: {unknown_count}")
             return f"{prefix}: " + ", ".join(tail) + " — «Сверить стеки»"
         if last:
             return f"{prefix}: новых изменений нет"

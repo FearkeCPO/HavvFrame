@@ -3020,3 +3020,387 @@ def test_settings_ocr_auto_apply_checkbox_syncs_default_and_is_gated(
         widget.deleteLater()
         qapp.processEvents()
         app.shutdown()
+
+
+# --------------------------------------------------------------------------- unknown/ambiguous OCR queue
+def _unknown_scan_cell(text: str, status: str = "unknown", **extra) -> ScannedCell:
+    return ScannedCell(
+        index=extra.pop("index", 0),
+        box=(0, 0, 10, 10),
+        status=status,
+        text=text,
+        name=extra.pop("name", ""),
+        **extra,
+    )
+
+
+def _unknown_only_result(cells) -> InventoryScanResult:
+    cells = tuple(cells)
+    return InventoryScanResult(
+        cells=cells,
+        suggestions=(),
+        summary={
+            "scanned": len(cells),
+            "empty": 0,
+            "matched": 0,
+            "ambiguous": sum(1 for c in cells if c.status == "ambiguous"),
+            "unknown": sum(1 for c in cells if c.status == "unknown"),
+            "no_qty": 0,
+            "error": 0,
+        },
+        conflicts=(),
+    )
+
+
+def test_monitor_records_unknown_and_ambiguous_texts_without_observations(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    _install_idle_worker(monkeypatch)
+    try:
+        _open_monitor(app)
+        token = app.ocr_monitor_status()["token"]
+        result = _unknown_only_result(
+            [
+                _unknown_scan_cell("Новый чертёж", "unknown", name="Новый чертёж"),
+                _unknown_scan_cell(
+                    "Непонятный предмет",
+                    "ambiguous",
+                    name="Непонятный предмет",
+                    alternatives=(("ref:x", 80.0),),
+                ),
+                _unknown_scan_cell("12345", "unknown"),
+                _unknown_scan_cell("аб", "unknown"),
+            ]
+        )
+        app._handle_ocr_monitor_frame(token, result)
+        qapp.processEvents()
+        rows = app.ocr_store.unknowns("stack")
+        assert {r["raw_text"] for r in rows} == {
+            "Новый чертёж",
+            "Непонятный предмет",
+        }
+        assert {r["status"] for r in rows} == {"unknown", "ambiguous"}
+        # Unknown/ambiguous text is a hint only: no observation, no ledger write.
+        assert app.ocr_store.observations("stack") == []
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        live = app.ocr_monitor_status()
+        assert live["unknown_count"] == 2
+        assert app._ocr_monitor_status["unknown_count"] == 2
+        assert "нераспознанных OCR-текстов: 2" not in live["last_summary"]
+        app._handle_ocr_monitor_frame(token, result)
+        assert app.ocr_store.unknown_count("stack") == 2
+        assert all(r["seen_count"] == 2 for r in app.ocr_store.unknowns("stack"))
+
+        opened = app.stack_reconcile_open()
+        try:
+            assert opened["ok"] is True
+            unknowns = opened["ocr_unknowns"]
+            assert len(unknowns) == 2
+            by_text = {u["raw_text"]: u for u in unknowns}
+            assert by_text["Новый чертёж"]["status"] == "unknown"
+            assert by_text["Новый чертёж"]["seen_count"] == 2
+            assert by_text["Непонятный предмет"]["status"] == "ambiguous"
+            assert opened["ocr_new_items"] == []
+            assert opened["ocr_prefill"] == {}
+        finally:
+            app.stack_reconcile_close(opened["session_id"])
+        _close_monitor(app)
+        closed = app.ocr_monitor_status()
+        assert "нераспознанных OCR-текстов: 2" in closed["last_summary"]
+        assert "Сверить стеки" in closed["last_summary"]
+        assert closed["new_count"] == 0
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        assert app.ocr_store.observations("stack") == []
+    finally:
+        app.shutdown()
+
+
+def test_dialog_unknown_chip_uses_registry_search_and_commit_removes_mapped_hint(
+    temp_data_dir, qapp
+):
+    from PySide6.QtCore import Qt
+
+    from havvframe.ui.stack_reconcile_dialog import StackReconcileDialog
+
+    app = _app(temp_data_dir)
+    _seed(app, {REF_A: 2})
+    try:
+        app.ocr_store.record_unknown_cells(
+            [{"status": "ambiguous", "text": "Морфиды", "name": "Морфиды"}],
+            section="stack",
+            ts=100.0,
+            session_id="s1",
+        )
+        dlg = StackReconcileDialog(app)
+        try:
+            assert dlg._ocr_unknown_list.count() == 1
+            assert not dlg._ocr_unknown_title.isHidden()
+            assert "OCR не распознал" in dlg._ocr_unknown_title.text()
+            item = dlg._ocr_unknown_list.item(0)
+            assert "Морфиды" in item.text() and "неоднозначно" in item.text()
+            assert "OCR не распознал" in dlg._counters_label.text()
+            rows_before = dlg._table.rowCount()
+            ledger_before = dict(app.ledger.state()["stack"])
+
+            dlg._on_unknown_clicked(item)
+            qapp.processEvents()
+            assert dlg._catalog_edit.text() == "Морфиды"
+            assert dlg._catalog_list.count() > 0
+            first = dlg._catalog_list.item(0)
+            data = first.data(Qt.ItemDataRole.UserRole)
+            assert isinstance(data, dict) and data.get("ref")
+            ref = str(data["ref"])
+            # The real registry-aware search found the item; nothing was added yet.
+            assert dlg._table.rowCount() == rows_before
+            assert ref not in dlg._row_info
+            assert app.ledger.state()["stack"] == ledger_before
+            assert app.ocr_store.unknown_count("stack") == 1
+
+            dlg._add_selected()
+            assert ref in dlg._draft_added
+            assert ref in dlg._row_info and dlg._row_info[ref]["spin"].value() == 0
+            assert app.ledger.state()["stack"] == ledger_before
+            assert app.ocr_store.unknown_count("stack") == 1  # still needs «Применить»
+            dlg._row_info[ref]["spin"].setValue(7)
+            dlg._submit()
+            qapp.processEvents()
+            assert app.ledger.state()["stack"] == {**ledger_before, ref: 7}
+            assert app.ocr_store.unknown_count("stack") == 0
+            assert dlg._ocr_unknowns == []
+        finally:
+            if dlg._token is not None:
+                dlg.reject()
+            dlg.deleteLater()
+            qapp.processEvents()
+    finally:
+        app.shutdown()
+
+
+def test_manual_scan_records_unknown_queue_without_observations(
+    temp_data_dir, qapp
+):
+    app = _app(temp_data_dir)
+    _seed(app, {REF_A: 2})
+    try:
+        app._inventory_scan_token = 7
+        result = _unknown_only_result(
+            [
+                _unknown_scan_cell("Новый предмет", "unknown", name="Новый предмет"),
+                _unknown_scan_cell(
+                    "Спорный предмет", "ambiguous", name="Спорный предмет"
+                ),
+                _unknown_scan_cell("123456", "unknown"),
+                _unknown_scan_cell("???", "unknown"),
+            ]
+        )
+        app._handle_inventory_stack_scan_done(7, result)
+        qapp.processEvents()
+        rows = app.ocr_store.unknowns("stack")
+        assert {r["raw_text"] for r in rows} == {"Новый предмет", "Спорный предмет"}
+        assert {r["status"] for r in rows} == {"unknown", "ambiguous"}
+        assert app.ocr_store.observations("stack") == []
+        assert app.ledger.state()["stack"] == {REF_A: 2}
+        opened = app.stack_reconcile_open()
+        try:
+            assert {u["raw_text"] for u in opened["ocr_unknowns"]} == {
+                "Новый предмет",
+                "Спорный предмет",
+            }
+        finally:
+            app.stack_reconcile_close(opened["session_id"])
+        # A stale manual-scan result must not touch the queue.
+        app._handle_inventory_stack_scan_done(6, result)
+        assert app.ocr_store.unknown_count("stack") == 2
+    finally:
+        app.shutdown()
+
+
+def test_monitor_status_label_mentions_unrecognized_count():
+    from havvframe.ui.pages_inventory import InventoryPage
+
+    base = {
+        "active": False,
+        "kind": "stack",
+        "last_summary": "OCR-инвентарь: новых изменений нет.",
+        "enabled": True,
+    }
+    assert InventoryPage._ocr_monitor_label_text(base) == (
+        "OCR-инвентарь: новых изменений нет"
+    )
+    text = InventoryPage._ocr_monitor_label_text(dict(base, unknown_count=2))
+    assert "нераспознанных OCR-текстов: 2" in text
+    assert "Сверить стеки" in text
+    active = {"active": True, "kind": "stack", "unknown_count": 1}
+    assert InventoryPage._ocr_monitor_label_text(active) == (
+        "OCR-инвентарь: идёт наблюдение…; нераспознанных OCR-текстов: 1"
+    )
+
+
+def test_relic_stop_does_not_hide_new_stack_unknown_count(temp_data_dir, qapp):
+    from havvframe.ui.pages_inventory import InventoryPage
+
+    app = _app(temp_data_dir)
+    _seed(app, {REF_A: 2})
+    try:
+        # State after a finished relic session: kind stays "relic" but no
+        # relic session is active anymore.  A later manual stack scan adds a tip.
+        app._ocr_monitor_kind = "relic"
+        app._ocr_monitor_active = False
+        app._ocr_monitor_status["kind"] = "relic"
+        app._ocr_monitor_status["active"] = False
+        app._inventory_scan_token = 11
+        app._handle_inventory_stack_scan_done(
+            11,
+            _unknown_only_result(
+                [
+                    _unknown_scan_cell(
+                        "Новый предмет", "unknown", name="Новый предмет"
+                    )
+                ]
+            ),
+        )
+        qapp.processEvents()
+        status = app.ocr_monitor_status()
+        assert status["kind"] == "relic" and status["active"] is False
+        assert status["unknown_count"] == 1
+        label = InventoryPage._ocr_monitor_label_text(status)
+        assert "нераспознанных OCR-текстов: 1" in label
+        assert "Сверить стеки" in label
+        # Only an actually active relic screen hides the stack-only counter.
+        assert "нераспознанных" not in InventoryPage._ocr_monitor_label_text(
+            dict(status, active=True, last_summary="")
+        )
+        # The computed summary carries the live stack queue count after a relic
+        # session ended; relic summary wording itself stays stack-tip-free.
+        summary = app._compute_ocr_monitor_summary()
+        assert summary["unknown_count"] == 1
+        assert "нераспознанных" in app._ocr_monitor_summary_text(summary, "stack")
+        assert "нераспознанных" not in app._ocr_monitor_summary_text(
+            summary, "relic"
+        )
+    finally:
+        app.shutdown()
+
+
+def test_commit_dismisses_only_hints_for_actually_changed_refs(
+    temp_data_dir, qapp
+):
+    from PySide6.QtCore import Qt
+
+    from havvframe.ui.stack_reconcile_dialog import StackReconcileDialog
+
+    app = _app(temp_data_dir)
+    _seed(app, {REF_A: 2})
+    try:
+        app.ocr_store.record_unknown_cells(
+            [
+                {"status": "ambiguous", "text": "Морфиды", "name": "Морфиды"},
+                {"status": "unknown", "text": "Нейроды", "name": "Нейроды"},
+            ],
+            section="stack",
+            ts=100.0,
+            session_id="s1",
+        )
+        dlg = StackReconcileDialog(app)
+        try:
+            assert dlg._ocr_unknown_list.count() == 2
+
+            def item_for(text: str):
+                for index in range(dlg._ocr_unknown_list.count()):
+                    item = dlg._ocr_unknown_list.item(index)
+                    if text in item.text():
+                        return item
+                raise AssertionError(text)
+
+            dlg._on_unknown_clicked(item_for("Морфиды"))
+            qapp.processEvents()
+            ref_changed = str(
+                dlg._catalog_list.item(0)
+                .data(Qt.ItemDataRole.UserRole)["ref"]
+            )
+            dlg._add_selected()
+            dlg._row_info[ref_changed]["spin"].setValue(7)
+
+            dlg._on_unknown_clicked(item_for("Нейроды"))
+            qapp.processEvents()
+            ref_left_zero = str(
+                dlg._catalog_list.item(0)
+                .data(Qt.ItemDataRole.UserRole)["ref"]
+            )
+            assert ref_left_zero != ref_changed
+            dlg._add_selected()
+            assert dlg._row_info[ref_left_zero]["spin"].value() == 0
+            dlg._submit()
+            qapp.processEvents()
+            assert app.ledger.state()["stack"] == {
+                REF_A: 2,
+                ref_changed: 7,
+            }
+            remaining = app.ocr_store.unknowns("stack")
+            assert {row["raw_text"] for row in remaining} == {"Нейроды"}
+            assert [entry["text"] for entry in dlg._ocr_unknowns] == [
+                "Нейроды"
+            ]
+            assert dlg._ocr_unknown_list.count() == 1
+        finally:
+            if dlg._token is not None:
+                dlg.reject()
+            dlg.deleteLater()
+            qapp.processEvents()
+    finally:
+        app.shutdown()
+
+
+def test_commit_keeps_mapped_hint_for_retry_when_dismissal_fails(
+    temp_data_dir, qapp, monkeypatch
+):
+    from PySide6.QtCore import Qt
+
+    from havvframe.ui.stack_reconcile_dialog import StackReconcileDialog
+
+    app = _app(temp_data_dir)
+    _seed(app, {REF_A: 2})
+    try:
+        app.ocr_store.record_unknown_cells(
+            [{"status": "ambiguous", "text": "Морфиды", "name": "Морфиды"}],
+            section="stack",
+            ts=100.0,
+            session_id="s1",
+        )
+        dlg = StackReconcileDialog(app)
+        try:
+            dlg._on_unknown_clicked(dlg._ocr_unknown_list.item(0))
+            qapp.processEvents()
+            ref = str(
+                dlg._catalog_list.item(0)
+                .data(Qt.ItemDataRole.UserRole)["ref"]
+            )
+            dlg._add_selected()
+            dlg._row_info[ref]["spin"].setValue(5)
+            original = app.dismiss_stack_ocr_unknowns
+            monkeypatch.setattr(
+                app, "dismiss_stack_ocr_unknowns", lambda _texts: 0
+            )
+            dlg._submit()
+            qapp.processEvents()
+            assert app.ledger.state()["stack"] == {REF_A: 2, ref: 5}
+            # Deletion failed: the persisted hint and the mapping stay for retry.
+            assert app.ocr_store.unknown_count("stack") == 1
+            assert dlg._ocr_unknown_mapped
+            assert [entry["text"] for entry in dlg._ocr_unknowns] == [
+                "Морфиды"
+            ]
+            monkeypatch.setattr(app, "dismiss_stack_ocr_unknowns", original)
+            assert dlg._dismiss_mapped_ocr_unknowns({ref}) is True
+            assert app.ocr_store.unknown_count("stack") == 0
+            assert dlg._ocr_unknowns == []
+            assert dlg._ocr_unknown_mapped == {}
+        finally:
+            if dlg._token is not None:
+                dlg.reject()
+            dlg.deleteLater()
+            qapp.processEvents()
+    finally:
+        app.shutdown()

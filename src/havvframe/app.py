@@ -584,6 +584,7 @@ class HavvFrameApp(QObject):
             "active": False, "enabled": False, "session_id": "", "token": 0,
             "kind": "", "skipped_count": 0,
             "total": 0, "changed_count": 0, "conflict_count": 0, "new_count": 0,
+            "unknown_count": 0,
             "last_seen": None, "last_summary": "",
             "last_auto_applied": 0, "last_auto_added": 0, "last_auto_targets": {},
             "last_auto_revision": None,
@@ -2494,12 +2495,18 @@ class HavvFrameApp(QObject):
                 if isinstance(row, Mapping) and row.get("ref")
             ]
             ocr_new_items = self._stack_new_ocr_items(full)
+            try:
+                ocr_unknowns = self.ocr_store.unknowns("stack")
+            except Exception:  # noqa: BLE001 - unknown hints are optional
+                log.debug("stack reconcile OCR unknown hints failed", exc_info=True)
+                ocr_unknowns = []
         except Exception:  # noqa: BLE001 - prefill is optional, never break open
             log.debug("stack reconcile OCR prefill failed", exc_info=True)
             ocr_prefill = {}
             ocr_summary = None
             ocr_conflicts = []
             ocr_new_items = []
+            ocr_unknowns = []
         return {
             "ok": True,
             "token": token,
@@ -2509,6 +2516,7 @@ class HavvFrameApp(QObject):
             "ocr_summary": ocr_summary,
             "ocr_conflicts": ocr_conflicts,
             "ocr_new_items": ocr_new_items,
+            "ocr_unknowns": ocr_unknowns,
             "event_hi": int(token.get("event_hi") or 0),
             "revision": int(token.get("revision") or 0),
         }
@@ -2925,7 +2933,23 @@ class HavvFrameApp(QObject):
         if not isinstance(result, InventoryScanResult):
             self.inventory_scan_failed.emit(int(token), "Некорректный результат сканирования")
             return
+        self._record_manual_scan_unknowns(result)
         self.inventory_scan_done.emit(int(token), result)
+
+    def _record_manual_scan_unknowns(self, result: InventoryScanResult) -> None:
+        """Persist unknown/ambiguous texts of a manual OCR stack scan."""
+        try:
+            recorded = self.ocr_store.record_unknown_cells(
+                result.cells, section="stack"
+            )
+        except Exception as exc:  # noqa: BLE001 - queue is advisory only
+            log.warning(
+                "Manual scan unknown-text write failed: %s", type(exc).__name__
+            )
+            return
+        if recorded:
+            self._refresh_ocr_unknown_status()
+            self._emit_ocr_monitor_changed()
 
     def _handle_inventory_stack_scan_failed(self, token: int, message: str) -> None:
         if self._shutdown or token != self._inventory_scan_token:
@@ -2963,6 +2987,10 @@ class HavvFrameApp(QObject):
         status["last_auto_targets"] = dict(status.get("last_auto_targets") or {})
         status["enabled"] = self.ocr_auto_monitor_enabled()
         status["auto_apply"] = self.ocr_auto_apply_enabled()
+        try:
+            status["unknown_count"] = int(self.ocr_store.unknown_count("stack"))
+        except Exception:  # noqa: BLE001 - count is informational
+            pass
         return status
 
     def set_ocr_auto_monitor_enabled(self, enabled: bool) -> None:
@@ -3679,7 +3707,13 @@ class HavvFrameApp(QObject):
             return None
         if not isinstance(summary, Mapping):
             return None
-        return dict(summary)
+        result = dict(summary)
+        try:
+            result["unknown_count"] = int(self.ocr_store.unknown_count("stack"))
+        except Exception as exc:  # noqa: BLE001 - count is informational
+            log.debug("OCR unknown count failed: %s", type(exc).__name__)
+            result["unknown_count"] = 0
+        return result
 
     def _apply_ocr_monitor_summary_status(self, summary: Mapping[str, Any]) -> None:
         def count(key: str) -> int:
@@ -3693,6 +3727,7 @@ class HavvFrameApp(QObject):
             "changed_count": count("changed_count"),
             "conflict_count": count("conflict_count"),
             "new_count": count("new_count"),
+            "unknown_count": count("unknown_count"),
             "last_seen": summary.get("last_seen"),
         })
 
@@ -3743,6 +3778,9 @@ class HavvFrameApp(QObject):
         changed = count("changed_count")
         conflicts = count("conflict_count")
         new_count = count("new_count")
+        unknown_count = count("unknown_count")
+        if kind == "relic":
+            unknown_count = 0  # the queued unknown texts are stack-only
         prefix = "OCR-реликвии" if kind == "relic" else "OCR-инвентарь"
         if auto_applied > 0:
             try:
@@ -3757,25 +3795,39 @@ class HavvFrameApp(QObject):
                 )
             else:
                 head = f"{prefix}: авто-обновлено {auto_applied} строк"
-            if changed <= 0 and conflicts <= 0 and new_count <= 0:
+            if (
+                changed <= 0
+                and conflicts <= 0
+                and new_count <= 0
+                and unknown_count <= 0
+            ):
                 return head + "."
             tail: list[str] = []
             if changed > 0 or conflicts > 0 or new_count <= 0:
                 tail.append(f"осталось изменений {changed}, спорных {conflicts}")
             if new_count > 0:
                 tail.append(f"новых позиций: {new_count}")
+            if unknown_count > 0:
+                tail.append(f"нераспознанных OCR-текстов: {unknown_count}")
             return head + "; " + ", ".join(tail) + " — «Сверить стеки»."
-        if changed <= 0 and conflicts <= 0 and new_count <= 0:
+        if (
+            changed <= 0
+            and conflicts <= 0
+            and new_count <= 0
+            and unknown_count <= 0
+        ):
             return f"{prefix}: новых изменений нет."
-        if new_count > 0:
+        if changed <= 0 and conflicts <= 0 and new_count <= 0:
             return (
-                f"{prefix}: изменений {changed}, спорных {conflicts}, "
-                f"новых позиций: {new_count}. Откройте «Сверить стеки»."
+                f"{prefix}: нераспознанных OCR-текстов: {unknown_count}. "
+                "Откройте «Сверить стеки»."
             )
-        return (
-            f"{prefix}: изменений {changed}, спорных {conflicts}. "
-            "Откройте «Сверить стеки»."
-        )
+        parts = [f"изменений {changed}, спорных {conflicts}"]
+        if new_count > 0:
+            parts.append(f"новых позиций: {new_count}")
+        if unknown_count > 0:
+            parts.append(f"нераспознанных OCR-текстов: {unknown_count}")
+        return f"{prefix}: " + ", ".join(parts) + ". Откройте «Сверить стеки»."
 
     def _emit_ocr_monitor_changed(self) -> None:
         try:
@@ -3872,6 +3924,54 @@ class HavvFrameApp(QObject):
                 "provisional": True,
             })
         self._record_ocr_monitor_observations(token, observations)
+        self._record_ocr_monitor_unknowns(result)
+
+    def _record_ocr_monitor_unknowns(self, result: Any) -> None:
+        """Queue unknown/ambiguous OCR texts for manual mapping in «Сверить стеки».
+
+        Only the separate bounded ``ocr_unknowns`` table is written; these
+        texts never become observations or quantity/auto-add evidence.
+        """
+        if not self._ocr_monitor_active:
+            return  # the session stopped while this frame was being handled
+        try:
+            recorded = self.ocr_store.record_unknown_cells(
+                getattr(result, "cells", ()) or (),
+                section="stack",
+                session_id=self._ocr_monitor_session_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - queue is advisory only
+            log.warning(
+                "OCR monitor unknown-text write failed: %s", type(exc).__name__
+            )
+            return
+        self._refresh_ocr_unknown_status()
+        if recorded:
+            self._emit_ocr_monitor_changed()
+
+    def _refresh_ocr_unknown_status(self) -> None:
+        try:
+            self._ocr_monitor_status["unknown_count"] = int(
+                self.ocr_store.unknown_count("stack")
+            )
+        except Exception as exc:  # noqa: BLE001 - count is informational
+            log.debug("OCR unknown count failed: %s", type(exc).__name__)
+
+    def dismiss_stack_ocr_unknowns(self, texts: Any) -> int:
+        """Drop unknown-text hints mapped/dismissed in «Сверить стеки».
+
+        Only the ``ocr_unknowns`` queue of the stack section is touched; the
+        return value is the number of deleted hints (errors yield 0).
+        """
+        try:
+            deleted = self.ocr_store.dismiss_unknowns(texts, section="stack")
+        except Exception as exc:  # noqa: BLE001 - cleanup must not break the dialog
+            log.warning("OCR unknown dismiss failed: %s", type(exc).__name__)
+            return 0
+        if deleted:
+            self._refresh_ocr_unknown_status()
+            self._emit_ocr_monitor_changed()
+        return int(deleted)
 
     def _record_ocr_monitor_observations(
         self,

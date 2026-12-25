@@ -1,11 +1,17 @@
 """Persistent, accumulating OCR inventory observations (stage 19A, core only).
 
-This module owns exactly one non-ledger table, ``ocr_observations``.  It is
-created lazily by :class:`OcrObservationStore` in its own transactional
-``CREATE TABLE IF NOT EXISTS`` + index statements: it is deliberately *not* in
-``core.db.RUNTIME_SCHEMA_STATEMENTS`` / ``SCHEMA_VERSION`` and is never joined
-into LedgerX.  ``InventoryLedger.clear()`` and history retention only touch
-their own ``ledger_*`` / ``wf_*`` tables, so observations survive both.
+This module owns two non-ledger tables: ``ocr_observations`` (accumulating
+quantity evidence) and ``ocr_unknowns`` (a bounded queue of OCR texts that
+matched no known/owned/catalog item, i.e. ``status`` ``unknown`` or
+``ambiguous``).  Both are created lazily by :class:`OcrObservationStore` in
+their own transactional ``CREATE TABLE IF NOT EXISTS`` + index statements: they
+are deliberately *not* in ``core.db.RUNTIME_SCHEMA_STATEMENTS`` /
+``SCHEMA_VERSION`` and are never joined into LedgerX.
+``InventoryLedger.clear()`` and history retention only touch their own
+``ledger_*`` / ``wf_*`` tables, so observations survive both.  The unknown
+queue is completely separate from observations: it never contributes to
+``summary`` / ``prefill_targets`` / ``auto_apply_targets`` /
+``auto_add_targets`` and is only a manual-search hint for «Сверить стеки».
 
 Rows are keyed by ``(section, ref, rank)``; ``rank=None`` is stored as ``-1``
 and decoded back to ``None``.  The primary observation is ``qty`` with
@@ -85,6 +91,7 @@ confirmed new ref an ordinary observation and prevents re-prompt loops.
 from __future__ import annotations
 
 import math
+import re
 import time
 from collections.abc import Iterable, Mapping
 from typing import Any, Callable, NamedTuple, Optional
@@ -204,6 +211,55 @@ _DELETE_PROVISIONAL = (
     "DELETE FROM ocr_observations WHERE section=? AND ref=? AND provisional=1"
 )
 
+#: Maximum number of distinct OCR texts kept in the unknown/ambiguous queue.
+UNKNOWN_QUEUE_LIMIT = 50
+#: Cell statuses that describe a text which could not be matched reliably.
+UNKNOWN_STATUSES = ("unknown", "ambiguous")
+_UNKNOWN_INDEX = "ocr_unknowns_section_last_seen"
+_UNKNOWN_COLUMNS = (
+    "section",
+    "text_key",
+    "raw_text",
+    "status",
+    "seen_count",
+    "session_count",
+    "first_seen",
+    "last_seen",
+    "last_session",
+)
+_SELECT_UNKNOWN = ", ".join(_UNKNOWN_COLUMNS)
+_CREATE_UNKNOWN_TABLE = """
+CREATE TABLE IF NOT EXISTS ocr_unknowns (
+    section TEXT NOT NULL,
+    text_key TEXT NOT NULL,
+    raw_text TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'unknown',
+    seen_count INTEGER NOT NULL DEFAULT 1,
+    session_count INTEGER NOT NULL DEFAULT 1,
+    first_seen REAL NOT NULL,
+    last_seen REAL NOT NULL,
+    last_session TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (section, text_key)
+)
+"""
+_CREATE_UNKNOWN_INDEX = (
+    "CREATE INDEX IF NOT EXISTS {index} "
+    "ON ocr_unknowns(section, last_seen)"
+).format(index=_UNKNOWN_INDEX)
+_INSERT_UNKNOWN = (
+    "INSERT INTO ocr_unknowns ({columns}) VALUES ({marks})".format(
+        columns=_SELECT_UNKNOWN, marks=", ".join("?" for _ in _UNKNOWN_COLUMNS)
+    )
+)
+_UPDATE_UNKNOWN = (
+    "UPDATE ocr_unknowns SET raw_text=?, status=?, seen_count=?, session_count=?, "
+    "last_seen=?, last_session=? WHERE section=? AND text_key=?"
+)
+_UNKNOWN_MIN_LEN = 3
+_UNKNOWN_MIN_LETTERS = 3
+_UNKNOWN_MAX_TEXT = 200
+_WS_RE = re.compile(r"\s+")
+
 
 class _Record(NamedTuple):
     """One strictly validated observation ready for the accumulator."""
@@ -289,6 +345,85 @@ def _decode(row: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
+def normalize_unknown_text(value: Any) -> str:
+    """Collapse OCR whitespace and bound the stored hint length."""
+    if not isinstance(value, str):
+        return ""
+    text = _WS_RE.sub(" ", value).strip()
+    if len(text) > _UNKNOWN_MAX_TEXT:
+        text = text[:_UNKNOWN_MAX_TEXT].rstrip()
+    return text
+
+
+def is_meaningful_unknown_text(text: Any) -> bool:
+    """Reject empty, numeric and short/punctuation-only OCR noise."""
+    if not isinstance(text, str) or len(text) < _UNKNOWN_MIN_LEN:
+        return False
+    letters = [ch.casefold() for ch in text if ch.isalpha()]
+    if len(letters) < _UNKNOWN_MIN_LETTERS or len(set(letters)) < 2:
+        return False
+    return True
+
+
+def _unknown_limit(limit: Any) -> int:
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError("limit: expected a positive integer")
+    return min(limit, UNKNOWN_QUEUE_LIMIT)
+
+
+def _unknown_field(cell: Any, name: str, default: Any = "") -> Any:
+    if isinstance(cell, Mapping):
+        return cell.get(name, default)
+    return getattr(cell, name, default)
+
+
+def collect_unknown_ocr_texts(
+    cells: Any, *, limit: int = UNKNOWN_QUEUE_LIMIT
+) -> list[dict[str, str]]:
+    """Return unique meaningful ``unknown``/``ambiguous`` OCR hints.
+
+    Only cells with one of those two statuses are considered; ``name`` is used
+    when the scanner parsed one, otherwise the raw ``text``.  Empty, numeric,
+    punctuation-only and short noise are skipped.  The result is de-duplicated
+    by ``casefold()`` text, preserves first-seen order and is capped at
+    ``limit`` (never above :data:`UNKNOWN_QUEUE_LIMIT`).  When the same text is
+    seen both ways, ``ambiguous`` wins as the more informative status.
+    """
+    limit_n = _unknown_limit(limit)
+    if isinstance(cells, (str, bytes, Mapping)):
+        return []
+    try:
+        items = list(cells)
+    except TypeError:
+        return []
+    out: list[dict[str, str]] = []
+    by_key: dict[str, dict[str, str]] = {}
+    for cell in items:
+        status = str(_unknown_field(cell, "status", "") or "").strip().lower()
+        if status not in UNKNOWN_STATUSES:
+            continue
+        name = _unknown_field(cell, "name", "")
+        raw = _unknown_field(cell, "text", "")
+        candidate = name if isinstance(name, str) and name.strip() else raw
+        text = normalize_unknown_text(
+            candidate if isinstance(candidate, str) else str(candidate or "")
+        )
+        if not is_meaningful_unknown_text(text):
+            continue
+        key = text.casefold()
+        existing = by_key.get(key)
+        if existing is not None:
+            if status == "ambiguous":
+                existing["status"] = "ambiguous"
+            continue
+        if len(out) >= limit_n:
+            break
+        entry = {"text": text, "status": status}
+        by_key[key] = entry
+        out.append(entry)
+    return out
+
+
 class OcrObservationStore:
     """Persistent accumulator for autonomous OCR inventory observations.
 
@@ -312,6 +447,8 @@ class OcrObservationStore:
         with self.db.transaction():
             self.db.execute(_CREATE_TABLE)
             self.db.execute(_CREATE_INDEX)
+            self.db.execute(_CREATE_UNKNOWN_TABLE)
+            self.db.execute(_CREATE_UNKNOWN_INDEX)
             # Older tables predate the provisional-new-item column: add it in
             # place (existing rows become ordinary, non-provisional evidence).
             columns = {
@@ -628,6 +765,133 @@ class OcrObservationStore:
                 self._apply_observation(record, ts=timestamp, session_id=session_id)
         return len(clean)
 
+    def record_unknown_cells(
+        self,
+        cells: Any,
+        *,
+        section: str = "stack",
+        ts: Any = None,
+        session_id: str = "",
+    ) -> int:
+        """Persist meaningful unknown/ambiguous OCR texts for manual mapping.
+
+        ``cells`` may be :class:`ScannedCell` objects or mappings with
+        ``status``/``name``/``text`` (see :func:`collect_unknown_ocr_texts`).
+        Duplicate texts (``casefold()`` key) inside one call are counted once.
+        A repeat increments ``seen_count`` and, for a new non-empty
+        ``session_id``, ``session_count``; ``first_seen`` is kept, the latest
+        ``raw_text``/``status``/``last_seen``/``last_session`` are stored and
+        ``ambiguous`` always wins over ``unknown``.  The section is bounded to
+        :data:`UNKNOWN_QUEUE_LIMIT` newest rows (oldest ``last_seen`` dropped).
+        These rows never become observations and never reach quantity/auto-add
+        selection.  One transaction; invalid input raises before any write.
+        Returns the number of unique incoming texts.
+        """
+        section = _require_nonempty_str(section, "section")
+        session_id = _require_str(session_id, "session_id")
+        timestamp = self._resolve_ts(ts)
+        items = collect_unknown_ocr_texts(cells, limit=UNKNOWN_QUEUE_LIMIT)
+        if not items:
+            return 0
+        with self.db.transaction():
+            for item in items:
+                text = item["text"]
+                key = text.casefold()
+                row = self.db.query_one(
+                    "SELECT * FROM ocr_unknowns WHERE section=? AND text_key=?",
+                    (section, key),
+                )
+                if row is None:
+                    self.db.execute(
+                        _INSERT_UNKNOWN,
+                        (
+                            section,
+                            key,
+                            text,
+                            item["status"],
+                            1,
+                            1,
+                            timestamp,
+                            timestamp,
+                            session_id,
+                        ),
+                    )
+                    continue
+                new_session = (
+                    session_id != ""
+                    and session_id != str(row.get("last_session") or "")
+                )
+                status = (
+                    "ambiguous"
+                    if "ambiguous"
+                    in (str(row.get("status") or ""), item["status"])
+                    else "unknown"
+                )
+                self.db.execute(
+                    _UPDATE_UNKNOWN,
+                    (
+                        text,
+                        status,
+                        int(row.get("seen_count") or 0) + 1,
+                        int(row.get("session_count") or 0) + (1 if new_session else 0),
+                        timestamp,
+                        session_id,
+                        section,
+                        key,
+                    ),
+                )
+            self._trim_unknowns(section)
+        return len(items)
+
+    def _trim_unknowns(self, section: str) -> None:
+        """Keep only the newest UNKNOWN_QUEUE_LIMIT rows of ``section``."""
+        keys = [
+            str(row.get("text_key") or "")
+            for row in self.db.query(
+                "SELECT text_key FROM ocr_unknowns WHERE section=? "
+                "ORDER BY last_seen DESC, text_key ASC",
+                (section,),
+            )
+        ]
+        for key in keys[UNKNOWN_QUEUE_LIMIT:]:
+            self.db.execute(
+                "DELETE FROM ocr_unknowns WHERE section=? AND text_key=?",
+                (section, key),
+            )
+
+    def dismiss_unknowns(
+        self, texts: Iterable[str], *, section: str = "stack"
+    ) -> int:
+        """Delete queued hints the user mapped/dismissed; returns rows deleted.
+
+        Input texts are normalized like the queue key (whitespace collapsed,
+        ``casefold()``); only the unknown queue is touched.
+        """
+        section = _require_nonempty_str(section, "section")
+        if isinstance(texts, (str, bytes, Mapping)):
+            raise ValueError("texts: expected an iterable of strings")
+        try:
+            items = list(texts)
+        except TypeError:
+            raise ValueError("texts: expected an iterable of strings") from None
+        clean: list[str] = []
+        for index, text in enumerate(items):
+            clean.append(
+                normalize_unknown_text(
+                    _require_nonempty_str(text, "texts[%d]" % index)
+                ).casefold()
+            )
+        if not clean:
+            return 0
+        deleted = 0
+        with self.db.transaction():
+            for key in clean:
+                deleted += self.db.execute(
+                    "DELETE FROM ocr_unknowns WHERE section=? AND text_key=?",
+                    (section, key),
+                )
+        return deleted
+
     def confirm_applied(
         self,
         targets: Mapping[str, int],
@@ -739,6 +1003,51 @@ class OcrObservationStore:
                 "ORDER BY section, ref, rank".format(columns=_SELECT)
             )
         return [_decode(row) for row in rows]
+
+    def unknowns(
+        self, section: Optional[str] = None, *, limit: int = UNKNOWN_QUEUE_LIMIT
+    ) -> list[dict[str, Any]]:
+        """Decoded queued OCR hints, newest first, capped at the queue limit."""
+        limit_n = _unknown_limit(limit)
+        if section is not None:
+            section = _require_nonempty_str(section, "section")
+            rows = self.db.query(
+                "SELECT {columns} FROM ocr_unknowns WHERE section=? "
+                "ORDER BY last_seen DESC, text_key ASC LIMIT ?".format(
+                    columns=_SELECT_UNKNOWN
+                ),
+                (section, limit_n),
+            )
+        else:
+            rows = self.db.query(
+                "SELECT {columns} FROM ocr_unknowns "
+                "ORDER BY last_seen DESC, text_key ASC LIMIT ?".format(
+                    columns=_SELECT_UNKNOWN
+                ),
+                (limit_n,),
+            )
+        return [dict(row) for row in rows]
+
+    def unknown_count(self, section: Optional[str] = None) -> int:
+        """Number of queued unknown/ambiguous OCR hints (bounded queue)."""
+        if section is None:
+            row = self.db.query_one("SELECT COUNT(*) AS n FROM ocr_unknowns")
+        else:
+            section = _require_nonempty_str(section, "section")
+            row = self.db.query_one(
+                "SELECT COUNT(*) AS n FROM ocr_unknowns WHERE section=?", (section,)
+            )
+        return int((row or {}).get("n") or 0)
+
+    def clear_unknowns(self, section: Optional[str] = None) -> int:
+        """Delete queued OCR hints (all, or one section); reset/test helper."""
+        if section is None:
+            sql, params = "DELETE FROM ocr_unknowns", ()
+        else:
+            section = _require_nonempty_str(section, "section")
+            sql, params = "DELETE FROM ocr_unknowns WHERE section=?", (section,)
+        with self.db.transaction():
+            return self.db.execute(sql, params)
 
     def summary(
         self,

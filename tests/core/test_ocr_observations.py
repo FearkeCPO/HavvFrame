@@ -15,8 +15,13 @@ from havvframe.inventory.ocr_observations import (
     ICON_SOURCE,
     LEGACY_SOURCE,
     PRESENCE_SOURCE,
+    UNKNOWN_QUEUE_LIMIT,
     OcrObservationStore,
+    collect_unknown_ocr_texts,
+    is_meaningful_unknown_text,
+    normalize_unknown_text,
 )
+from havvframe.vision.inventory_scan import ScannedCell
 
 A = "/Lotus/Types/Items/MiscItems/Kuva"
 B = "/Lotus/Types/Items/MiscItems/Credits"
@@ -2004,3 +2009,226 @@ def test_legacy_provisional_evidence_is_invalidated_once_and_ocr_counts_restart(
         == 1
     )
     reopened_db.close()
+
+
+# --------------------------------------------------------------------------- unknown/ambiguous OCR queue
+def _unknown_cell(text: str, status: str = "unknown", **extra):
+    data = {"status": status, "text": text}
+    data.update(extra)
+    return data
+
+
+def _unknown_store(db, clock=lambda: 100.0):
+    return OcrObservationStore(db, clock=clock)
+
+
+def test_unknown_collect_keeps_only_meaningful_unknown_and_ambiguous_texts():
+    cells = [
+        _unknown_cell("Совпавший предмет", "matched"),
+        _unknown_cell("Пустой текст", "empty"),
+        _unknown_cell("Ошибка OCR", "error"),
+        _unknown_cell("   \n\t  ", "unknown"),
+        _unknown_cell("123456", "unknown"),
+        _unknown_cell("x3", "unknown"),
+        _unknown_cell("1 234", "ambiguous"),
+        _unknown_cell("...???", "unknown"),
+        _unknown_cell("аб", "unknown"),
+        _unknown_cell("аааа", "unknown"),
+        _unknown_cell("Новый чертёж Прайм", "unknown"),
+        _unknown_cell("Возможный предмет", "ambiguous"),
+        _unknown_cell("новый   ЧЕРТЁЖ прайм", "ambiguous"),
+        _unknown_cell("", "unknown", name="Только имя"),
+        _unknown_cell("Полный текст 5", "unknown", name="Имя из ячейки"),
+    ]
+    out = collect_unknown_ocr_texts(cells)
+    assert [entry["text"] for entry in out] == [
+        "Новый чертёж Прайм",
+        "Возможный предмет",
+        "Только имя",
+        "Имя из ячейки",
+    ]
+    # A later ambiguous sighting upgrades the same casefolded text.
+    assert out[0]["status"] == "ambiguous"
+    assert out[1]["status"] == "ambiguous"
+    assert out[2]["status"] == "unknown"
+
+
+def test_unknown_collect_limit_bounds_unique_entries_and_accepts_scanned_cells():
+    cells = [
+        _unknown_cell("Предмет один", "unknown"),
+        _unknown_cell("Предмет два", "unknown"),
+        _unknown_cell("ПРЕДМЕТ ОДИН", "unknown"),
+        _unknown_cell("Предмет три", "ambiguous"),
+    ]
+    out = collect_unknown_ocr_texts(cells, limit=2)
+    assert [entry["text"] for entry in out] == ["Предмет один", "Предмет два"]
+    assert len(collect_unknown_ocr_texts(cells, limit=1000)) == 3
+    cell = ScannedCell(
+        index=0, box=(0, 0, 1, 1), status="ambiguous", text="Сырой текст",
+        name="Разобранное имя", alternatives=(("ref:a", 80.0),)
+    )
+    assert collect_unknown_ocr_texts([cell]) == [
+        {"text": "Разобранное имя", "status": "ambiguous"}
+    ]
+    assert collect_unknown_ocr_texts("не итерируем как символы") == []
+    assert collect_unknown_ocr_texts(None) == []
+
+
+def test_unknown_text_helpers_normalize_whitespace_and_reject_short_noise():
+    assert normalize_unknown_text("  Новый\n\tпредмет  ") == "Новый предмет"
+    assert normalize_unknown_text(None) == ""
+    assert normalize_unknown_text("а" * 500)
+    assert len(normalize_unknown_text("а" * 500)) <= 200
+    assert is_meaningful_unknown_text("Новый предмет")
+    assert not is_meaningful_unknown_text("12 345")
+    assert not is_meaningful_unknown_text("аб")
+    assert not is_meaningful_unknown_text("!?..")
+
+
+def test_unknown_queue_persists_bounded_rows_across_reopen(tmp_path, catalog_path):
+    path = tmp_path / "unknowns.sqlite"
+    db = Database(path, catalog_path=catalog_path)
+    try:
+        store = _unknown_store(db)
+        info = db.query("PRAGMA table_info(ocr_unknowns)")
+        assert [col["name"] for col in info] == [
+            "section",
+            "text_key",
+            "raw_text",
+            "status",
+            "seen_count",
+            "session_count",
+            "first_seen",
+            "last_seen",
+            "last_session",
+        ]
+        pk = [c["name"] for c in sorted((c for c in info if c["pk"]), key=lambda c: c["pk"])]
+        assert pk == ["section", "text_key"]
+        assert store.record_unknown_cells(
+            [
+                _unknown_cell("Новый чертёж", "unknown"),
+                _unknown_cell("Спорный предмет", "ambiguous"),
+            ],
+            section="stack",
+            ts=10.0,
+            session_id="s1",
+        ) == 2
+        # ensure_schema on the same database is idempotent and keeps the queue.
+        assert _unknown_store(db).unknown_count("stack") == 2
+        assert store.observations("stack") == []
+        assert store.summary({}, section="stack")["total"] == 0
+        assert store.auto_apply_targets(
+            {}, session_id="s1", section="stack"
+        ) == {}
+        assert store.auto_add_targets(
+            {}, session_id="s1", allowed_refs=["ref:a"], section="stack"
+        ) == {}
+        rows = store.unknowns("stack")
+        assert {row["raw_text"] for row in rows} == {
+            "Новый чертёж",
+            "Спорный предмет",
+        }
+        first = next(row for row in rows if row["raw_text"] == "Новый чертёж")
+        assert first["status"] == "unknown"
+        assert first["seen_count"] == 1 and first["session_count"] == 1
+        assert first["first_seen"] == 10.0 and first["last_seen"] == 10.0
+        assert first["last_session"] == "s1"
+    finally:
+        db.close()
+    reopened = Database(path, catalog_path=catalog_path)
+    try:
+        store = OcrObservationStore(reopened)
+        rows = store.unknowns("stack")
+        assert len(rows) == 2
+        assert store.unknown_count("stack") == 2
+        assert store.observations("stack") == []
+    finally:
+        reopened.close()
+
+
+def test_unknown_queue_repeat_upgrades_status_counts_sessions_and_keeps_first_seen(
+    tmp_path, catalog_path
+):
+    db = Database(tmp_path / "repeat.sqlite", catalog_path=catalog_path)
+    try:
+        store = _unknown_store(db)
+        store.record_unknown_cells(
+            [_unknown_cell("Новый предмет", "unknown")], ts=10.0, session_id="s1"
+        )
+        store.record_unknown_cells(
+            [
+                _unknown_cell("новый   ПРЕДМЕТ", "unknown"),
+                _unknown_cell("НОВЫЙ ПРЕДМЕТ", "unknown"),  # duplicate in one frame
+            ],
+            ts=20.0,
+            session_id="s1",
+        )
+        row = store.unknowns("stack")[0]
+        assert row["seen_count"] == 2  # one increment per call/frame
+        assert row["session_count"] == 1
+        assert row["first_seen"] == 10.0 and row["last_seen"] == 20.0
+        store.record_unknown_cells(
+            [_unknown_cell("Новый предмет", "ambiguous")], ts=30.0, session_id="s2"
+        )
+        row = store.unknowns("stack")[0]
+        assert row["status"] == "ambiguous"
+        assert row["seen_count"] == 3 and row["session_count"] == 2
+        assert row["first_seen"] == 10.0 and row["last_seen"] == 30.0
+        # Unknown never downgrades an already ambiguous text.
+        store.record_unknown_cells(
+            [_unknown_cell("Новый предмет", "unknown")], ts=40.0, session_id="s3"
+        )
+        row = store.unknowns("stack")[0]
+        assert row["status"] == "ambiguous"
+        assert row["session_count"] == 3
+    finally:
+        db.close()
+
+
+def test_unknown_queue_is_bounded_to_newest_unique_entries(tmp_path, catalog_path):
+    db = Database(tmp_path / "cap.sqlite", catalog_path=catalog_path)
+    try:
+        store = _unknown_store(db)
+        old = [_unknown_cell("Старый текст %03d" % i, "unknown") for i in range(40)]
+        new = [_unknown_cell("Новый текст %03d" % i, "unknown") for i in range(30)]
+        assert store.record_unknown_cells(old, ts=10.0) == 40
+        assert store.record_unknown_cells(new, ts=20.0) == 30
+        rows = store.unknowns("stack", limit=1000)
+        assert len(rows) == UNKNOWN_QUEUE_LIMIT
+        assert store.unknown_count("stack") == UNKNOWN_QUEUE_LIMIT
+        texts = {row["raw_text"] for row in rows}
+        assert {entry["text"] for entry in new} <= texts
+        assert "Старый текст 039" not in texts
+        assert all(row["last_seen"] == 20.0 for row in rows[:30])
+    finally:
+        db.close()
+
+
+def test_dismiss_unknowns_deletes_only_matching_queue_rows(tmp_path, catalog_path):
+    db = Database(tmp_path / "dismiss.sqlite", catalog_path=catalog_path)
+    try:
+        store = _unknown_store(db)
+        store.record_observation(
+            "stack", "ref:a", 3, ts=10.0, session_id="s1", raw_name="owned"
+        )
+        store.record_unknown_cells(
+            [
+                _unknown_cell("Новый чертёж", "unknown"),
+                _unknown_cell("Спорный предмет", "ambiguous"),
+            ],
+            ts=10.0,
+            section="stack",
+        )
+        assert store.dismiss_unknowns(["  новый   ЧЕРТЁЖ "], section="stack") == 1
+        assert [row["raw_text"] for row in store.unknowns("stack")] == [
+            "Спорный предмет"
+        ]
+        assert store.unknown_count("stack") == 1
+        # The ordinary observation is untouched and unknown rows never appear in it.
+        assert [row["ref"] for row in store.observations("stack")] == ["ref:a"]
+        assert store.dismiss_unknowns([], section="stack") == 0
+        assert store.clear_unknowns("stack") == 1
+        assert store.unknown_count("stack") == 0
+        assert store.observations("stack")[0]["ref"] == "ref:a"
+    finally:
+        db.close()
