@@ -14,6 +14,7 @@ from havvframe.app import HavvFrameApp
 from havvframe.core.config import AppConfig
 from havvframe.core.models import InventorySnapshot
 from havvframe.vision.inventory_scan import (
+    MAX_SCAN_CANDIDATES,
     InventoryGridGeometry,
     InventoryScanResult,
     ScanSuggestion,
@@ -556,7 +557,10 @@ def test_scan_is_refused_outside_ledgerx_or_with_invalid_candidates(
         [{"ref": "r", "name": "n", "section": "equip"}],
         [{"ref": "", "name": "n"}],
         [{"ref": "r", "name": "n"}, {"ref": "r", "name": "n"}],
-        [{"ref": f"r{i}", "name": f"n{i}"} for i in range(2001)],
+        [
+            {"ref": f"r{i}", "name": f"n{i}"}
+            for i in range(MAX_SCAN_CANDIDATES + 1)
+        ],
     ]
     other = _app("alecaframe")
     try:

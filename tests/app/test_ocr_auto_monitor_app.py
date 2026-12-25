@@ -929,8 +929,10 @@ def test_settings_ocr_auto_monitor_toggle_persists_syncs_and_is_ledgerx_only(
         app.shutdown()
 
 
-# --------------------------------------------------------------------------- unseen Prime discovery
+# --------------------------------------------------------------------------- unseen registry discovery
 def test_monitor_candidates_include_unseen_wyrm_prime_blueprint(temp_data_dir, qapp):
+    from havvframe.core.game_items import get_game_items
+    from havvframe.inventory.normalizer import is_registry_stack_item
     from havvframe.vision.inventory_scan import match_stack_name
 
     app = _app(temp_data_dir, monitor=False)
@@ -941,6 +943,7 @@ def test_monitor_candidates_include_unseen_wyrm_prime_blueprint(temp_data_dir, q
         assert len(by_ref) == len(candidates) <= MAX_SCAN_CANDIDATES
         wyrm = by_ref[REF_WYRM]
         assert wyrm.unseen is True
+        # WFM Prime display names/aliases remain the established ones.
         assert wyrm.name == "Вирм Прайм (Чертеж)"
         assert "Wyrm Prime Blueprint" in wyrm.aliases
         assert "чертеж вирм прайм" in wyrm.aliases
@@ -949,28 +952,284 @@ def test_monitor_candidates_include_unseen_wyrm_prime_blueprint(temp_data_dir, q
         # Existing owned candidate keeps its old name/aliases/unseen=False.
         owned = by_ref[REF_A]
         assert owned.unseen is False and owned.aliases == () and owned.name == "OcrMonA"
-        # The extra pool is restricted to the two Prime categories only.
+        # The discovery pool is the full conservative registry, not only Prime.
         unseen_refs = [c.ref for c in candidates if c.unseen]
-        assert REF_WYRM in unseen_refs and unseen_refs
+        assert REF_WYRM in unseen_refs
         assert REF_A not in unseen_refs
-        for start in range(0, len(unseen_refs), 400):
-            chunk = unseen_refs[start:start + 400]
-            marks = ",".join("?" * len(chunk))
-            rows = app.db.query(
-                "SELECT game_ref, category FROM items "
-                f"WHERE game_ref IN ({marks})",
-                tuple(chunk),
-            )
-            assert len(rows) == len(chunk)
-            assert {str(row["category"]) for row in rows} <= {
-                "prime_blueprint", "prime_part"
-            }
-        excluded = app.db.query_one(
-            "SELECT game_ref FROM items WHERE category NOT IN "
-            "('prime_blueprint', 'prime_part') AND game_ref IS NOT NULL "
-            "AND game_ref != '' LIMIT 1"
+        assert len(unseen_refs) == 3282
+        registry_refs = {
+            record.normalized_ref
+            for record in get_game_items()
+            if is_registry_stack_item(record)
+        }
+        assert set(unseen_refs) == registry_refs
+        # Registry-only stack items (not in the WFM DB) are in the pool too.
+        for ref in (
+            "/Lotus/Types/Items/MiscItems/Forma",
+            "/Lotus/Types/Items/MiscItems/Kuva",
+            "/Lotus/Types/Items/MiscItems/OrokinCell",
+            "/Lotus/Types/Recipes/WarframeRecipes/AshChassisComponent",
+        ):
+            assert ref in by_ref and by_ref[ref].unseen is True
+        assert "/Lotus/StoreItems/Types/Items/MiscItems/Forma" not in by_ref
+        # Non-stack registry collections/types are never candidates.
+        for ref in (
+            "/Lotus/Powersuits/Alchemist/Alchemist",
+            "/Lotus/Powersuits/Alchemist/AlchemistPassiveAugmentCard",
+            "/Lotus/Upgrades/CosmeticEnhancers/Defensive/ArmourOnDamage",
+            "/Lotus/Types/Game/Projections/T0VoidProjection",
+            "/Lotus/Weapons/Cephalon/Primary/CephPrimary/CephPrimary",
+            "/Lotus/Types/Items/MiscItems/PhotoboothTile",
+            "/Lotus/Types/Challenges/Seasons/Daily/SeasonDailyAimGlide",
+            "/Lotus/Types/Items/ShipFeatureItems/AdvancedOrdisFeatureItem",
+            "/Lotus/Powersuits/Berserker/BerserkerMelee",
+            "/Lotus/Upgrades/Mods/FusionBundles/AlertFusionBundleLarge",
+        ):
+            assert ref not in by_ref
+    finally:
+        app.shutdown()
+
+
+def test_monitor_registry_candidates_aliases_are_merged_and_allowed_refs_match(
+    temp_data_dir, qapp
+):
+    from havvframe.app import _registry_stack_catalog_rows
+    from havvframe.vision.inventory_scan import match_stack_name
+
+    app = _app(temp_data_dir, monitor=False)
+    _seed(app, {REF_A: 2})
+    try:
+        before_items = app.db.query(
+            "SELECT game_ref, ru_name, en_name, category, is_blueprint "
+            "FROM items ORDER BY game_ref"
         )
-        assert excluded and excluded["game_ref"] not in unseen_refs
+        registry_rows = _registry_stack_catalog_rows()
+        assert len(registry_rows) == 3282
+        # 18331 aliases on the canonical records + 2 StoreItems-only spellings.
+        assert sum(len(row["aliases"]) for row in registry_rows) == 18333
+        candidates = app._build_ocr_monitor_candidates({REF_A: 2})
+        by_ref = {c.ref: c for c in candidates}
+        assert len(candidates) == 1 + 3282 <= MAX_SCAN_CANDIDATES
+        assert MAX_SCAN_CANDIDATES >= 6000
+        # Canonical StoreItems dedupe + merged aliases.
+        forma = by_ref["/Lotus/Types/Items/MiscItems/Forma"]
+        assert forma.name == "Форма" and forma.unseen is True
+        assert "форма" in forma.aliases and "forma" in forma.aliases
+        assert "/Lotus/StoreItems/Types/Items/MiscItems/Forma" not in by_ref
+        kuva = by_ref["/Lotus/Types/Items/MiscItems/Kuva"]
+        assert kuva.name == "Кува"
+        assert "кува" in kuva.aliases and "kuva" in kuva.aliases
+        assert "/Lotus/StoreItems/Types/Items/MiscItems/Kuva" not in by_ref
+        orofusex_ref = "/Lotus/Types/Items/FusionTreasures/OroFusexF"
+        orofusex = by_ref[orofusex_ref]
+        assert orofusex.name == "Скульптура Аятан: Анаса"
+        assert "orofusexf" in orofusex.aliases
+        assert "ayatan anasa sculpture" in orofusex.aliases
+        assert "/Lotus/StoreItems/Types/Items/FusionTreasures/OroFusexF" not in by_ref
+        unlocker = by_ref["/Lotus/Types/Items/MiscItems/UtilityUnlocker"]
+        assert "utilityunlocker" in unlocker.aliases
+        assert "exilus warframe adapter" in unlocker.aliases
+        assert "/Lotus/StoreItems/Types/Items/MiscItems/UtilityUnlocker" not in by_ref
+        # Ambiguous generic aliases never pick a component.
+        for ambiguous in ("Каркас", "Система", "Форма"):
+            match = match_stack_name(ambiguous, candidates)
+            assert match.status == "ambiguous" and match.ref is None, ambiguous
+        ash_chassis = "/Lotus/Types/Recipes/WarframeRecipes/AshChassisComponent"
+        for text in ("Чертёж: Эш: Каркас", "Ash Chassis", "Эш Каркас"):
+            match = match_stack_name(text, candidates)
+            assert match.status == "matched" and match.ref == ash_chassis, text
+        match = match_stack_name("Кува", candidates)
+        assert match.status == "matched"
+        assert match.ref == "/Lotus/Types/Items/MiscItems/Kuva"
+        # allowed_refs is exactly the registry candidate universe.
+        allowed = app._ocr_auto_add_allowed_refs()
+        assert len(allowed) == 3282
+        assert allowed == {c.ref for c in candidates if c.unseen}
+        for ref in (
+            forma.ref, kuva.ref, ash_chassis,
+            "/Lotus/Types/Items/MiscItems/OrokinCell", REF_WYRM,
+        ):
+            assert ref in allowed
+        for ref in (
+            "/Lotus/Powersuits/Alchemist/Alchemist",
+            "/Lotus/Powersuits/Alchemist/AlchemistPassiveAugmentCard",
+            "/Lotus/Upgrades/CosmeticEnhancers/Defensive/ArmourOnDamage",
+            "/Lotus/Types/Game/Projections/T0VoidProjection",
+            "/Lotus/Weapons/Cephalon/Primary/CephPrimary/CephPrimary",
+            "/Lotus/Types/Items/MiscItems/PhotoboothTile",
+            "/Lotus/Types/Challenges/Seasons/Daily/SeasonDailyCompleteMissionPrimary",
+            "/Lotus/Types/Items/ShipFeatureItems/AdvancedOrdisFeatureItem",
+            "/Lotus/Powersuits/Berserker/BerserkerMelee",
+            "/Lotus/Upgrades/Mods/FusionBundles/AlertFusionBundleLarge",
+        ):
+            assert ref not in allowed
+        # The WFM catalog table is untouched: the registry is a read-only
+        # search/candidate source and Forma stays absent from the local DB.
+        after_items = app.db.query(
+            "SELECT game_ref, ru_name, en_name, category, is_blueprint "
+            "FROM items ORDER BY game_ref"
+        )
+        assert after_items == before_items
+        assert app.db.query_one(
+            "SELECT game_ref FROM items WHERE game_ref = ?",
+            ("/Lotus/Types/Items/MiscItems/Forma",),
+        ) is None
+    finally:
+        app.shutdown()
+
+
+def test_monitor_owned_registry_item_keeps_prior_name_and_aliases_without_duplicate(
+    temp_data_dir, qapp
+):
+    app = _app(temp_data_dir, monitor=False)
+    cell = "/Lotus/Types/Items/MiscItems/OrokinCell"
+    _seed(app, {REF_A: 2, cell: 7})
+    try:
+        candidates = app._build_ocr_monitor_candidates({REF_A: 2, cell: 7})
+        by_ref = {c.ref: c for c in candidates}
+        assert len(candidates) == 1 + 1 + 3281
+        assert [c.ref for c in candidates[:2]] == [REF_A, cell]
+        owned = by_ref[cell]
+        assert owned.unseen is False
+        # Owned rows keep exactly the old WFM-catalog-derived shape: a
+        # registry-only item stays with its ref-basename fallback and no
+        # registry aliases, so generic aliases cannot alter owned matching.
+        assert owned.name == "OrokinCell"
+        assert owned.aliases == ()
+        assert cell not in {c.ref for c in candidates if c.unseen}
+        # A StoreItems spelling of an owned ref dedupes by normalized ref.
+        store_cell = "/Lotus/StoreItems/Types/Items/MiscItems/OrokinCell"
+        candidates2 = app._build_ocr_monitor_candidates({store_cell: 3})
+        by_ref2 = {c.ref: c for c in candidates2}
+        assert store_cell in by_ref2 and by_ref2[store_cell].unseen is False
+        assert by_ref2[store_cell].aliases == ()
+        assert cell not in by_ref2
+        assert len(candidates2) == 1 + 3281
+    finally:
+        app.shutdown()
+
+
+def test_monitor_auto_adds_non_prime_registry_stack_item_after_two_sessions(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    _seed(app, {REF_A: 2})
+    _install_idle_worker(monkeypatch)
+    ref = "/Lotus/Types/Items/MiscItems/OrokinCell"
+    try:
+        assert ref in app._ocr_auto_add_allowed_refs()
+        for session in range(2):
+            _open_monitor(app)
+            status = app.ocr_monitor_status()
+            app._handle_ocr_monitor_frame(
+                status["token"],
+                _presence_result(
+                    ref,
+                    name="Элемент питания Орокин",
+                    ocr_name="Элемент питания Орокин",
+                ),
+            )
+            qapp.processEvents()
+            _close_monitor(app)
+            qapp.processEvents()
+            if session == 0:
+                assert app.ledger.state()["stack"] == {REF_A: 2}
+                assert app.ocr_monitor_status()["last_auto_added"] == 0
+            else:
+                assert app.ledger.state()["stack"] == {REF_A: 2, ref: 1}
+                status = app.ocr_monitor_status()
+                assert status["last_auto_added"] == 1
+                assert status["last_auto_targets"] == {ref: 1}
+        row = {r["ref"]: r for r in app.ocr_store.observations("stack")}[ref]
+        assert row["qty"] == 1 and row["provisional"] == 0
+    finally:
+        app.shutdown()
+
+
+def test_monitor_candidates_fall_back_to_wfm_prime_rows_without_registry(
+    temp_data_dir, qapp, monkeypatch
+):
+    import havvframe.app as app_module
+    from havvframe.vision.inventory_scan import match_stack_name
+
+    app = _app(temp_data_dir, monitor=False)
+    _seed(app, {REF_A: 2})
+    try:
+        prime_refs = {
+            str(row["game_ref"]) for row in app._prime_stack_catalog_rows()
+        }
+        assert REF_WYRM in prime_refs
+
+        def broken_registry():
+            raise RuntimeError("registry missing")
+
+        monkeypatch.setattr(app_module, "get_game_items", broken_registry)
+        candidates = app._build_ocr_monitor_candidates({REF_A: 2})
+        by_ref = {c.ref: c for c in candidates}
+        unseen = [c.ref for c in candidates if c.unseen]
+        assert set(unseen) == prime_refs
+        assert REF_WYRM in by_ref and by_ref[REF_WYRM].unseen is True
+        assert by_ref[REF_WYRM].name == "Вирм Прайм (Чертеж)"
+        assert "/Lotus/Types/Items/MiscItems/Forma" not in by_ref
+        match = match_stack_name("Чертёж: Вирм Прайм", candidates)
+        assert match.status == "matched" and match.ref == REF_WYRM
+        assert app._ocr_auto_add_allowed_refs() == prime_refs
+        # Search keeps working from the WFM catalog when the registry is absent.
+        hits = app.stack_reconcile_search("Кува", limit=20)
+        assert any(r["ref"] == "/Lotus/Types/Items/MiscItems/Kuva" for r in hits)
+        assert all(r["ref"] for r in hits)
+    finally:
+        app.shutdown()
+
+
+def test_monitor_allowed_refs_are_bounded_by_the_capped_session_universe(
+    temp_data_dir, qapp, monkeypatch
+):
+    app = _app(temp_data_dir, monitor=True)
+    # Enough owned external rows that the unseen registry pool is capped.
+    capped_unseen = 3000
+    owned_count = MAX_SCAN_CANDIDATES - capped_unseen
+    owned = {
+        f"/Lotus/Types/Items/MiscItems/OwnedExternal{i}": 1
+        for i in range(owned_count)
+    }
+    _seed(app, owned)
+    _install_idle_worker(monkeypatch)
+    try:
+        catalog = app._ocr_stack_catalog_rows()
+        assert len(catalog) == 3282
+        assert len(catalog) > capped_unseen
+        expected = {row["game_ref"] for row in catalog[:capped_unseen]}
+        dropped = catalog[capped_unseen]["game_ref"]
+        # The helper re-runs the same capped candidate pool from the token rows.
+        allowed = app._ocr_auto_add_allowed_refs(owned)
+        assert allowed == expected
+        assert dropped not in allowed
+        for session in range(2):
+            if not app.ocr_monitor_status().get("active"):
+                _open_monitor(app)
+            status = app.ocr_monitor_status()
+            assert app._ocr_monitor_unseen_refs is not None
+            assert app._ocr_monitor_unseen_refs == expected
+            assert dropped not in app._ocr_monitor_unseen_refs
+            app._handle_ocr_monitor_frame(
+                status["token"],
+                _presence_result(
+                    dropped,
+                    name=dropped.rsplit("/", 1)[-1],
+                    ocr_name=dropped.rsplit("/", 1)[-1],
+                ),
+            )
+            qapp.processEvents()
+            _close_monitor(app)
+            qapp.processEvents()
+            assert dropped not in app.ledger.state()["stack"]
+        assert app.ledger.state()["stack"] == owned
+        assert app.ocr_monitor_status()["last_auto_added"] == 0
+        # The provisional sighting remains for the later unknown-item dialog.
+        rows = {r["ref"]: r for r in app.ocr_store.observations("stack")}
+        assert rows[dropped]["provisional"] == 1
+        assert rows[dropped]["seen_sessions"] == 2
     finally:
         app.shutdown()
 
@@ -1165,8 +1424,8 @@ def test_monitor_does_not_auto_add_one_session_or_disallowed_new_item(
         qapp.processEvents()
         assert app.ledger.state()["stack"] == {REF_A: 2}
         assert app.ocr_monitor_status()["last_auto_added"] == 0
-        # A ref outside the Prime catalog universe is never auto-added, even
-        # after two clean fresh sessions with a measured quantity.
+        # A ref outside the registry/Prime discovery universe is never
+        # auto-added, even after two clean sessions with a measured quantity.
         for _ in range(2):
             _open_monitor(app)
             status = app.ocr_monitor_status()

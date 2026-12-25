@@ -123,6 +123,97 @@ def test_controller_search_ru_en_min_length_and_mode_gate(app):
     assert app.stack_reconcile_open() is None
 
 
+def test_controller_search_includes_full_registry_with_wfm_priority(app):
+    from havvframe.core.catalog import normalize_game_ref
+
+    forma = "/Lotus/Types/Items/MiscItems/Forma"
+    ash_chassis = "/Lotus/Types/Recipes/WarframeRecipes/AshChassisComponent"
+    kuva = "/Lotus/Types/Items/MiscItems/Kuva"
+    before_items = app.db.query(
+        "SELECT game_ref, ru_name, en_name, category, is_blueprint "
+        "FROM items ORDER BY game_ref"
+    )
+    wfm_refs = {normalize_game_ref(str(row["game_ref"])) for row in before_items}
+    # Registry-only items are absent from the WFM items table but searchable.
+    assert app.db.query_one(
+        "SELECT game_ref FROM items WHERE game_ref = ?", (forma,)
+    ) is None
+    assert app.db.query_one(
+        "SELECT game_ref FROM items WHERE game_ref = ?", (ash_chassis,)
+    ) is None
+    hits = app.stack_reconcile_search("Форма", limit=50)
+    by_ref = {r["ref"]: r for r in hits}
+    assert len(by_ref) == len(hits)  # no duplicate refs in the union
+    assert forma in by_ref
+    assert by_ref[forma]["name"] == "Форма"
+    assert by_ref[forma]["en_name"] == "Forma"
+    assert by_ref[forma]["category"] == "Equipment Adapter"
+    assert "/Lotus/StoreItems/Types/Items/MiscItems/Forma" not in by_ref
+    assert all({"ref", "name", "en_name", "category"} <= set(r) for r in hits)
+    # Alias-only RU/EN queries reach the registry (WFM has no such raw names).
+    for query in ("Ash Chassis", "Эш Каркас"):
+        found = app.stack_reconcile_search(query, limit=20)
+        ash = next((r for r in found if r["ref"] == ash_chassis), None)
+        assert ash is not None, query
+        assert ash["name"] == "Каркас" and ash["en_name"] == "Chassis"
+        assert ash["category"] == "Components"
+    # WFM entry wins (and is not duplicated) for a known item.
+    wfm = app.db.query_one(
+        "SELECT game_ref, ru_name, en_name, category FROM items WHERE game_ref = ?",
+        (kuva,),
+    )
+    assert wfm and wfm["en_name"]
+    hits = app.stack_reconcile_search("Кува", limit=50)
+    matching = [r for r in hits if normalize_game_ref(r["ref"]) == kuva]
+    assert len(matching) == 1
+    assert matching[0]["ref"] == kuva
+    assert matching[0]["name"] == wfm["ru_name"]
+    assert matching[0]["en_name"] == wfm["en_name"]
+    assert matching[0]["category"] == wfm["category"]
+    # The union still honors the requested limit without duplicate refs.
+    broad = app.stack_reconcile_search("каркас", limit=10)
+    assert len(broad) == 10
+    assert len({normalize_game_ref(r["ref"]) for r in broad}) == len(broad)
+    assert app.stack_reconcile_search("а", limit=50) == []
+    # Registry results are restricted to conservative stack items BEFORE the
+    # output limit; non-stack registry-only matches never leak.
+    from havvframe.core.game_items import get_game_items
+    from havvframe.inventory.normalizer import is_registry_stack_item
+
+    registry = get_game_items()
+    # "Photobooth"/"Dangerroom" match only registry non-stack junk (WFM: none).
+    assert app.ledger_search_items("Photobooth", 20) == []
+    assert app.ledger_search_items("Dangerroom", 20) == []
+    assert app.stack_reconcile_search("Photobooth", limit=50) == []
+    assert app.stack_reconcile_search("Dangerroom", limit=50) == []
+    # "Prex" has several non-stack registry refs and one stack blueprint.
+    assert app.ledger_search_items("Prex", 20) == []
+    prex_hits = app.stack_reconcile_search("Prex", limit=50)
+    assert prex_hits
+    for row in prex_hits:
+        record = registry.get(row["ref"])
+        assert record is not None and is_registry_stack_item(record), row["ref"]
+    # Broad queries with dozens of non-stack registry hits still return stack
+    # items; registry-only rows must pass the selector (WFM rows are legacy).
+    for query in ("Кува", "Axi A2"):
+        for row in app.stack_reconcile_search(query, limit=50):
+            if normalize_game_ref(row["ref"]) in wfm_refs:
+                continue
+            record = registry.get(row["ref"])
+            assert record is not None
+            assert is_registry_stack_item(record), row["ref"]
+    # "Axi A2" registry-only hits are all non-stack relics, so only the
+    # pre-existing WFM relic rows remain and the limit is filled correctly.
+    axi_hits = app.stack_reconcile_search("Axi A2", limit=50)
+    assert axi_hits
+    assert all(normalize_game_ref(row["ref"]) in wfm_refs for row in axi_hits)
+    # Searching never writes to the WFM catalog.
+    assert app.db.query(
+        "SELECT game_ref, ru_name, en_name, category, is_blueprint "
+        "FROM items ORDER BY game_ref"
+    ) == before_items
+
+
 def test_controller_conflict_is_atomic_and_new_token_succeeds(app):
     prime = _prime(app)
     ref = prime["game_ref"]

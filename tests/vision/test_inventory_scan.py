@@ -427,6 +427,37 @@ def test_candidate_validation_and_coercion():
         match_stack_name("x", [StackCandidate("r", "n", section="equip")])
 
 
+def test_candidate_cap_fits_full_registry_pool_plus_owned_rows():
+    from havvframe.core.game_items import get_game_items
+    from havvframe.inventory.normalizer import is_registry_stack_item
+
+    registry_refs = sorted({
+        record.normalized_ref
+        for record in get_game_items()
+        if is_registry_stack_item(record)
+    })
+    assert len(registry_refs) == 3282
+    # ~1000 owned stack rows plus the whole unseen registry pool is ~4.3k.
+    assert MAX_SCAN_CANDIDATES >= len(registry_refs) + 1000
+    owned = [
+        StackCandidate(f"/Lotus/Types/Items/MiscItems/OwnedStack{i}", f"Owned stack {i}")
+        for i in range(1000)
+    ]
+    unseen = [
+        StackCandidate(ref, ref.rsplit("/", 1)[-1], unseen=True)
+        for ref in registry_refs
+    ]
+    coerced = coerce_scan_candidates(owned + unseen)
+    assert len(coerced) == 4282
+    assert [cand.unseen for cand in coerced[:1000]] == [False] * 1000
+    assert all(cand.unseen for cand in coerced[1000:])
+    assert len({cand.ref for cand in coerced}) == len(coerced)
+    with pytest.raises(ValueError, match="too many candidates"):
+        coerce_scan_candidates(
+            [StackCandidate(f"r{i}", f"n{i}") for i in range(MAX_SCAN_CANDIDATES + 1)]
+        )
+
+
 # --------------------------------------------------------------------------- scan with fake OCR
 class _FakeOcr:
     """One canned result per cell: str, OcrResult, list of lines or an exception."""

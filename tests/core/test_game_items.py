@@ -643,3 +643,69 @@ def test_normalize_en_is_separate_from_russian_homoglyph_folding():
     assert normalize_en("  Wyrm-Prime & 'Blueprint'  ") == "wyrm prime blueprint"
     assert normalize_en(None) == ""
     assert normalize_en("Ёлка") == "елка"
+
+
+# --------------------------------------------------------------------------- conservative stack selector
+def test_registry_stack_selector_counts_and_storeitems_duplicate_groups(registry):
+    from havvframe.inventory.normalizer import is_registry_stack_item
+
+    selected = [record for record in registry if is_registry_stack_item(record)]
+    assert len(selected) == 3286
+    groups: dict[str, list[GameItem]] = {}
+    for record in selected:
+        groups.setdefault(record.normalized_ref, []).append(record)
+    assert len(groups) == 3282
+    duplicate_refs = {ref for ref, group in groups.items() if len(group) > 1}
+    assert duplicate_refs == {
+        FORMA,
+        KUVA,
+        "/Lotus/Types/Items/FusionTreasures/OroFusexF",
+        "/Lotus/Types/Items/MiscItems/UtilityUnlocker",
+    }
+    for ref in duplicate_refs:
+        spellings = {record.game_ref for record in groups[ref]}
+        assert ref in spellings
+        assert any(
+            record.game_ref != ref and "/StoreItems/" in record.game_ref
+            for record in groups[ref]
+        )
+    # The canonical non-StoreItems record carries the human name; the duplicate
+    # contributes its aliases (e.g. "orofusexf") to the same normalized ref.
+    orofusex = groups["/Lotus/Types/Items/FusionTreasures/OroFusexF"]
+    canonical = next(
+        record for record in orofusex
+        if record.game_ref == "/Lotus/Types/Items/FusionTreasures/OroFusexF"
+    )
+    store = next(record for record in orofusex if record is not canonical)
+    assert canonical.en_name == "Ayatan Anasa Sculpture"
+    assert store.en_name == "Orofusexf"
+    assert "orofusexf" in store.aliases
+    assert "ayatan anasa sculpture" in canonical.aliases
+    # The trade-catalog / equipment / mod / arcane / relic universe is excluded.
+    excluded_refs = {
+        ASH,
+        ALLIANCE_SET_MOD,
+        "/Lotus/Upgrades/CosmeticEnhancers/Defensive/ArmourOnDamage",
+        "/Lotus/Types/Game/Projections/T0VoidProjection",
+        "/Lotus/Weapons/Cephalon/Primary/CephPrimary/CephPrimary",
+        "/Lotus/Types/Items/MiscItems/PhotoboothTile",
+        "/Lotus/Types/Challenges/Seasons/Daily/SeasonDailyCompleteMissionPrimary",
+        "/Lotus/Upgrades/Mods/FusionBundles/AlertFusionBundleLarge",
+        "/Lotus/Weapons/Sentients/OperatorAmplifiers/SentTrainingAmplifier/"
+        "SentAmpTrainingBarrel",
+    }
+    selected_refs = {record.game_ref for record in selected}
+    normalized_selected = {record.normalized_ref for record in selected}
+    for ref in excluded_refs:
+        assert ref not in selected_refs
+        assert normalize_game_ref(ref) not in normalized_selected
+    # Every duplicate group's canonical non-StoreItems record wins the names.
+    assert {
+        ref: next(r for r in groups[ref] if r.game_ref == ref).en_name
+        for ref in duplicate_refs
+    } == {
+        FORMA: "Forma",
+        KUVA: "Kuva",
+        "/Lotus/Types/Items/FusionTreasures/OroFusexF": "Ayatan Anasa Sculpture",
+        "/Lotus/Types/Items/MiscItems/UtilityUnlocker": "Exilus Warframe Adapter",
+    }

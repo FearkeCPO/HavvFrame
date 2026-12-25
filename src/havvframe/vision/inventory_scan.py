@@ -138,8 +138,10 @@ __all__ = [
 
 #: Hard cap on the number of grid cells one scan may crop/OCR (5x100 etc.).
 MAX_SCAN_CELLS = 500
-#: Hard cap on the number of candidate rows the scanner accepts.
-MAX_SCAN_CANDIDATES = 2000
+#: Hard cap on the number of candidate rows the scanner accepts.  The OCR
+#: monitor pool is the owned LedgerX stack rows (~1k) plus the full conservative
+#: game-item registry (~3.3k unseen), so 2000 would drop registry candidates.
+MAX_SCAN_CANDIDATES = 6000
 #: Environment variable holding the optional grid calibration spec.
 SCAN_GRID_ENV = "HAVVFRAME_SCAN_GRID"
 #: Minimum fuzzy score (0..100) for a non-exact name match.

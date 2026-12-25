@@ -66,6 +66,7 @@ __all__ = [
     "is_relic_ref",
     "is_equipment_ref",
     "is_upgrade_ref",
+    "is_registry_stack_item",
     "recipe_product_section",
     "parse_completion_ms",
     "iter_stack_rows",
@@ -378,6 +379,88 @@ def recipe_product_section(ref: Any, item: Mapping[str, Any] | None = None) -> s
     if is_equipment_ref(norm, item):
         return "equip"
     return "stack"
+
+
+_REGISTRY_STACK_KINDS = frozenset({"Components", "Resources", "Fish", "Gear"})
+_REGISTRY_STACK_MELEE_TYPES = frozenset({"Zaw Component"})
+_REGISTRY_STACK_PET_TYPES = frozenset({"Pet Parts", "Pet Resource"})
+_REGISTRY_STACK_MISC_TYPES = frozenset(
+    {
+        "Equipment Adapter",
+        "Resource",
+        "Conservation Tag",
+        "Fish Part",
+        "Fish Bait",
+        "Kitgun Component",
+        "Medallion",
+        "Focus Lens",
+        "Amp",
+        "K-Drive Component",
+        "Ayatan Sculpture",
+        "Cut Gem",
+        "Pet Resource",
+        "Eidolon Shard",
+        "Alloy",
+        "Ayatan Star",
+        "Pistol",
+        "Rifle",
+        "Shotgun",
+    }
+)
+
+
+def is_registry_stack_item(item: Any) -> bool:
+    """Conservative stack-item selector for a full game-registry record.
+
+    ``item`` is a :class:`havvframe.core.game_items.GameItem` (or any object /
+    mapping with ``game_ref``, ``kind`` and ``type``).  The selector deliberately
+    allow-lists only collections and WFCD types that are real stack items:
+
+    * every ``Components``, ``Resources``, ``Fish`` and ``Gear`` record;
+    * ``Melee`` only ``Zaw Component``;
+    * ``Pets`` only ``Pet Parts`` / ``Pet Resource``;
+    * ``Misc`` only adapters, resources, fish/conservation parts, lenses, gems,
+      amps, kitgun/k-drive parts, ayatan items, medallions and the same
+      weapon-component types (``Pistol``/``Rifle``/``Shotgun``).
+
+    It additionally requires :func:`recipe_product_section` (without catalog
+    metadata) to classify the ref as ``stack``: this drops FusionBundle/Fuser
+    refs under ``/Lotus/Upgrades/`` that share a Misc type.  All
+    ``/Lotus/Types/Challenges/`` refs are excluded (Nightwave challenges reuse
+    the Rifle/Pistol/Shotgun types).  Relics, mods, arcanes, equipment,
+    warframes, weapons and the remaining ``Misc`` junk (Captura, Nightwave,
+    Simulacrum, ship segments, exalted weapons, keys, ...) are never selected.
+    """
+    if item is None:
+        return False
+    if isinstance(item, Mapping):
+        ref = item.get("game_ref")
+        kind = item.get("kind")
+        type_name = item.get("type")
+    else:
+        ref = getattr(item, "game_ref", None)
+        kind = getattr(item, "kind", None)
+        type_name = getattr(item, "type", None)
+    if not isinstance(ref, str) or not ref.strip():
+        return False
+    norm = normalize_game_ref(ref)
+    if not norm:
+        return False
+    if norm.casefold().startswith("/lotus/types/challenges/"):
+        return False
+    kind_s = str(kind or "").strip()
+    type_s = str(type_name or "").strip()
+    if kind_s in _REGISTRY_STACK_KINDS:
+        allowed = True
+    elif kind_s == "Melee":
+        allowed = type_s in _REGISTRY_STACK_MELEE_TYPES
+    elif kind_s == "Pets":
+        allowed = type_s in _REGISTRY_STACK_PET_TYPES
+    elif kind_s == "Misc":
+        allowed = type_s in _REGISTRY_STACK_MISC_TYPES
+    else:
+        allowed = False
+    return allowed and recipe_product_section(norm, None) == "stack"
 
 
 def parse_completion_ms(value: Any) -> int | None:

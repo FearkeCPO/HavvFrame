@@ -16,6 +16,7 @@ import os
 import sys
 import threading
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -23,9 +24,10 @@ from PySide6.QtCore import QObject, QTimer, Signal
 
 from . import __version__, launcher
 from .core import paths, selfcheck
-from .core.catalog import Catalog
+from .core.catalog import Catalog, normalize_game_ref
 from .core.config import AppConfig, clamp_hud_offset, load_config, save_config
 from .core.db import Database
+from .core.game_items import GameItem, get_game_items
 from .core.matching import RewardMatcher, build_aliases
 from .core.models import InventorySnapshot, RewardCard
 from .game.ee_log import EELogEvent, EELogWatcher, read_recent_screen_state
@@ -58,6 +60,7 @@ from .inventory.ledger import (
     UpgradeReconcileError,
 )
 from .inventory.rankable import is_rankable_item, item_max_rank
+from .inventory.normalizer import is_registry_stack_item
 from .inventory.service import InventoryService
 from .market.account import MarketAccount, MarketAccountError, validate_orders_list
 from .market.client import MarketClient
@@ -101,6 +104,64 @@ _RELIC_TIER_RU = {
     "Flawless": "Безупречная",
     "Radiant": "Сияющая",
 }
+
+
+@lru_cache(maxsize=2)
+def _registry_stack_rows_for(registry: Any) -> tuple[dict[str, Any], ...]:
+    """Canonical stack rows derived from one loaded registry instance (cached).
+
+    The immutable registry keeps ``StoreItems`` duplicates as separate records
+    that normalize to one game ref (Forma, Kuva, OroFusexF, UtilityUnlocker).
+    They are collapsed here to the normalized (non-``StoreItems``) ref; its
+    names win and the aliases of every duplicate are merged so OCR/EN lookup
+    keeps working for both spellings.  Only records admitted by the
+    conservative :func:`is_registry_stack_item` selector are returned.
+    """
+    groups: dict[str, list[GameItem]] = {}
+    for record in registry:
+        if not is_registry_stack_item(record):
+            continue
+        groups.setdefault(record.normalized_ref, []).append(record)
+    rows: list[dict[str, Any]] = []
+    for norm_ref in sorted(groups):
+        group = groups[norm_ref]
+        canonical = next((r for r in group if r.game_ref == norm_ref), None)
+        if canonical is None:
+            canonical = min(group, key=lambda r: ("/StoreItems/" in r.game_ref, r.game_ref))
+        aliases: list[str] = []
+        seen_aliases: set[str] = set()
+        for record in (canonical, *(r for r in group if r is not canonical)):
+            for alias in record.aliases:
+                if alias and alias not in seen_aliases:
+                    seen_aliases.add(alias)
+                    aliases.append(alias)
+        rows.append({
+            "game_ref": norm_ref,
+            "ru_name": canonical.ru_name,
+            "en_name": canonical.en_name,
+            "kind": canonical.kind,
+            "type": canonical.type,
+            "category": canonical.type or canonical.kind,
+            "is_blueprint": any(r.is_blueprint for r in group),
+            "name": canonical.display_name or canonical.en_name or norm_ref,
+            "aliases": tuple(aliases),
+        })
+    return tuple(rows)
+
+
+def _registry_stack_catalog_rows() -> tuple[dict[str, Any], ...]:
+    """Canonical stack rows of the offline full game-item registry.
+
+    The registry is optional: any load failure yields ``()`` so callers can
+    fall back to the trade-catalog Prime universe.  The derivation is cached
+    per registry instance (the default one is a lazy singleton).
+    """
+    try:
+        registry = get_game_items()
+    except Exception as exc:  # noqa: BLE001 - optional discovery pool
+        log.debug("OCR monitor game-item registry read failed: %s", type(exc).__name__)
+        return ()
+    return _registry_stack_rows_for(registry)
 
 
 def _create_badge_ocr() -> Optional[Any]:
@@ -516,6 +577,9 @@ class HavvFrameApp(QObject):
         self._ocr_monitor_session_id = ""
         self._ocr_monitor_seq = 0
         self._ocr_monitor_kind = ""
+        #: Unseen refs actually included in the capped candidate pool of the
+        #: current stack session (``None`` outside a started stack session).
+        self._ocr_monitor_unseen_refs: Optional[frozenset[str]] = None
         self._ocr_monitor_status: dict[str, Any] = {
             "active": False, "enabled": False, "session_id": "", "token": 0,
             "kind": "", "skipped_count": 0,
@@ -2450,13 +2514,92 @@ class HavvFrameApp(QObject):
         }
 
     def stack_reconcile_search(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
-        """Catalog RU/EN search for adding an explicit new stack row (LedgerX only)."""
+        """Catalog RU/EN search for adding an explicit new stack row (LedgerX only).
+
+        Unions the existing WFM-catalog search (``ledger_search_items``) with
+        the offline game-item registry, limited to conservative stack items
+        (:func:`is_registry_stack_item`) before the output limit is applied.
+        WFM rows come first and win for a known item; registry-only rows are
+        mapped to the same result shape and deduped by normalized ref.  The
+        registry is optional: a load failure simply leaves the previous
+        WFM-only results.
+        """
         if self.inventory_mode() != "ledgerx":
             return []
-        try:
-            return [dict(r) for r in self.ledger_search_items(query, limit=limit)]
-        except Exception:  # noqa: BLE001
+        q = str(query or "").strip()
+        if len(q) < 2:
             return []
+        try:
+            limit_n = max(1, int(limit))
+        except (TypeError, ValueError):
+            limit_n = 10
+        known: list[dict[str, Any]] = []
+        try:
+            known = [dict(r) for r in self.ledger_search_items(q, limit=limit_n)]
+        except Exception:  # noqa: BLE001
+            known = []
+        try:
+            state = self.ledger.state().get("stack", {})
+        except Exception:  # noqa: BLE001
+            state = {}
+        known_rows: list[dict[str, Any]] = []
+        known_refs: set[str] = set()
+        for row in known:
+            ref = str(row.get("ref") or "").strip()
+            if not ref:
+                continue
+            key = normalize_game_ref(ref) or ref
+            if key in known_refs:
+                continue
+            known_refs.add(key)
+            known_rows.append(row)
+        try:
+            registry = get_game_items()
+            # ``search`` applies its own limit after ranking, so ask for every
+            # match and filter to stack items BEFORE the caller's output limit;
+            # otherwise Mods/Arcanes/Relics/equipment (or junk) fill the page.
+            records = registry.search(q, limit=len(registry))
+        except Exception:  # noqa: BLE001 - optional full registry
+            records = []
+        registry_rows: list[dict[str, Any]] = []
+        seen = set(known_refs)
+        for record in records:
+            if len(registry_rows) >= limit_n:
+                break
+            if not is_registry_stack_item(record):
+                continue
+            ref = record.normalized_ref
+            if not ref:
+                continue
+            key = normalize_game_ref(ref) or ref
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                qty = int(state.get(ref, 0) or 0)
+            except (TypeError, ValueError):
+                qty = 0
+            registry_rows.append({
+                "ref": ref,
+                "name": record.display_name or record.en_name or ref,
+                "en_name": record.en_name,
+                "category": record.type or record.kind,
+                "qty": qty,
+            })
+        # Interleave the two already-deduped lists so a broad WFM substring
+        # query cannot crowd every registry-only item out of the limit.  WFM
+        # rows still come first at each rank and own every shared ref.
+        out: list[dict[str, Any]] = []
+        for index in range(max(len(known_rows), len(registry_rows))):
+            if index < len(known_rows):
+                out.append(known_rows[index])
+                if len(out) >= limit_n:
+                    break
+            if index < len(registry_rows):
+                out.append(registry_rows[index])
+                if len(out) >= limit_n:
+                    break
+        return out
 
     def stack_reconcile_close(self, session_id: str) -> bool:
         """Forget the open session (closing the dialog invalidates its token)."""
@@ -2962,12 +3105,15 @@ class HavvFrameApp(QObject):
         return out
 
     def _prime_stack_catalog_rows(self) -> list[dict[str, Any]]:
-        """Read-only catalog rows eligible for new-stack discovery.
+        """Read-only WFM Prime rows eligible for new-stack discovery.
 
         Only ``prime_blueprint`` / ``prime_part`` (the Prime Parts workflow):
         mods, arcanes, sets, equipment and relics are deliberately excluded.
-        This is a plain read of the local catalog copy in ``self.db`` (the same
-        path ``_stack_rows_meta`` uses); the shipped asset is never opened here.
+        These trade-catalog rows are the fallback when the full offline
+        game-item registry is unavailable; when it loads, the registry is the
+        discovery universe and these rows only keep the established Prime
+        display names/aliases.  This is a plain read of the local catalog copy
+        in ``self.db`` (the same path ``_stack_rows_meta`` uses).
         """
         try:
             rows = self.db.query(
@@ -2980,21 +3126,145 @@ class HavvFrameApp(QObject):
             return []
         return [dict(row) for row in rows or [] if isinstance(row, Mapping)]
 
-    def _ocr_auto_add_allowed_refs(self) -> set[str]:
-        """Catalog refs the monitor may add as known new stack items.
+    def _ocr_stack_catalog_rows(self) -> list[dict[str, Any]]:
+        """Canonical rows for OCR new-stack discovery (read-only, no writes).
 
-        Uses the same ``prime_blueprint`` / ``prime_part`` catalog universe as
-        :meth:`_build_ocr_monitor_candidates` (named rows only).  Read-only;
-        the observation store still refuses owned, single-session, conflicting,
-        icon-only and non-provisional rows.  A later expanded registry only
-        needs to widen this helper.
+        The full offline game-item registry is the universe: every conservative
+        registry stack item (``Components``/``Resources``/``Fish``/``Gear`` and
+        the selected ``Melee``/``Pets``/``Misc`` types), deduped by normalized
+        ref with the ``StoreItems`` aliases merged.  WFM Prime rows are used
+        only if the registry is unavailable; when it is available they merely
+        preserve the familiar Prime display names and established aliases.
+        Each returned row has ``game_ref``, ``name``, ``en_name``, ``category``,
+        ``is_blueprint`` and a pre-normalized ``aliases`` tuple.
         """
-        allowed: set[str] = set()
-        for raw in self._prime_stack_catalog_rows():
+        registry_rows = _registry_stack_catalog_rows()
+        try:
+            prime_rows: dict[str, dict[str, Any]] = {}
+            for raw in self._prime_stack_catalog_rows():
+                ref = str(raw.get("game_ref") or "").strip()
+                key = normalize_game_ref(ref) or ref
+                if key:
+                    prime_rows.setdefault(key, raw)
+        except Exception:  # noqa: BLE001 - optional name enrichment
+            prime_rows = {}
+        if not registry_rows:
+            # Registry unavailable: exactly the old Prime-only discovery pool.
+            out: list[dict[str, Any]] = []
+            seen_fallback: set[str] = set()
+            for raw in prime_rows.values():
+                ref = str(raw.get("game_ref") or "").strip()
+                key = normalize_game_ref(ref) or ref
+                if not ref or key in seen_fallback:
+                    continue
+                ru_name = str(raw.get("ru_name") or "").strip()
+                en_name = str(raw.get("en_name") or "").strip()
+                name = ru_name or en_name
+                if not name:
+                    continue
+                aliases: list[str] = []
+                if en_name and en_name != name:
+                    aliases.append(en_name)
+                try:
+                    built_aliases = build_aliases({
+                        "ru_name": ru_name,
+                        "game_ref": ref,
+                        "is_blueprint": raw.get("is_blueprint"),
+                    })
+                except Exception:  # noqa: BLE001 - optional alias enrichment
+                    built_aliases = []
+                for alias in built_aliases:
+                    if alias and alias not in aliases:
+                        aliases.append(alias)
+                seen_fallback.add(key)
+                out.append({
+                    "game_ref": ref,
+                    "name": name,
+                    "en_name": en_name,
+                    "category": str(raw.get("category") or ""),
+                    "is_blueprint": raw.get("is_blueprint"),
+                    "aliases": tuple(aliases),
+                })
+            return out
+        out = []
+        for raw in registry_rows:
             ref = str(raw.get("game_ref") or "").strip()
             if not ref:
                 continue
-            name = (
+            name = str(raw.get("ru_name") or "").strip() or str(
+                raw.get("en_name") or ""
+            ).strip() or str(raw.get("name") or "").strip()
+            en_name = str(raw.get("en_name") or "").strip()
+            aliases = list(raw.get("aliases") or ())
+            prime = prime_rows.get(ref)
+            if prime is not None:
+                ru_name = str(prime.get("ru_name") or "").strip()
+                prime_en = str(prime.get("en_name") or "").strip()
+                prime_name = ru_name or prime_en
+                if prime_name:
+                    name = prime_name
+                if prime_en:
+                    en_name = prime_en
+                if prime_en and prime_en != name and prime_en not in aliases:
+                    aliases.append(prime_en)
+                try:
+                    built_aliases = build_aliases({
+                        "ru_name": ru_name,
+                        "game_ref": ref,
+                        "is_blueprint": prime.get("is_blueprint"),
+                    })
+                except Exception:  # noqa: BLE001 - optional alias enrichment
+                    built_aliases = []
+                for alias in built_aliases:
+                    if alias and alias not in aliases:
+                        aliases.append(alias)
+            if not name:
+                name = ref.rsplit("/", 1)[-1] or "Неизвестный предмет"
+            out.append({
+                "game_ref": ref,
+                "name": name,
+                "en_name": en_name,
+                "category": raw.get("category"),
+                "is_blueprint": raw.get("is_blueprint"),
+                "aliases": tuple(aliases),
+            })
+        return out
+
+    def _ocr_auto_add_allowed_refs(
+        self,
+        token_rows: Mapping[str, Any] | None = None,
+        *,
+        universe: frozenset[str] | None = None,
+    ) -> set[str]:
+        """Catalog refs the monitor may add as known new stack items.
+
+        Uses exactly the same catalog universe as
+        :meth:`_build_ocr_monitor_candidates` (named rows only): the full
+        conservative registry stack set, or the WFM Prime fallback.  Read-only;
+        the observation store still refuses owned, single-session, conflicting,
+        icon-only and non-provisional rows.
+
+        ``universe`` is the exact unseen set the started monitor session scanned
+        (captured when its capped candidate pool was built) and is returned
+        as-is.  With only ``token_rows`` the capped candidate builder is re-run
+        and its unseen refs returned, so a full owned inventory can never
+        auto-add a registry ref the candidate cap dropped.  Without arguments
+        the whole registry/Prime universe is returned.
+        """
+        if universe is not None:
+            return set(universe)
+        if token_rows is not None:
+            try:
+                candidates = self._build_ocr_monitor_candidates(token_rows)
+            except Exception:  # noqa: BLE001 - optional auto-add safety
+                return set()
+            return {cand.ref for cand in candidates if cand.unseen}
+        allowed: set[str] = set()
+        for raw in self._ocr_stack_catalog_rows():
+            ref = str(raw.get("game_ref") or "").strip()
+            if not ref:
+                continue
+            name = str(raw.get("name") or "").strip() or (
                 str(raw.get("ru_name") or "").strip()
                 or str(raw.get("en_name") or "").strip()
             )
@@ -3024,8 +3294,12 @@ class HavvFrameApp(QObject):
             for item in meta
             if isinstance(item, Mapping)
         }
+        catalog_rows = self._ocr_stack_catalog_rows()
         out: list[StackCandidate] = []
-        # Existing positive stack rows keep exactly the old name/EN-alias shape.
+        # Existing positive stack rows keep exactly the old name/EN-alias shape
+        # and stay first/authoritative.  Registry names/aliases are only for
+        # UNSEEN candidates: enriching owned rows would change their matching
+        # (e.g. generic "Каркас"/"Чертёж"/"Blueprint" aliases).
         for ref in rows:
             info = by_ref.get(ref) or {}
             name = str(info.get("name") or "").strip() or (
@@ -3039,37 +3313,31 @@ class HavvFrameApp(QObject):
                 )
             except ValueError:
                 continue
-        # Catalog-backed UNSEEN Prime candidates.  Their normalized
-        # ``build_aliases`` keys make e.g. "Чертёж: Вирм Прайм" match
-        # "Вирм Прайм (Чертеж)" uniquely; owned rows always come first and the
-        # hard candidate cap is never exceeded (unseen extras are dropped first).
+        # Catalog-backed UNSEEN stack candidates: the whole conservative game
+        # registry (or WFM Prime fallback).  Registry aliases make e.g.
+        # "Чертёж: Вирм Прайм" / "Ash Chassis" / "Кува" resolve; owned rows
+        # always come first and the hard candidate cap is never exceeded
+        # (unseen extras are dropped first).  Dedupe is by normalized ref so a
+        # StoreItems spelling of an owned row never gets a second candidate.
         if len(out) < MAX_SCAN_CANDIDATES:
-            seen_refs = {cand.ref for cand in out}
-            for raw in self._prime_stack_catalog_rows():
+            seen_refs = {normalize_game_ref(cand.ref) or cand.ref for cand in out}
+            for raw in catalog_rows:
                 if len(out) >= MAX_SCAN_CANDIDATES:
                     break
                 ref = str(raw.get("game_ref") or "").strip()
-                if not ref or ref in seen_refs:
+                norm_ref = normalize_game_ref(ref) or ref
+                if not ref or norm_ref in seen_refs:
                     continue
-                ru_name = str(raw.get("ru_name") or "").strip()
-                en_name = str(raw.get("en_name") or "").strip()
-                name = ru_name or en_name
+                name = str(raw.get("name") or "").strip() or (
+                    str(raw.get("ru_name") or "").strip()
+                    or str(raw.get("en_name") or "").strip()
+                )
                 if not name:
                     continue
-                aliases: list[str] = []
-                if en_name and en_name != name:
-                    aliases.append(en_name)
-                try:
-                    built_aliases = build_aliases({
-                        "ru_name": ru_name,
-                        "game_ref": ref,
-                        "is_blueprint": raw.get("is_blueprint"),
-                    })
-                except Exception:  # noqa: BLE001 - optional alias enrichment
-                    built_aliases = []
-                for alias in built_aliases:
+                aliases = []
+                for alias in raw.get("aliases") or ():
                     if alias and alias not in aliases:
-                        aliases.append(alias)
+                        aliases.append(str(alias))
                 try:
                     candidate = StackCandidate(
                         ref=ref,
@@ -3081,7 +3349,7 @@ class HavvFrameApp(QObject):
                 except ValueError:
                     continue
                 out.append(candidate)
-                seen_refs.add(ref)
+                seen_refs.add(norm_ref)
         try:
             return coerce_scan_candidates(out)
         except ValueError:
@@ -3105,6 +3373,11 @@ class HavvFrameApp(QObject):
         if not isinstance(token_rows, Mapping):
             token_rows = {}
         candidates = self._build_ocr_monitor_candidates(token_rows)
+        # Remember exactly which unseen refs survived the candidate cap; the
+        # auto-add allow-list must not reach beyond this session's pool.
+        self._ocr_monitor_unseen_refs = frozenset(
+            cand.ref for cand in candidates if cand.unseen
+        )
         if not candidates:
             self._ocr_monitor_status["last_summary"] = (
                 "OCR-инвентарь: нет кандидатов для наблюдения."
@@ -3223,6 +3496,7 @@ class HavvFrameApp(QObject):
         if not self._ocr_monitor_should_watch() or self._ocr_monitor_active:
             return
         self._ocr_monitor_kind = "relic"
+        self._ocr_monitor_unseen_refs = None
         candidates = self._build_ocr_relic_candidates()
         if not candidates:
             self._ocr_monitor_status["last_summary"] = (
@@ -3318,6 +3592,8 @@ class HavvFrameApp(QObject):
         was_active = self._ocr_monitor_active
         stop_event = self._ocr_monitor_stop
         ending_session_id = self._ocr_monitor_session_id
+        ending_unseen_refs = self._ocr_monitor_unseen_refs
+        self._ocr_monitor_unseen_refs = None
         self._ocr_monitor_active = False
         self._ocr_monitor_stop = None
         self._ocr_monitor_token += 1
@@ -3366,7 +3642,9 @@ class HavvFrameApp(QObject):
             and not self._stack_reconcile_session
             and not self._ocr_monitor_active
         ):
-            auto_applied = self._auto_apply_ocr_observations(ending_session_id)
+            auto_applied = self._auto_apply_ocr_observations(
+                ending_session_id, allowed_unseen=ending_unseen_refs
+            )
             if auto_applied:
                 raw_added = self._ocr_monitor_status.get("last_auto_added")
                 auto_added = (
@@ -3777,7 +4055,12 @@ class HavvFrameApp(QObject):
         self._emit_ocr_monitor_changed()
         return int(deleted)
 
-    def _auto_apply_ocr_observations(self, ending_session_id: str) -> int:
+    def _auto_apply_ocr_observations(
+        self,
+        ending_session_id: str,
+        *,
+        allowed_unseen: Optional[frozenset[str]] = None,
+    ) -> int:
         """Apply reliable OCR observations after an announced session end.
 
         Main-thread only.  Reads a fresh read-only stack token, selects quantity
@@ -3789,10 +4072,11 @@ class HavvFrameApp(QObject):
         and commits them in one optimistic-concurrency
         ``ledger.reconcile_stack`` call (the same path as the manual dialog;
         ``expected_rows``/``event_hi``/``revision``/``epoch`` are checked
-        there).  Additions are restricted to the catalog-backed Prime universe
-        and to clean provisional OCR sightings from at least two distinct
-        sessions; unknown, single-session, conflicting, icon-only and
-        non-catalog refs remain manual.  It never touches
+        there).  Additions are restricted to the unseen refs actually included
+        in the ended session's capped candidate pool (the full registry or the
+        WFM Prime fallback) and to clean provisional OCR sightings from at
+        least two distinct sessions; unknown, single-session, conflicting,
+        icon-only and out-of-pool refs remain manual.  It never touches
         ``_stack_reconcile_session``: an open manual dialog makes this a no-op
         and observations remain for that dialog or a later session.  On success
         only the refs whose quantity actually differs from the token snapshot
@@ -3843,7 +4127,9 @@ class HavvFrameApp(QObject):
             add_targets = self.ocr_store.auto_add_targets(
                 rows,
                 session_id=ending_session_id,
-                allowed_refs=self._ocr_auto_add_allowed_refs(),
+                allowed_refs=self._ocr_auto_add_allowed_refs(
+                    rows, universe=allowed_unseen
+                ),
                 section="stack",
             )
         except Exception as exc:  # noqa: BLE001

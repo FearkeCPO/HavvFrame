@@ -4,6 +4,7 @@ from __future__ import annotations
 from havvframe.core.models import EquipmentInstance, InventorySnapshot, PendingOrder
 from havvframe.inventory.normalizer import (
     is_equipment_ref,
+    is_registry_stack_item,
     iter_equipment_instances,
     iter_pending_orders,
     normalize_payload,
@@ -267,3 +268,110 @@ def test_real_snapshot_detail_rows_match_the_aggregates(real_snapshot):
     assert len({(i.game_ref, i.instance_id) for i in real_snapshot.equipment_instances}) == len(
         real_snapshot.equipment_instances
     )
+
+
+# --------------------------------------------------------------------------- full game-registry stack selector
+def test_registry_stack_selector_allows_conservative_stack_kinds_and_types():
+    allowed = [
+        {"game_ref": "/Lotus/Types/Recipes/WarframeRecipes/VoltChassisComponent",
+         "kind": "Components", "type": ""},
+        {"game_ref": "/Lotus/Types/Items/Resources/SomeResource",
+         "kind": "Resources", "type": "Resource"},
+        {"game_ref": "/Lotus/Types/Items/Fish/SomeFish", "kind": "Fish", "type": "Fish"},
+        {"game_ref": "/Lotus/Types/Items/Gear/SomeGear", "kind": "Gear", "type": "Gear"},
+        {"game_ref": "/Lotus/Weapons/Ostron/Melee/ModularMelee01/Balance/BalanceDamageI",
+         "kind": "Melee", "type": "Zaw Component"},
+        {"game_ref": "/Lotus/Types/Friendly/Pets/CreaturePets/CreaturePetParts/Deimos/"
+                     "InfestedCritterAntigenA",
+         "kind": "Pets", "type": "Pet Parts"},
+        {"game_ref": "/Lotus/Types/Friendly/Pets/SomePetResource",
+         "kind": "Pets", "type": "Pet Resource"},
+        {"game_ref": "/Lotus/Types/Items/MiscItems/UtilityUnlocker",
+         "kind": "Misc", "type": "Equipment Adapter"},
+        {"game_ref": "/Lotus/Types/Items/MiscItems/OrokinCell",
+         "kind": "Misc", "type": "Resource"},
+        {"game_ref": "/Lotus/Types/Items/Fish/SomeFishPart",
+         "kind": "Misc", "type": "Fish Part"},
+        {"game_ref": "/Lotus/Upgrades/Focus/AttackLensGreater",
+         "kind": "Misc", "type": "Focus Lens"},
+        {"game_ref": "/Lotus/Weapons/Corpus/OperatorAmplifiers/Set1/Barrel/"
+                     "CorpAmpSet1BarrelPartA",
+         "kind": "Misc", "type": "Amp"},
+        {"game_ref": "/Lotus/Types/Items/Gems/Eidolon/CommonOreAAlloyAItem",
+         "kind": "Misc", "type": "Alloy"},
+        {"game_ref": "/Lotus/Types/Items/FusionTreasures/OroFusexF",
+         "kind": "Misc", "type": "Ayatan Sculpture"},
+        {"game_ref": "/Lotus/Weapons/Infested/Pistols/InfKitGun/Barrels/InfBarrelBeam/"
+                     "InfModularBarrelBeamPart",
+         "kind": "Misc", "type": "Pistol"},
+    ]
+    for item in allowed:
+        assert is_registry_stack_item(item) is True, item["game_ref"]
+
+
+def test_registry_stack_selector_rejects_non_stack_kinds_and_misc_junk():
+    rejected = [
+        # equipment / weapons / warframes and non-stack collections
+        {"game_ref": "/Lotus/Powersuits/Volt/VoltPrime",
+         "kind": "Warframes", "type": "Warframe"},
+        {"game_ref": "/Lotus/Upgrades/Mods/Sets/Alliance/AllianceSetMod",
+         "kind": "Mods", "type": "Warframe Mod"},
+        {"game_ref": "/Lotus/Upgrades/CosmeticEnhancers/Defensive/ArmourOnDamage",
+         "kind": "Arcanes", "type": "Warframe Arcane"},
+        {"game_ref": "/Lotus/Types/Game/Projections/T0VoidProjection",
+         "kind": "Relics", "type": "Relic"},
+        {"game_ref": "/Lotus/Weapons/Cephalon/Primary/CephPrimary/CephPrimary",
+         "kind": "Primary", "type": "Rifle"},
+        {"game_ref": "/Lotus/Types/Friendly/PlayerControllable/Weapons/"
+                     "DuviriDualSwordsWeapon",
+         "kind": "Melee", "type": "Melee"},
+        {"game_ref": "/Lotus/Types/Friendly/Pets/CreaturePets/SomePet",
+         "kind": "Pets", "type": "Pets"},
+        # Misc types outside the explicit allow-list
+        {"game_ref": "/Lotus/Types/Items/MiscItems/PhotoboothTile",
+         "kind": "Misc", "type": "Captura"},
+        {"game_ref": "/Lotus/Types/Challenges/Seasons/Daily/SeasonDailyAimGlide",
+         "kind": "Misc", "type": "Nightwave Challenge"},
+        {"game_ref": "/Lotus/Types/Items/DangerRoom/DangerRoomTile",
+         "kind": "Misc", "type": "Simulacrum"},
+        {"game_ref": "/Lotus/Types/Items/ShipFeatureItems/AdvancedOrdisFeatureItem",
+         "kind": "Misc", "type": "Ship Segment"},
+        {"game_ref": "/Lotus/Powersuits/Berserker/BerserkerMelee",
+         "kind": "Misc", "type": "Exalted Weapon"},
+        {"game_ref": "/Lotus/Types/Keys/BardQuest/BardQuestSequencerItem",
+         "kind": "Misc", "type": "Key"},
+        {"game_ref": "/Lotus/Types/Friendly/Pets/SomeConservationPrey",
+         "kind": "Misc", "type": "Conservation Prey"},
+        # an allowed Misc type on a challenge ref is still excluded
+        {"game_ref": "/Lotus/Types/Challenges/Seasons/Daily/"
+                     "SeasonDailyCompleteMissionPrimary",
+         "kind": "Misc", "type": "Rifle"},
+        # allowed Misc types whose product section is upgrade/equip, not stack
+        {"game_ref": "/Lotus/StoreItems/Upgrades/Mods/Fusers/LegendaryModFuser",
+         "kind": "Misc", "type": "Resource"},
+        {"game_ref": "/Lotus/Upgrades/Mods/FusionBundles/AlertFusionBundleLarge",
+         "kind": "Misc", "type": "Resource"},
+        {"game_ref": "/Lotus/Weapons/Sentients/OperatorAmplifiers/SentTrainingAmplifier/"
+                     "SentAmpTrainingBarrel",
+         "kind": "Misc", "type": "Amp"},
+    ]
+    for item in rejected:
+        assert is_registry_stack_item(item) is False, item["game_ref"]
+
+
+def test_registry_stack_selector_tolerates_attributes_and_invalid_input():
+    from types import SimpleNamespace
+
+    record = SimpleNamespace(
+        game_ref="/Lotus/Types/Items/MiscItems/OrokinCell",
+        kind="Misc",
+        type="Resource",
+    )
+    assert is_registry_stack_item(record) is True
+    assert is_registry_stack_item(None) is False
+    assert is_registry_stack_item({}) is False
+    assert is_registry_stack_item({"game_ref": "", "kind": "Components", "type": ""}) is False
+    assert is_registry_stack_item({"game_ref": 123, "kind": "Components", "type": ""}) is False
+    assert is_registry_stack_item(
+        {"game_ref": "/Lotus/Types/Items/MiscItems/Forma"}
+    ) is False
